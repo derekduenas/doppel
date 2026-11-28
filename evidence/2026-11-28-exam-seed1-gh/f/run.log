@@ -1,0 +1,20 @@
+f hidden_signal: {'filled': 5323, 'cancelled': 8928, 'rejected:post_only': 2374, 'rejected:cancelled_in_flight': 345, 'rejected:own_level_taken': 19} sim 544.1 s
+# Answer-key scorecard
+
+range [1795672800, 1795683600, 1795694400], stream clob_btc_5m, seed 271031; categories: OK correct, WRONG hedged wrong, WRONG! wrongly confident, unk-ok correctly unknown, missed (said UNKNOWN on a true rule), gate fidelity stopped by a data gate (in no rate), - not scored
+
+| strategy | size_rule | price_reference | price_offset | skew | cadence | cancel_rule | ladder | fill_footprint | copyability | fidelity_verdict | explained_by_observed_inputs |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| hidden_signal | OK | missed | missed | missed | missed | missed | missed | OK | WRONG | missed | missed |
+
+recovery accuracy 0.1818 (2 of 11 cells with a true value); false-confidence rate 0.0 (0 of 1 confident claims); CI coverage None over 0 cells
+
+fidelity: {'not_run': 1} (not_run = rulefit emitted no genome; gate_inconclusive = a data gate stopped it, which is not a verdict); holdout window starts 36: no subject reached a fidelity verdict
+
+wrongly confident cells: none
+
+- hidden_signal: {'rulefit_genome_emitted': False, 'fidelity': None, 'fidelity_state': 'not_run', 'fidelity_passed': False, 'rulefit_says_explained': None, 'rulefit_reasons': ['incomplete controlled fill state prevents checking executable inventory and risk limits', 'side: undetermined, fewer than 3 windows with >= 4 visible orders (balanced accuracy None, interval None)', 'price: held-out skill interval must exceed zero (skill None, CI None)', 'the executable draft lacks positive held-out quote-price skill against training side medians', 'timing: held-out participation skill interval must exceed 0.05 (skill None, CI None)', 'placement clock lacks a passing real and shifted-placebo comparison for the fit interval'], 'confident_but_wrong_rule': False, 'unvalidated_wrong_rule': False}
+
+Per cell values: scorecard.json -> cells.<strategy>.<obligation> (truth, recovered, status, category).
+
+exit=0

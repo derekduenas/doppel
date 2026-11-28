@@ -1,0 +1,19 @@
+c complete_set: {'cancelled': 2087, 'rejected:post_only': 370, 'rejected:cancelled_in_flight': 138, 'filled': 389, 'rejected:own_level_taken': 1} sim 567.0 s
+# Answer-key scorecard
+
+range [1795672800, 1795683600, 1795694400], stream clob_btc_5m, seed 271031; categories: OK correct, WRONG hedged wrong, WRONG! wrongly confident, unk-ok correctly unknown, missed (said UNKNOWN on a true rule), gate fidelity stopped by a data gate (in no rate), - not scored
+
+| strategy | size_rule | price_reference | price_offset | skew | cadence | cancel_rule | ladder | fill_footprint | copyability | fidelity_verdict | explained_by_observed_inputs |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| complete_set | OK | missed | missed | missed | missed | missed | missed | OK | missed | - | missed |
+
+recovery accuracy 0.2 (2 of 10 cells with a true value); false-confidence rate 0.0 (0 of 1 confident claims); CI coverage None over 0 cells
+
+fidelity: {'not_run': 1} (not_run = rulefit emitted no genome; gate_inconclusive = a data gate stopped it, which is not a verdict); holdout window starts 36: no subject reached a fidelity verdict
+
+wrongly confident cells: none
+
+
+Per cell values: scorecard.json -> cells.<strategy>.<obligation> (truth, recovered, status, category).
+
+exit=0

@@ -112,6 +112,7 @@ jobs:
           name: exam-${{ matrix.seed }}-${{ matrix.subject }}
           path: |
             out
+            !out/**/public/tape/**
             run.log
             out-sha256.txt
             params-e.json
