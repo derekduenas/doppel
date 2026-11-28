@@ -47,7 +47,7 @@ def test_dsr_is_null_when_undefined_and_falls_with_more_trials():
     assert ds == sorted(ds, reverse=True)
 
 
-def test_verified_zero_trials_count_in_dsr_bh_and_pbo():
+def test_verified_zero_trials_count_in_dsr_bh_but_are_excluded_from_pbo():
     sample = [.55 + ((i * 37) % 17 - 8) / 4 for i in range(48)]
     other = [v - .7 for v in sample]
     null = [0] * len(sample)
@@ -60,8 +60,9 @@ def test_verified_zero_trials_count_in_dsr_bh_and_pbo():
     q, keep = P.bh([v1[0]["bootstrap_p"], 1.0, v1[1]["bootstrap_p"]])
     assert [row["fdr_q"] for row in v2] == q
     assert [row["bh_survives"] for row in v2] == keep
-    assert pbo == P.pbo(np.array([sample, null, other]).T)
-    assert all(row["trial_count"] == pbo["variants"] == 3 for row in v2)
+    assert pbo == P.pbo(np.array([sample, other]).T)
+    assert pbo["variants"] == 2
+    assert all(row["trial_count"] == 3 for row in v2)
     assert v2[1]["bootstrap_p"] == v2[1]["fdr_q"] == 1.0
     assert v2[1]["dsr"] is v2[1]["hac_t"] is None
 
