@@ -67,6 +67,12 @@ jobs:
           8c40c3918805c1f3259b7566cff5e1b2e99002ecb74aae26d303b658f7ec0285  tape/clob_btc_5m/manifest.jsonl
           SUMS
           sha256sum "$PARAMS" | cut -c1-8 | grep -qx "$PARAMS_SHA256"
+          # Reference inputs: answerkey's Fair reads ref_prices/ref_brti_* from the root, and write_public links every
+          # non-clob/rtds/goldsky stream into the public tape the tools read. Ship them byte-for-byte from the seal.
+          echo "6970497cfdc5359acf2ae46a7f1a4d5bfd28e64bcbe27719fddd5e410c12e666  dl/exam-refs.tar" | sha256sum -c -
+          tar -xf dl/exam-refs.tar -C tape && rm dl/exam-refs.tar
+          (cd tape && sha256sum --quiet -c ../dl/exam-refs-SHA256SUMS)
+          test "$(ls tape | tr '\n' ' ')" = "clob_btc_5m kalshi_books pmus_books pmus_price_history pmus_ws_15m pmus_ws_5m receipts ref_brti_live ref_brti_raw ref_prices spot_bitstamp spot_coinbase spot_kraken "
       - name: Download subject a of this seed
         if: matrix.subject == 'e'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

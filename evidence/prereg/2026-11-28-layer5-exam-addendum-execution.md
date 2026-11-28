@@ -24,3 +24,13 @@ The rules, code (9eac081), inputs, seeds and pass thresholds of `2026-11-28-laye
 - Seed 271031 (all six subjects plus the cross-host hash check) runs in GitHub Actions.
 - Seeds 271067 and 271091 run sequentially on Apex with the original command, after the cohort v2 freeze and the exploratory studies finish.
 - The first matrix run (46175984503, all three seeds) was cancelled before any job finished. Nothing from it is used.
+
+## Update, 2026-11-28 ~19:30 UTC (still before any exam result)
+- A read-only audit found that the GitHub jobs staged only the clob_btc_5m segments.
+  - `Fair` reads `ref_prices`, `ref_brti_raw` and `ref_brti_live` from the tape root.
+  - `write_public` links every non-clob, rtds or goldsky stream into the public tape the tools read.
+  - `rulefit` adds `--brti-lab` only when `ref_brti_raw` exists.
+  - So run 46177005739 did not reproduce the Apex inputs for any subject. Subject b stopped with "fair_maker produced zero fills". The run was cancelled and nothing from it is used.
+- Fix: the 12 reference stream directories from the sealed root ship byte-for-byte in release asset `exam-refs.tar` (sha256 6970497c…).
+  - All 307 files are verified against Apex's sha256 list.
+  - The job fails before the exam if the staged stream set differs from the expected one.
