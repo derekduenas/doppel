@@ -1,0 +1,36 @@
+{
+  "builder_sha256": "3c84d5fddc2b9729de31f4c3e205f1215bd1eea414987ac477bad16feb9d89b2",
+  "cohort_v1_sha256": "1775c0998506abf721e27ed3cb0043b5816b2dde587462034e55a4622a396b54",
+  "cutoff_ns_exclusive": 1795824000000000000,
+  "frozen_manifest_file_sha256": "0725c872dd4943856a837aa261fb7c435dd894294c23d6a7ea52f5421e701dfc",
+  "frozen_stats_file_sha256": "3a0e16f80b29cc5cefd67ada8501518d29d6cdb667595789a3a521157ee094fe",
+  "inputs": {
+    "hourly_receipt_count": 52,
+    "hourly_receipt_inventory_sha256": "3ef9be488e827c6aa5372299287037cc1325630ede6cd5db4d04b50d88d8557a",
+    "last_native_receive_ns": 1795823999994911877,
+    "records": 263225277,
+    "segment_count": 318,
+    "segment_inventory_sha256": "6c2e757dfcf8f14ad6f104ec83a975f34a6a2791c806922a12cc0252731be549"
+  },
+  "period_a": {
+    "from_tw": 1795629600000000000,
+    "rtds_hours": 53,
+    "rtds_hours_missing": [
+      1795636800
+    ],
+    "split_tw": 1795726800000000000,
+    "until_tw": 1795824000000000000
+  },
+  "schema": "doppel-cohort-v2-freeze/1",
+  "slices": {
+    "cohort-v2-donors.json": {
+      "members": 50,
+      "sha256": "b05867459004c8a50ac46a42ec739e83fcf2e362dbe0504ddfe1736ea80ca43c"
+    },
+    "cohort-v2-snipers.json": {
+      "members": 43,
+      "sha256": "43b7856efd16e521e0395801a3e262589572e96a98064e873e2edfb70bd1d8d1"
+    }
+  },
+  "token_map_sha256": "72f6055444f589d317fb24716b0dc9bb222a6d63b00fbc540ec82534abac0875"
+}
