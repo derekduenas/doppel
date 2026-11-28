@@ -74,7 +74,7 @@ class Bundle:
         clock[0] = self.end + 1
         result = reg.record_result(self.genome.id, verdict, (self.start, self.end))
         self.replay = {"schema": "doppel.shadow-replay/v1", "commit_sha": self.commit, "genome_id": self.genome.id,
-                       "verdict": verdict, "windows": [{"start": a, "end": b, "eligible": True, "net_c": r}
+                       "verdict": verdict, "windows": [{"slug": str(a), "start": a, "end": b, "eligible": True, "net_c": r}
                                                         for (a, b), r in zip(windows, returns)],
                        "scenarios": [{"fee_tier": name, "coefficient": fee, "size": size,
                                       "execution": "l2_book_walk_vwap", "attempted": 15, "filled": 9, "net_c": 6}
@@ -205,7 +205,11 @@ class Bundle:
         if "trial_ledger_schema" in self.approval:
             report["trials"]["ledger_schema"] = self.approval["trial_ledger_schema"]
             report["pbo"] = {"verified_abstentions": self.approval["statistics"]["verified_abstentions"]}
-        files = {"plan.json": self.plan, "trials.json": self.trials, "replay.json": self.replay,
+        files = {"genome.json": to_dict(self.genome),
+                 "probability.json": {"schema": "doppel.shadow-probability/v1", "genome_id": self.genome.id,
+                                      "offset_s": 30, "fit_end_ns": (self.start - 1) * 10**9,
+                                      "fit_sha256": label("training"), "weights": {"fair_up": 1}, "intercept": 0},
+                 "plan.json": self.plan, "trials.json": self.trials, "replay.json": self.replay,
                  "gates.json": self.gates, "promotion.json": report, **self.offshore}
         if self.genome.mode == "taker":
             hashes = {role: digest(encode(doc)) for name, doc in self.offshore.items()
@@ -213,6 +217,20 @@ class Bundle:
             self.timing["source_receipts_sha256"].update(hashes)
             src["offshore_receipts"]["sources_sha256"] = hashes
             src["taker_timing"]["source_sha256"] = digest(encode(self.timing))
+            forecasts, executions = [], []
+            for i, (a, b) in enumerate(self.trials["windows"]):
+                ts = (a + 30) * 10**9
+                event = {"market_id": str(a), "side": "BUY_UP", "window_ns": [a * 10**9, b * 10**9]}
+                forecasts.append({**event, "ts_ns": ts, "latest_input_receipt_ns": ts - 1})
+                executions.append({**event, "earliest_ns": ts, "latest_ns": ts + 999999,
+                                   "print_receipt_ns": ts + 20_000_000, "clock": "validated_venue_execution",
+                                   "execution_id": label(str(i))})
+            files["wallet-timing.json"] = {"schema": "doppel.wallet-timing/v1", "genome_id": self.genome.id,
+                "subject_id": label("wallet"), "replay_sha256": replay_hash,
+                "input_sha256": self.replay["verdict"]["evaluation"]["input_sha256"],
+                "plan_sha256": digest(encode(self.plan)), "execution_source_sha256": label("venue prints"),
+                "fit_end_ns": (self.start - 1) * 10**9, "forecasts": forecasts, "executions": executions,
+                "forecast_sha256": digest(encode(forecasts))}
             files["layer5b.json"] = self.timing
             names = ("markout_2s", "markout_10s", "paper_replay_slippage", "residual_correlation")
             doc = {"schema": "doppel.shadow-taker-measurements/v1", "genome_id": self.genome.id,
@@ -442,7 +460,7 @@ def test_promotion_cli_to_signed_maker_bundle_to_admission(tmp_path, v2):
         assert receipt["gates"]["verified_abstentions"] == 1
         doc = orjson.loads((report / "promotion.json").read_bytes())
         assert doc["trials"]["padded_with_p1"] == 0
-        assert doc["pbo"]["variants"] == 3 and doc["pbo"]["verified_abstentions"] == 1
+        assert doc["pbo"]["variants"] == 2 and doc["pbo"]["verified_abstentions"] == 1
         assert next(row["p"] for row in doc["family"]["members"]
                     if row["id"] == f"trial:{b.plan['attempts'][2]['trial_id']}") == 1.0
     else:
@@ -516,6 +534,8 @@ def test_watchdog_admission_requires_a_valid_bound_probability_before_receipt(tm
         return admit_shadow(b.genome, b.bundle, b.trust, receipt_dir,
                             simulation_sha256=simulation_digest(b.cfg), require_probability=True)
 
+    del b.approval["files"]["probability.json"]
+    b.sign()
     with pytest.raises(AdmissionRejected, match="signed candidate probability"):
         live()
     assert not receipt_path.exists()

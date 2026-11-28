@@ -123,7 +123,7 @@ from .census import LEN, window_of
 from ..tape.universe import ASSETS, HORIZONS
 from .flow import _ts
 from .market_opportunities import merge_identity, observable_identity, opportunity_panel, public_listings
-from .decision_book import GRID_S, scan
+from .decision_book import GRID_S, MAX_PRINT_DELAY_NS, scan, taker_cell_second
 from .intlbook import NS, px
 from .goldsky_proof import digest
 from .ledger import TokenMap
@@ -546,6 +546,9 @@ def bind_fill_receipts(fills, prints, mates, allocations, mate_known_tw=None):
         fill["first_compatible_tw"] = seen
         fill["conflict_tw"] = min(conflict, default=None)
         fill["receipt_tw"] = seen if not conflict else None
+        venue_ns = valid[0].venue_ms * 1_000_000 if valid else None
+        fill["execution_ns"] = (venue_ns if not conflict and seen is not None and venue_ns is not None
+                                and 0 <= seen - venue_ns <= MAX_PRINT_DELAY_NS else None)
         if valid and fill["role"] == "taker" and isinstance(call, Allocation) and call.total > 0:
             fill["shares"] = call.total
             fill["price"] = sum(p * q for p, q in call.levels) / call.total
@@ -875,17 +878,17 @@ def decision_table(root: Path, om_dir: Path | None, orders_path: Path, wallet: s
     takes = []
     for f in fills:
         t = f["receipt_tw"]
-        scope_time = t if t is not None else int(f["block_ts"]) * NS
+        scope_time = f.get("execution_ns") or t or int(f["block_ts"]) * NS
         if not lo <= scope_time < hi:
             continue
         info = tok.get(f["token"], {})
         if f["role"] == "maker" and info:
             stats["mapped_maker_fills"] += 1
         elif f["role"] == "taker":
-            takes.append({"tw": t, "token": f["token"], "idx": info.get("idx"), "side": f["side"],
+            takes.append({"tw": t, "execution_ns": f.get("execution_ns"), "token": f["token"], "idx": info.get("idx"), "side": f["side"],
                           "slug": info.get("slug"), "located": t is not None,
-                          "identity_observed": t is not None and observable_identity(info, t),
-                          "time_source": "compatible_transaction_print" if t is not None else "block_only",
+                          "identity_observed": f.get("execution_ns") is not None and observable_identity(info, f["execution_ns"]),
+                          "time_source": "validated_venue_execution" if f.get("execution_ns") is not None else "unbounded",
                           "block_ts": f["block_ts"]})
     located = {x["id"] for x in specs if x["kind"] == "order" and "row" in x}
     unlocated = set()
@@ -1819,7 +1822,7 @@ def fit_taker(T: dict) -> dict:
     takes, cells = T["takes"], grid_cells(T)
     out: dict = {"found": False, "n_takes": len(takes), "located_by_print": sum(t["located"] for t in takes),
                  "cells": len(cells), "cell_s": GRID_S}
-    if any(not t["located"] or t["tw"] is None for t in takes):
+    if any(not t["located"] or taker_cell_second(t) is None for t in takes):
         return out | {"verdict": None, "reason": "taker executions without observed print receipts cannot be assigned to decision cells"}
     if any(not t.get("identity_observed", True) for t in takes):
         return out | {"verdict": None, "reason": "market identity unavailable at a taker execution cutoff"}
@@ -1840,13 +1843,11 @@ def fit_taker(T: dict) -> dict:
     late_cells = set()
     t_cell, t_up = [], []
     for t in takes:
-        b = t["tw"] // NS
-        i = at.get((t["slug"], b - b % GRID_S))
+        i = at.get((t["slug"], taker_cell_second(t)))
         if i is not None:
-            if t.get("block_ts") is not None:
-                phase_end = (th[0], th[1], T.get("inputs", {}).get("to", math.inf) * NS)[ph[i]]
-                if t["block_ts"] * NS >= phase_end:
-                    late_cells.add(i)
+            phase_end = (th[0], th[1], T.get("inputs", {}).get("to", math.inf) * NS)[ph[i]]
+            if max(t["tw"], (t.get("block_ts") or 0) * NS) >= phase_end:
+                late_cells.add(i)
             y[i] += 1
             t_cell.append(i)
             t_up.append(float((t["side"] == "BUY") == (t["idx"] == 0)))

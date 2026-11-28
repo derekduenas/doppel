@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import math
 import sys
 from collections import Counter
@@ -14,7 +15,8 @@ from ..twin.engine import EPS, MIN_QTY, P_LAND, Quote, SimConfig, TakerOrder, Wi
 from ..twin.features import Features, RefStore, WindowRef
 from ..twin.flowfeat import FlowFeatures, ScoreCache, rtds_hours_present, uses_intl
 from ..twin.tape import NS, Book, WindowTape, iter_windows
-from .markout import tier_fee_usd
+from .markout import TIERS
+from .xvenue import PmusOrderFees
 from .promotion import newey_west
 
 
@@ -42,6 +44,8 @@ class Attempt:
     reasons: list[str] = field(default_factory=list)
     quote: Quote | None = None
 
+    fee_state: PmusOrderFees = field(default_factory=PmusOrderFees)
+
     def receipt(self) -> dict:
         q = self.quote
         return {
@@ -64,6 +68,7 @@ class ScenarioSim(WindowSim):
                  can_open: Callable[[int], bool] | None = None, stood_down: bool = False):
         super().__init__(genome, tape, reference, cfg, features=features, can_open=can_open,
                          stood_down=stood_down)
+        self.outcomes: list[tuple[int, int | None]] = []
         self.tier = tier
         self.size = size
         self.attempts: list[Attempt] = []
@@ -288,7 +293,12 @@ class ScenarioSim(WindowSim):
         self._annotate_fill(a, q.price, f)
 
     def _fill_attempt(self, a: Attempt, t: int, role: str, px: float, qty: float, via: str, ref_qty: float) -> None:
+        before = self.fees
         self._fill(t, role, a.side, px, qty, via, ref_qty)
+        coef, rebate = TIERS[self.tier]
+        fee = a.fee_state.charge(px, qty, coef=coef, rebate=rebate)
+        self.fees = before + fee
+        self.fills[-1]["fee"] = fee
         self._annotate_fill(a, px, qty)
 
     def _annotate_fill(self, a: Attempt, px: float, qty: float) -> None:
@@ -296,13 +306,25 @@ class ScenarioSim(WindowSim):
         a.value += px * qty
         self.fills[-1]["order"] = a.order
 
+    def _mid_c(self, t: int, outcome: int) -> float | None:
+        if t < self.E_ns:
+            return super()._mid_c(t, outcome)
+        i = bisect_right(self.outcomes, t, key=lambda event: event[0])
+        observed = self.outcomes[i - 1][1] if i else None
+        return None if observed is None else 100.0 * observed
+
+    def _result(self) -> dict:
+        if self.ref.outcome is None:
+            return {"net_c": None, "net_usd": None, "fees_usd": self.fees,
+                    "first_fill_ns": self.first_fill_ns, "stood_down": self.stood_down}
+        return super()._result()
+
     def _fill(self, t: int, role: str, side: str, px: float, qty: float, via: str, ref_qty: float) -> None:
         # Only realized costs change. The sealed rule still sees its own fee-adjusted features.
         fees_before = self.fees
         super()._fill(t, role, side, px, qty, via, ref_qty)
-        fee = tier_fee_usd(self.tier, px, qty) if role == "taker" else 0.0
-        self.fees = fees_before + fee
-        self.fills[-1]["fee"] = fee
+        self.fees = fees_before
+        self.fills[-1]["fee"] = 0.0
 
 
 @dataclass
@@ -310,26 +332,51 @@ class _Cell:
     tier: str
     size: int
     settled: list[tuple[int, float]] = field(default_factory=list)
-    open_spans: list[tuple[int, int]] = field(default_factory=list)
+    open_spans: list[tuple[int, int | None]] = field(default_factory=list)
     summaries: list[dict] = field(default_factory=list)
     counts: Counter[str] = field(default_factory=Counter)
 
     def simulate(self, g: Genome, wt: WindowTape, ref: WindowRef, cfg: SimConfig,
-                 features: Features | None, trace: Callable[[dict], None] | None) -> None:
-        day = wt.start // 86400
-        self.settled = [(end, net) for end, net in self.settled if (end - 1) // 86400 >= day]
-        self.open_spans = [(start, end) for start, end in self.open_spans if end > wt.start * NS]
-        realized = math.fsum(net for end, net in self.settled if end <= wt.start and (end - 1) // 86400 == day)
+                 features: Features | None, trace: Callable[[dict], None] | None,
+                 *, outcomes: list[tuple[int, int | None]]) -> None:
+        day_ns = 86400 * NS
+        midnight = wt.start * NS // day_ns * day_ns
+        self.settled = [(tw, net) for tw, net in self.settled if tw >= midnight]
+        self.open_spans = [(start, end) for start, end in self.open_spans if end is None or end > wt.start * NS]
+
+        def loss_stop(t: int) -> bool:
+            realized = math.fsum(net for tw, net in self.settled if t // day_ns == tw // day_ns and tw <= t)
+            return realized <= -g.risk.max_loss_per_day + 1e-12
 
         def can_open(t: int) -> bool:
-            return sum(start <= t < end for start, end in self.open_spans) < g.risk.max_open_windows
+            occupied = sum(start <= t and (end is None or t < end) for start, end in self.open_spans)
+            return occupied < g.risk.max_open_windows and not loss_stop(t)
 
         sim = ScenarioSim(g, wt, ref, cfg, tier=self.tier, size=self.size, features=features, can_open=can_open,
-                          stood_down=realized <= -g.risk.max_loss_per_day + 1e-12)
+                          stood_down=loss_stop(wt.start * NS))
+        sim.outcomes = outcomes
         result = sim.run()
-        self.settled.append((wt.end, result["net_usd"]))
-        if result["first_fill_ns"] is not None:
-            self.open_spans.append((result["first_fill_ns"], wt.end * NS))
+        # Payout revisions are new cash events. A later conflict cannot remove
+        # an already observed payout from earlier risk decisions.
+        exposure_from = result["first_fill_ns"]
+        credited = 0.0
+        settlement_ns = None
+        for tw, outcome in outcomes:
+            if outcome is None:
+                if exposure_from is None and result["first_fill_ns"] is not None:
+                    exposure_from = tw
+                net = 0.0
+                settlement_ns = None
+            else:
+                if exposure_from is not None:
+                    self.open_spans.append((exposure_from, tw))
+                    exposure_from = None
+                net = sim.cash + sim.inv * outcome - sim.fees
+                settlement_ns = tw
+            self.settled.append((tw, net - credited))
+            credited = net
+        if exposure_from is not None:
+            self.open_spans.append((exposure_from, None))
         entries = [a for a in sim.attempts if a.kind != "exit"]
         counts = Counter(reason for a in entries for reason in a.reasons)
         counts["attempted"] = len(entries)
@@ -342,7 +389,8 @@ class _Cell:
         counts["no_fill"] = len(entries) - counts["filled"] - counts["partial"]
         self.counts.update(counts)
         summary = {
-            "start": wt.start, "end": wt.end, "net_c": result["net_c"], "fees_usd": result["fees_usd"],
+            "start": wt.start, "end": wt.end, "settlement_ns": settlement_ns,
+            "net_c": round(100 * credited, 4) if settlement_ns is not None else None, "fees_usd": result["fees_usd"],
             "stood_down": result["stood_down"], "counts": dict(counts),
             "target_contracts": sum(a.target for a in entries),
             "executed_contracts": round(math.fsum(a.filled for a in entries), 6),
@@ -353,6 +401,9 @@ class _Cell:
                    "attempts": [a.receipt() for a in sim.attempts], "fills": sim.fills})
 
     def outputs(self) -> tuple[dict, dict]:
+        unresolved = [row["start"] for row in self.summaries if row["settlement_ns"] is None]
+        if unresolved:
+            raise ValueError(f"unsettled boundary: retained exposure, scenario net unmeasured; starts={unresolved}")
         if not self.counts["attempted"] or not self.counts["observed"]:
             raise ValueError(f"unavailable scenario, {self.tier} / {self.size}: {dict(self.counts)}")
         returns = [row["net_c"] for row in self.summaries]
@@ -366,6 +417,25 @@ class _Cell:
         return row, {**key, "counts": dict(self.counts), "fill_rate": filled / attempted,
                      "contract_completion": executed / target, "mean_net_c": total / len(returns),
                      "hac": newey_west(returns), "windows": self.summaries}
+
+
+def boundary_outcomes(store: RefStore, asset: str, start: int, end: int) -> list[tuple[int, int | None]]:
+    """Process both boundary histories by receipt, coalescing simultaneous revisions."""
+    updates: dict[int, dict[int, float | None]] = {}
+    for second in (start - 1, end - 1):
+        for tw, value in store._bounds.get(asset, {}).get(second, ()):
+            updates.setdefault(tw, {})[second] = value
+    known: dict[int, float | None] = {}
+    history: list[tuple[int, int | None]] = []
+    previous = None
+    for tw, revisions in sorted(updates.items()):
+        known.update(revisions)
+        opening, closing = known.get(start - 1), known.get(end - 1)
+        outcome = None if opening is None or closing is None else int(closing >= opening)
+        if outcome != previous:
+            history.append((tw, outcome))
+            previous = outcome
+    return history
 
 
 def replay_scenarios(data: Path, lab: Path | None, genome: Genome, start: int, end: int, cfg: SimConfig,
@@ -391,18 +461,20 @@ def replay_scenarios(data: Path, lab: Path | None, genome: Genome, start: int, e
     for wt in iter_windows(data, genome.universe.assets, genome.universe.horizons, start, end,
                            depth=sys.maxsize):
         pair = (wt.start, wt.end)
-        if pair not in expected:
-            continue
         if cache is not None and not rtds_hours_present(data, wt.start - 120, wt.end):
             wt.stats["rtds_missing"] = True
         ref = store.window_ref(wt.asset, wt.start, wt.end, genome.fair.vol_window_s)
         why = exclusion(genome, wt, ref, cfg.min_trade_coverage, cfg.max_inferred_share, cfg.max_unidentified_share)
-        if why is not None:
+        if pair not in expected and why != "unsettled":
+            continue
+        if why is not None and why != "unsettled":
             raise ValueError(f"canonical window {pair} unavailable for L2 scenarios: {why}")
         features = FlowFeatures(genome, ref, cfg.feature_config(), data, cache) if cache is not None else None
+        outcomes = boundary_outcomes(store, wt.asset, wt.start, wt.end)
         for cell in cells:
-            cell.simulate(genome, wt, ref, cfg, features, trace)
-        visits.append(pair)
+            cell.simulate(genome, wt, ref, cfg, features, trace, outcomes=outcomes)
+        if pair in expected:
+            visits.append(pair)
     if visits != windows:
         raise ValueError("L2 scenario tape does not reproduce the complete bound window panel")
     rows, diagnostics = zip(*(cell.outputs() for cell in cells), strict=True)

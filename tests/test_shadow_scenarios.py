@@ -61,9 +61,9 @@ def test_ioc_walks_l2_and_rebates_gross_fill_rounding():
     after = WindowSim(g, wt, ref, features=_Fair(g, ref)).run()
     assert before == after
     assert [(f["px"], f["qty"]) for f in result["fills"]] == [(0.50, 7), (0.53, 9), (0.54, 9)]
-    assert [f["fee"] for f in result["fills"]] == [0.036, 0.048, 0.048]
-    assert result["fees_usd"] == 0.132
-    assert result["net_c"] == pytest.approx((25 - (7 * 0.50 + 9 * 0.53 + 9 * 0.54) - 0.132) * 100)
+    assert [f["fee"] for f in result["fills"]] == [0.036, 0.048, 0.045]
+    assert result["fees_usd"] == 0.129
+    assert result["net_c"] == pytest.approx((25 - (7 * 0.50 + 9 * 0.53 + 9 * 0.54) - 0.129) * 100)
     row = sim.attempts[0].receipt()
     assert row["fill_vwap"] == pytest.approx((7 * 0.50 + 9 * 0.53 + 9 * 0.54) / 25)
     assert result["taker"]["fills"] == 1
@@ -150,6 +150,7 @@ def test_nine_cells_stream_same_windows_and_keep_partial_depth(monkeypatch, tmp_
     monkeypatch.setattr(scenarios, "iter_windows", window_iter)
     monkeypatch.setattr(scenarios.RefStore, "window_ref", lambda _, asset, start, end, vol: _ref(start))
     monkeypatch.setattr(scenarios.RefStore, "load_boundaries", lambda *_: None)
+    monkeypatch.setattr(scenarios, "boundary_outcomes", lambda _, asset, start, end: [(end * NS, 1)])
     traces = []
     panel = [(S, E), (E, E + 300)]
     rows, diagnostics = scenarios.replay_scenarios(tmp_path, None, g, S, E + 300, SimConfig(), panel,

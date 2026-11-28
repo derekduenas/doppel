@@ -90,7 +90,7 @@ def test_only_matching_execution_print_can_supply_fill_time():
 
 @pytest.mark.parametrize("row,reason", [
     ({"located": False, "tw": None}, "print receipts"),
-    ({"located": True, "tw": NS, "identity_observed": False}, "market identity"),
+    ({"located": True, "tw": NS, "execution_ns": NS, "identity_observed": False}, "market identity"),
 ])
 def test_taker_abstains_on_uncertain_time_or_market(row, reason):
     result = fit_taker({"takes": [row], "tok": {}, "res": {"grid": {}}, "fair": None})

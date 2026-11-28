@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 import sys
 
-from ..strategy.genome import Genome, from_dict
+from ..strategy.genome import Genome, from_dict, to_dict
 from ..strategy.registry import Registry
 from ..strategy.shadow_admission import (
     OFFSHORE_ROLES, SIGNATURE_DOMAIN, AdmissionRejected, AdmissionTrust, _canon,
@@ -122,13 +122,14 @@ def build_shadow_bundle(promotion_dir: Path, replay_artifact: Path, trial_ledger
     """
     paths = {"promotion.json": promotion_dir / "promotion.json", "plan.json": promotion_dir / "plan.json",
              "replay.json": replay_artifact, "trials.json": trial_ledger}
-    specific = ("layer5b.json", "taker-measurements.json") if genome.mode == "taker" else ("maker.json",)
+    specific = ("layer5b.json", "taker-measurements.json", "wallet-timing.json") if genome.mode == "taker" else ("maker.json",)
     for name in (*specific, "binance.json", "hyperliquid.json", "probability.json"):
         source = gate_results.parent / name
         if source.exists():
             paths[name] = source
     files = {name: _read(path, MAX_MODEL_BYTES) if name == "probability.json" else _read(path)
              for name, path in paths.items()}
+    files["genome.json"] = _canon(to_dict(genome))
     evidence = {name: _decode_evidence(name, raw) for name, raw in files.items()}
     gates = _fill_gates(genome, _decode_evidence("gates.json", _read(gate_results)), files, evidence)
     evidence["gates.json"], files["gates.json"] = gates, _canon(gates)

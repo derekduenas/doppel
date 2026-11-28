@@ -20,11 +20,13 @@ import orjson
 
 from ..lab import promotion
 from ..lab.layer5b import RECORDING_STREAMS
+from ..lab.shadow_trial_ledger import registered_no_entry
 from ..twin.cli import code_sha256
 from ..twin.engine import SimConfig
 from ..twin.evaluate import VERDICT_OPTIONS
 from ..twin.verdict import block_bootstrap_p
-from .genome import Genome
+from .genome import Genome, from_dict, validate
+from .wallet_timing import score_wallet_timing
 from .registry import Registry, protocol_matches
 from .shadow_archetypes import archetype, maker_evidence, requires_offshore
 from .shadow_probability import MAX_BYTES as MAX_MODEL_BYTES, parse_probability
@@ -150,11 +152,12 @@ def _verify_approval_metadata(approval, trust, genome, *, require_current=True):
     reference = approval.get("files")
     _require(isinstance(reference, dict) and all(_hex(digest) for digest in reference.values()),
              code, "approval has invalid artifact digests")
-    common = set(EVIDENCE_FILES)
-    specific = {"layer5b.json", "taker-measurements.json"} if genome.mode == "taker" else {"maker.json"}
+    _require("probability.json" in reference, "REJECT_UNMEASURED_GATE", "missing signed candidate probability")
+    common = set(EVIDENCE_FILES) | {"genome.json", "probability.json"}
+    specific = {"layer5b.json", "taker-measurements.json", "wallet-timing.json"} if genome.mode == "taker" else {"maker.json"}
     for name in common - set(reference):
         raise AdmissionRejected(REJECT_FOR.get(name, "REJECT_UNMEASURED_GATE"), f"missing {name} in approval")
-    _require(specific <= set(reference), "REJECT_UNMEASURED_GATE", "missing archetype evidence")
+    _require(specific <= set(reference), "REJECT_UNMEASURED_GATE", f"UNMEASURED: missing {sorted(specific - set(reference))}")
     extra = set(reference) - common - specific - {"probability.json"}
     _require(extra in (set(), OFFSHORE_FILES) and (not offshore or extra == OFFSHORE_FILES),
              "REJECT_UNMEASURED_GATE", "offshore evidence requires both canonical source receipts")
@@ -291,8 +294,19 @@ def _complete_ledger(genome, trust, approval, plan, ledger, reg, records, window
         abstentions = promotion.verified_abstentions(ledger, input_sha256, plan=plan) if v2 else None
     except (TypeError, ValueError, KeyError, OverflowError) as exc:
         raise AdmissionRejected(code, str(exc)) from exc
-    _require(abstentions is None or all(trials[i]["genome_id"] not in family for i in abstentions),
-             code, "fixed no-entry controls cannot replace a registered strategy trial")
+    for i in abstentions or ():
+        trial = trials[i]
+        if trial["abstention"]["schema"] == promotion.ABSTENTION_PROOF_SCHEMA:
+            _require(trial["genome_id"] not in family, code, "fixed no-entry controls cannot replace a registered trial")
+        else:
+            result = next((r for r in records if r.get("kind") == "result" and r.get("binding") is True
+                           and r.get("genome_id") == trial["genome_id"]), {})
+            _require(trial["genome_id"] in family and result.get("hash") == trial.get("registry_result_sha256")
+                     and result.get("protocol_unbound") is False
+                     and result.get("data_range") == [reg["eval_window"]["start_s"], reg["eval_window"]["end_s"]]
+                     and result["verdict"]["evaluation"].get("input_sha256") == input_sha256
+                     and registered_no_entry(result["verdict"], len(trial["returns_c"])),
+                     code, "no-entry proof lacks its binding zero-activity replay")
     return candidate, values, abstentions
 
 
@@ -377,6 +391,17 @@ def _measured_gates(genome, trust, evidence, approved, replay, windows):
             _require(result[name]["source_sha256"] == digest and measurements[name] == expected,
                      code, f"{name} disagrees with its signed measurement artifact")
         result["taker_timing"] = _taker_timing(genome, src, evidence["layer5b.json"], approved)
+        try:
+            subject = next(row["subject_id"] for row in evidence["plan.json"]["attempts"]
+                           if row["trial_id"] == approved["candidate_trial_id"])
+            wallet = score_wallet_timing(evidence["wallet-timing.json"], replay["windows"], genome_id=genome.id,
+                                         subject_id=subject, plan_sha256=approved["files"]["plan.json"],
+                                         replay_sha256=approved["files"]["replay.json"],
+                                         input_sha256=replay["verdict"]["evaluation"]["input_sha256"])
+        except (KeyError, TypeError, ValueError, StopIteration) as exc:
+            raise AdmissionRejected(code, f"UNMEASURED wallet taker timing: {exc}") from exc
+        _require(wallet["status"] == "MEASURED_PASS", "REJECT_GATE_FAILED", "wallet taker timing failed")
+        result["taker_timing"]["wallet"] = {**wallet, "source_sha256": approved["files"]["wallet-timing.json"]}
     else:
         maker_digest = approved["files"]["maker.json"]
         _require(all(src[name].get("source_sha256") == maker_digest for name in MAKER_GATES),
@@ -536,6 +561,9 @@ def _check_promotion(report, approved, windows, stats):
 
 def _verified_evidence(genome, trust, approved, evidence, simulation_sha256):
     try:
+        executable = from_dict(evidence["genome.json"])
+        _require(executable.universe.venue == "pmus" and executable.id == genome.id and not validate(executable),
+                 "REJECT_UNMEASURED_GATE", "signed executable PMUS genome differs or is invalid")
         replay = evidence["replay.json"]
         reg, records, windows, returns = _canonical_replay(genome, trust, approved, replay, simulation_sha256)
         candidate, values, abstentions = _complete_ledger(
@@ -545,12 +573,11 @@ def _verified_evidence(genome, trust, approved, evidence, simulation_sha256):
         measured = _measured_gates(genome, trust, evidence, approved, replay, windows)
         stats = _statistics(candidate, values, abstentions=abstentions)
         _check_promotion(evidence["promotion.json"], approved, windows, stats)
-        if "probability.json" in evidence:
-            try:
-                parse_probability(evidence["probability.json"], approved["files"]["probability.json"],
-                                  genome, before_ns=reg["eval_window"]["start_s"] * 10**9)
-            except (ValueError, KeyError, OverflowError) as exc:
-                raise AdmissionRejected("REJECT_UNMEASURED_GATE", f"invalid candidate probability: {exc}") from exc
+        try:
+            parse_probability(evidence["probability.json"], approved["files"]["probability.json"],
+                              genome, before_ns=reg["eval_window"]["start_s"] * 10**9)
+        except (ValueError, KeyError, OverflowError) as exc:
+            raise AdmissionRejected("REJECT_UNMEASURED_GATE", f"invalid candidate probability: {exc}") from exc
     except AdmissionRejected:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
@@ -576,11 +603,9 @@ def _statistics_match(stated, stats):
 
 
 def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_dir: Path, *,
-                 simulation_sha256: str, require_probability: bool = False) -> dict:
+                 simulation_sha256: str, require_probability: bool = True) -> dict:
     """Validate all proofs and issue an immutable receipt."""
     approved, approval_hash = _approval(bundle, trust, genome)
-    _require(not require_probability or "probability.json" in approved["files"],
-             "REJECT_UNMEASURED_GATE", "live Shadow requires a signed candidate probability model")
     evidence = {name: _artifact(bundle, approved, name, REJECT_FOR.get(name, "REJECT_UNMEASURED_GATE"))
                 for name in approved["files"]}
     start_ns, scenarios, measured, stats = _verified_evidence(genome, trust, approved, evidence, simulation_sha256)
@@ -595,7 +620,7 @@ def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_di
             "replay_sha256": approved["files"]["replay.json"], "trial_plan_sha256": trust.plan_sha256,
             "trial_ledger_sha256": approved["files"]["trials.json"], "trial_head_sha256": approved["trial_head_sha256"],
             "promotion_sha256": approved["files"]["promotion.json"],
-            "probability_sha256": approved["files"].get("probability.json"),
+            "genome_sha256": approved["files"]["genome.json"], "probability_sha256": approved["files"]["probability.json"],
             "n_trials": stats["trial_count"], "scenario_grid": scenarios, "gates": {**stats, **measured},
             "gate_statuses": {k: row["status"] for k, row in evidence["gates.json"]["gates"].items()}}
     if "trial_ledger_schema" in approved:

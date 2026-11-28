@@ -230,7 +230,7 @@ def canonical_trial_statistics(values, *, abstentions: Set[int] = frozenset()) -
     sharpes = np.asarray([m / sd for m, sd, _, _ in usable])
     variance = float(sharpes.var(ddof=1))
     sr_star = expected_max_sr(n, max(variance, 1 / (size - 1)))
-    overfit = pbo(rows.T)
+    overfit = pbo(rows[[i for i in range(n) if i not in abstentions]].T)
     boot = [1.0 if i in abstentions else
             block_bootstrap_p(row, VERDICT_OPTIONS["block"], VERDICT_OPTIONS["n_boot"], VERDICT_OPTIONS["seed"])
             for i, row in enumerate(rows)]
@@ -268,7 +268,8 @@ def verified_abstentions(ledger: dict, input_sha256: str, *, plan: dict | None =
         proof = row["abstention"]
         if proof["input_sha256"] != input_sha256:
             raise ValueError("abstention proof refers to a different sealed replay input")
-        actual[row["trial_id"]] = proof["policy_sha256"]
+        if proof["schema"] != shadow_trial_ledger.REPLAY_ABSTENTION:
+            actual[row["trial_id"]] = proof["policy_sha256"]
         indices.add(i)
     if plan is not None and plan.get("abstentions") != actual:
         raise ValueError("abstention proofs differ from the preregistered policies")
@@ -477,7 +478,8 @@ def _canonical_trial_inputs(ledger, results, sources):
         for row, stat in zip(trials, stats, strict=True)]}
     candidates = {selected[row["trial_id"]]: stat for row, stat in zip(trials, stats, strict=True)
                   if row["trial_id"] in selected}
-    variants = {"variants": [{"id": row["trial_id"], "net_c": row["returns_c"]} for row in trials]}
+    variants = {"variants": [{"id": row["trial_id"], "net_c": row["returns_c"]}
+                             for i, row in enumerate(trials) if i not in abstentions]}
     return summary, variants, candidates, overfit
 
 

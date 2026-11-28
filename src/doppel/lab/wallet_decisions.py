@@ -11,7 +11,7 @@ import orjson
 
 from ..tape.segment import atomic_write
 from ..tape.universe import HORIZONS
-from .decision_book import DEPTH_AGE_NS, GRID_S, scan
+from .decision_book import MAX_PRINT_DELAY_NS, DEPTH_AGE_NS, GRID_S, scan
 from .goldsky_proof import digest
 from .intlbook import NS
 from .market_opportunities import _inputs, _unchanged, merge_identity, observable_identity, public_listings
@@ -22,7 +22,7 @@ from .tradeallocation import Allocation, load_allocations
 
 MICRO = 1_000_000
 MS_NS = 1_000_000
-MAX_PRINT_DELAY_NS = 3 * NS
+
 SCHEMA = "doppel.wallet-decisions/v1"
 COVERAGE = ("goldsky_store_verified", "goldsky_pagination_complete", "chain_scan_complete",
             "block_time_window_verified")

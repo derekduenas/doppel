@@ -15,7 +15,7 @@ from test_shadow_admission import Bundle, encode, label, write
 class RunFixture:
     """Keep the real registry, ledger, signing and admission path and replace tape playback."""
 
-    def __init__(self, root: Path, monkeypatch):
+    def __init__(self, root: Path, monkeypatch, *, zero_activity=False):
         base = root / "base"
         base.mkdir()
         self.bundle = Bundle(base)
@@ -39,6 +39,9 @@ class RunFixture:
         monkeypatch.setattr(exporter, "_panel", lambda *args: (windows, True))
         alt = b.plan["attempts"][1]["genome_id"]
         failed = {**b.replay["verdict"], "decision": "CONTINUE"}
+        if zero_activity:
+            failed.update(windows_evaluated=len(windows), windows_traded=0, contracts=0,
+                          taker={"attempts": 0}, maker={"placed": 0})
         b.registry.record_result(alt, failed, (b.start, b.end))
         base_rows = b.replay["windows"]
         fail_rows = [{**row, "net_c": row["net_c"] - 1} for row in base_rows]

@@ -13,11 +13,12 @@ import orjson
 
 from ..lab.skilldecay import CLIP, LAM, watchdog_update
 from ..strategy.shadow_probability import ShadowProbability
-from ..twin.engine import fee_usd
+from ..lab.xvenue import API_COEF, API_REBATE, PmusOrderFees
 from ..twin.features import Features
 from ..twin.tape import Book, NS
 from .inputs import LiveWindow
 
+UNARMED = "UNARMED"
 HEALTHY = "HEALTHY"
 WARN = "WARN_THROTTLE_50"
 KILL = "KILL_DEMOTE_SHADOW"
@@ -25,7 +26,6 @@ MAX_BOOK_AGE = 3 * NS
 HORIZONS_NS = {"markout_500ms": NS // 2, "markout_2s": 2 * NS,
                "markout_10s": 10 * NS, "markout_60s": 60 * NS}
 OBSERVABLE = ("delta_log_loss", "markout_2s", "markout_10s")
-PROMO_FEE = 0.02085
 MARKETS_PER_BLOCK = 100
 BASELINE_BLOCKS = 20
 CONFIRM_BLOCKS = 20
@@ -75,11 +75,16 @@ def paper_marks(w: LiveWindow) -> dict[str, float | None]:
     return marks
 
 
-def _realized_net(w: LiveWindow, y: int) -> float:
-    costs = w.sim.g.costs
-    fees = math.fsum(fee_usd(PROMO_FEE if f["role"] == "taker" else costs.maker_fee_coef,
-                             f["px"], f["qty"], costs.fee_rounding) for f in w.sim.fills)
-    return round(w.sim.cash + w.sim.inv * y - fees, 6)
+def realized_promo_net(w: LiveWindow, y: int) -> float:
+    orders: dict[object, PmusOrderFees] = {}
+    charges = []
+    for i, fill in enumerate(w.sim.fills):
+        if fill["role"] == "taker":
+            key = fill.get("order") or ("single_fill", i)
+            if key not in orders:
+                orders[key] = PmusOrderFees()
+            charges.append(orders[key].charge(fill["px"], fill["qty"], coef=API_COEF, rebate=API_REBATE))
+    return round(w.sim.cash + w.sim.inv * y - math.fsum(charges), 6)
 
 
 def _delta_ll(row: dict) -> float | None:
@@ -137,7 +142,7 @@ class DecayBlocks:
 class ShadowWatchdog:
     model: ShadowProbability
     genome_id: str
-    state: str = HEALTHY
+    state: str = UNARMED
     pending: dict[str, dict] = field(default_factory=dict)
     ready: dict[str, dict] = field(default_factory=dict)
     detectors: dict[str, DecayBlocks] = field(default_factory=lambda: {
@@ -181,7 +186,7 @@ class ShadowWatchdog:
             "stage": "settlement", "window_id": w.slug, "ts_ns": t, "genome_id": self.genome_id,
             "forecast_sha256": forecast["record_sha256"], "p_hat": forecast["p_hat"],
             "p_mkt_mid": forecast["p_mkt_mid"], "realized_y": outcome,
-            "net_return_02085": None if outcome is None else _realized_net(w, outcome),
+            "net_return_02085": None if outcome is None else realized_promo_net(w, outcome),
             "e_value_running": e_value, **paper_marks(w), "monitor_eligible": active and not w.late,
         })
         self.ready[w.slug] = row
@@ -209,11 +214,13 @@ class ShadowWatchdog:
         self.block_rows = 0
         self.block_values = {name: [] for name in OBSERVABLE}
         decisions = {name: self.detectors[name].observe(value) for name, value in means.items()}
+        if self.state in (UNARMED, HEALTHY):
+            self.state = HEALTHY if all(metric.armed for metric in self.detectors.values()) else UNARMED
         warns = [name for name, (warn, _) in decisions.items() if warn]
         kills = [name for name, (_, kill) in decisions.items() if kill]
         events = []
         for phase, reasons in ((WARN, warns), (KILL, kills)):
-            if reasons and (phase == KILL or self.state == HEALTHY):
+            if reasons and (phase == KILL or self.state in (HEALTHY, UNARMED)):
                 self.state = phase
                 events.append({"state": phase, "window_id": row["window_id"], "metrics": reasons,
                                "delta_log_loss": means["delta_log_loss"], "markets_per_block": MARKETS_PER_BLOCK})

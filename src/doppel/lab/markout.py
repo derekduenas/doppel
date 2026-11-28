@@ -60,23 +60,25 @@ from typing import Callable, Iterator
 import numpy as np
 import orjson
 
+from .xvenue import API_COEF, API_REBATE, pmus_fee
+
 NS = 1_000_000_000
 HORIZONS = (0.5, 2.0, 10.0, 60.0)
 SETTLE = "settle"
 BLOCK_UNRESOLVED_S = 2.0      # block-time anchors leave horizons <= this empty
 N_BOOT = 2000
 EARLY, LATE = 2.0, 60.0
+
 TIERS: dict[str, tuple[float, float]] = {      # name -> (coef, rebated fraction); see module docstring
     "gateway_0095": (0.095, 0.0),
-    "api_base_0695": (0.0695, 0.0),
-    "api_live_rebated": (0.0695, 0.70),
+    "api_base_0695": (API_COEF, 0.0),
+    "api_live_rebated": (API_COEF, API_REBATE),
     "maker_0": (0.0, 0.0),
 }
 
 
 def tier_fee_usd(tier: str, px: float, qty: float) -> float:
     """Dollars for ONE fill of qty at px under a PM US fee tier (cent half-even, then the rebate)."""
-    from .xvenue import pmus_fee
     coef, rebate = TIERS[tier]
     return pmus_fee(px, qty, coef=coef, rebate=rebate)
 

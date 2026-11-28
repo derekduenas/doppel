@@ -235,6 +235,7 @@ class PaperSim(WindowSim):
     def _fill(self, t: int, role: str, side: str, px: float, qty: float, via: str, ref_qty: float) -> None:
         super()._fill(t, role, side, px, qty, via, ref_qty)
         f = self.fills[-1]
+        f["order"] = self._cur_oid
         self.rec("fill", t, role=role, side=side, px=px, qty=qty, fee=f["fee"], via=via, oid=self._cur_oid,
                  inv=round(self.inv, 6), cash=round(self.cash, 6), fees=round(self.fees, 6))
 

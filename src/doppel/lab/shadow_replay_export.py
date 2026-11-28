@@ -26,19 +26,22 @@ from ..twin.tape import NS, iter_windows
 from ..twin.verdict import verdict
 from .promotion import ABSTENTION_PLAN_SCHEMA, ABSTENTION_PROOF_SCHEMA, PBO_S
 from .shadow_scenarios import replay_scenarios
-from .shadow_trial_ledger import TrialLedger, read_plan
+from .shadow_trial_ledger import REPLAY_ABSTENTION, TrialLedger, read_plan, registered_no_entry
 
 RUN_SCHEMA = "doppel.shadow-replay-run-spec/v1"
 POLICY_SCHEMA = "doppel.shadow-fixed-abstention/v1"
 ABSTENTION_MAX_BOOK_AGE_NS = 3 * NS
 WINDOW_POLICY = {
-    "schema": "doppel.shadow-window-policy/v1",
+    "schema": "doppel.shadow-window-policy/v2",
+    "no_entry": "complete_contiguous_panel_with_observed_decisions_and_no_attempts",
     "eligibility": "canonical_twin_on_preregistered_panel_trial",
     "missing_returns": "reject_unaligned",
     "abstention_max_book_age_ns": ABSTENTION_MAX_BOOK_AGE_NS,
 }
 SCENARIO_POLICY = {
-    "schema": "doppel.shadow-scenario-policy/v1",
+    "schema": "doppel.shadow-scenario-policy/v2",
+    "settlement": "received_boundary_revisions",
+    "order_fee_cap": "half_even_cumulative_exact",
     "fees": {"api_live_rebated": [0.0695, 0.70], "api_base_0695": [0.0695, 0.0], "maker_0": [0.0, 0.0]},
     "sizes": [25, 100, 500],
     "depth": "full_sealed_l2",
@@ -138,6 +141,8 @@ def _panel(data: Path, genome: Genome, start: int, end: int, cfg: SimConfig) -> 
             complete = complete and _book_complete(window, ABSTENTION_MAX_BOOK_AGE_NS)
     if len(windows) < 2 * PBO_S or any(left[1] > right[0] for left, right in zip(windows, windows[1:])):
         raise ValueError("preregistered panel does not contain at least 32 nonoverlapping eligible windows")
+    span = windows[0][1] - windows[0][0]
+    complete = complete and windows == [(t, t + span) for t in range(start, end, span)]
     return windows, complete
 
 
@@ -198,6 +203,21 @@ def _abstention(root: Path, source: dict, policy_sha: str, input_sha: str, windo
     _local_reference(root, policy.get("fit_evidence"), policy["fit_evidence_sha256"])
     return {"schema": ABSTENTION_PROOF_SCHEMA, "policy_sha256": policy_sha, "input_sha256": input_sha,
             "windows_sha256": _sha(_canon(windows)), "observed_windows": len(windows), "entry_attempts": 0}
+
+
+def verified_no_entry(rows: list[dict]) -> bool:
+    """Only observed decision windows, with neither taker nor maker entry activity."""
+    for row in rows:
+        if (row.get("eligible") is not True or row.get("stood_down") is not False
+                or type(row.get("decisions")) is not int or row["decisions"] <= 0
+                or row.get("n_fills") != 0 or row.get("net_c") != 0):
+            return False
+        for field, counters in (("taker", ("attempts", "no_book", "risk_blocked", "empty_side")),
+                                ("maker", ("placed", "post_only_rejects", "no_book_rejects", "closed", "self_cross", "no_fair"))):
+            stats = row.get(field) or {}
+            if any(type(stats.get(k)) is not int or stats[k] != 0 for k in counters):
+                return False
+    return bool(rows)
 
 
 def _window_rows(rows: list[dict], grid: list[tuple[int, int]]) -> tuple[list[dict], list[float]]:
@@ -289,6 +309,10 @@ def export_run(run_spec: Path, run_spec_sha256: str, plan_file: Path, plan_sha25
         except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
             return "ERROR", None, _refusal(exc, roots), evidence
         evidence["registry_result_sha256"] = result["hash"]
+        if complete and registered_no_entry(reconstructed, len(windows)) and verified_no_entry(rows):
+            proof = {"schema": REPLAY_ABSTENTION, "input_sha256": input_sha, "genome_id": genome.id,
+                     "panel": [[w["start"], w["end"], w["decisions"], 0, 0] for w in rows]}
+            return "ABSTAIN", returns, "verified_replay_no_entry", {**evidence, "abstention": proof}
         if reconstructed["decision"] != "PASS":
             return "FAIL", returns, reconstructed["decision"], evidence
 

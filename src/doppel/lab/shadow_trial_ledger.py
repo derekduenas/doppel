@@ -18,6 +18,7 @@ from ..tape.segment import atomic_write, sync_directory
 PLAN_SCHEMA = "doppel.shadow-trial-plan/v2"
 LEDGER_SCHEMA = "doppel.shadow-trial-ledger/v2"
 ABSTENTION_SCHEMA = "doppel.shadow-trial-abstention/v1"
+REPLAY_ABSTENTION = "doppel.shadow-replay-no-entry/v1"
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 MAX_JOURNAL_BYTES = 4 * MAX_ARTIFACT_BYTES
 IDENTITY = ("trial_id", "genome_id", "subject_id", "variant_id")
@@ -99,6 +100,13 @@ def _window_grid(windows: object) -> list[list[int]]:
     return result
 
 
+def registered_no_entry(verdict: dict, count: int) -> bool:
+    """Corroborate a no-entry panel with the independently pinned canonical registry result."""
+    return (verdict.get("decision") in {"CONTINUE", "KILL"} and verdict.get("windows_evaluated") == count
+            and verdict.get("windows_traded") == 0 and verdict.get("contracts") == 0
+            and verdict.get("taker", {}).get("attempts") == 0 and verdict.get("maker", {}).get("placed") == 0)
+
+
 def _validate_terminal(row: object, seq: int, previous: str, count: int, windows_sha256: str) -> None:
     if not isinstance(row, dict):
         raise ValueError("expected terminal trial row")
@@ -123,6 +131,17 @@ def _validate_terminal(row: object, seq: int, previous: str, count: int, windows
         proof = row.get("abstention")
         if not isinstance(proof, dict):
             raise ValueError("abstention requires complete observed no-entry evidence")
+        if proof.get("schema") == REPLAY_ABSTENTION:
+            panel = proof.get("panel")
+            if (set(proof) != {"schema", "input_sha256", "genome_id", "panel"}
+                    or not isinstance(panel, list) or len(panel) != count or not _hex(row.get("registry_result_sha256"))
+                    or not _hex(proof.get("input_sha256")) or proof["input_sha256"] != row.get("input_sha256")
+                    or proof.get("genome_id") != row["genome_id"] or any(v != 0 for v in returns)
+                    or not all(isinstance(w, list) and len(w) == 5 and all(type(x) is int for x in w)
+                               and w[2] > 0 and w[3:] == [0, 0] for w in panel)
+                    or _sha(_canon([w[:2] for w in panel])) != windows_sha256):
+                raise ValueError("replay no-entry evidence is incomplete or contains attempts")
+            return
         expected = {"schema": ABSTENTION_SCHEMA, "policy_sha256": proof.get("policy_sha256"),
                     "input_sha256": proof.get("input_sha256"), "windows_sha256": windows_sha256,
                     "observed_windows": count, "entry_attempts": 0}
@@ -296,7 +315,8 @@ class TrialLedger:
         if any(row.get(key) != val for key, val in attempt.items()):
             raise ValueError("terminal trial differs from the preregistered identity")
         policy = self._abstentions.get(attempt["trial_id"])
-        if row["disposition"] == "ABSTAIN" and row["abstention"]["policy_sha256"] != policy:
+        if (row["disposition"] == "ABSTAIN"
+                and row["abstention"].get("policy_sha256") != policy):
             raise ValueError("abstention requires the preregistered policy digest")
         if policy is not None and row["disposition"] in ("PASS", "FAIL"):
             raise ValueError("trial disposition contradicts the planned abstention policy")
