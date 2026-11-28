@@ -45,11 +45,11 @@ Owner spec, 2026-11-28, with lead amendments below. **Amendments take precedence
 ## Tied P1
 
 6. **One fee module** (`shadow_scenarios.py:299`, `paper/watchdog.py:78`, `paper/epoch.py:140`). The canonical PM US
-   fee is `lab/markout.py`'s scenario table and `pmus_fee`. `api_live_rebated` is coefficient 0.0695 with 70% of the
+   fee is `lab/xvenue.py:pmus_fee` (with `lab/markout.py`'s scenario table). `api_live_rebated` is coefficient 0.0695 with 70% of the
    *cent-rounded* fee rebated. 0.02085·p(1−p) is only its unrounded approximation, so the hard-coded
    `PROMO_FEE = 0.02085` in `watchdog.py:28` and `taker_entries.py:33` must not be the definition. Keep every
    existing scenario, including `api_base_0695` and the `gateway_0095` bound, and passive maker at 0. Kalshi:
-   reuse the formula already in the repo (`lab/xvenue.py`); do not re-derive it. The spec's "cumulative per-order
+   reuse `lab/xvenue.py:kalshi_fee`; do not re-derive it. The spec's "cumulative per-order
    cap" has no cited source in the repo. Implement it only with a citation to the venue's fee schedule; otherwise
    leave it out and list it as open. Regression: every former call site returns the same value as `pmus_fee` on a
    grid of prices and sizes.
