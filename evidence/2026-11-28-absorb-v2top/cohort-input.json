@@ -1,0 +1,11 @@
+{
+  "candidates": [
+    "0x596b928ea8168b239c9d846282777f79030c21e5",
+    "0x4343e9a79b35c4b5bde8a8a4573fce09d133d2aa",
+    "0x72e550c3a5a33c2f167cab44372fcaed6bf2f533",
+    "0xe8d68fd271ad704a55f9bb0e4fc6276ee9adc964"
+  ],
+  "controls": [],
+  "rule": "cohort v1+v2 triage (prereg 26c33c6), v2 snipers in the top 15 not yet absorbed",
+  "sha256": "48ddbaaa51cfebf6868ef7345e0d7367dae79d558ae0ac82415cbe54fa11efbd"
+}

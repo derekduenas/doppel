@@ -1,0 +1,5 @@
+wallet	role	state	status	causes	chain_error	fills	tokens	tokens_with_share_residual	max_share_residual	cash_residual	completing_share_of_buys	paired_share_of_holding_time	longest_one_sided_s	splits	merges	redeems	transfers
+0x596b928ea8168b239c9d846282777f79030c21e5	cand	done	reconciled			6081	582	0	0.0	0.0				0	0	0	375
+0x4343e9a79b35c4b5bde8a8a4573fce09d133d2aa	cand	done	reconciled			274	309	0	0.0	0.0				0	0	0	153
+0x72e550c3a5a33c2f167cab44372fcaed6bf2f533	cand	done	reconciled			135	48	0	0.0	0.0				0	0	0	24
+0xe8d68fd271ad704a55f9bb0e4fc6276ee9adc964	cand	done	reconciled			3539	1942	0	0.0	0.0				0	0	0	626

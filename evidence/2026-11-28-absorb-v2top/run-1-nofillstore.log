@@ -1,0 +1,13 @@
+{"cohort_sha256":"48ddbaaa51cfebf6868ef7345e0d7367dae79d558ae0ac82415cbe54fa11efbd","wallets":4,"days":1.0,"run_budget_rows":null,"max_rows_per_wallet":40000,"worst_case_rows":160000,"worst_case_usd":1.6,"ledger_before":{"rows":2955951,"usd_est":29.5595,"cap_rows":7000000,"cap_usd":70.0,"reserved_rows":0,"remaining_rows":4044049}}
+{"wallet":"0x596b928ea8168b239c9d846282777f79030c21e5","role":"cand","rows":6081,"truncated":false}
+{"wallet":"0x4343e9a79b35c4b5bde8a8a4573fce09d133d2aa","role":"cand","rows":274,"truncated":false}
+{"wallet":"0x72e550c3a5a33c2f167cab44372fcaed6bf2f533","role":"cand","rows":135,"truncated":false}
+{"wallet":"0xe8d68fd271ad704a55f9bb0e4fc6276ee9adc964","role":"cand","rows":3539,"truncated":false}
+{"done":true,"rows":2965980,"usd_est":29.6598,"cap_rows":7000000,"cap_usd":70.0,"reserved_rows":0,"remaining_rows":4034020}
+goldsky_exit=0
+{"wallet":"0x596b928ea8168b239c9d846282777f79030c21e5","status":"not_reconciled","causes":["goldsky_store_unverified","fill_transaction_legs_disagree","fill_orders_disagree","goldsky_missing_fill_txs","share_residual","cash_residual"],"chain_error":null,"requests":455}
+{"wallet":"0x4343e9a79b35c4b5bde8a8a4573fce09d133d2aa","status":"not_reconciled","causes":["goldsky_store_unverified","fill_transaction_legs_disagree","fill_orders_disagree","goldsky_missing_fill_txs","share_residual","cash_residual"],"chain_error":null,"requests":663}
+{"wallet":"0x72e550c3a5a33c2f167cab44372fcaed6bf2f533","status":"not_reconciled","causes":["goldsky_store_unverified","fill_transaction_legs_disagree","fill_orders_disagree","goldsky_missing_fill_txs","share_residual","cash_residual"],"chain_error":null,"requests":742}
+{"wallet":"0xe8d68fd271ad704a55f9bb0e4fc6276ee9adc964","status":"not_reconciled","causes":["goldsky_store_unverified","fill_transaction_legs_disagree","fill_orders_disagree","goldsky_missing_fill_txs","share_residual","cash_residual"],"chain_error":null,"requests":1425}
+{"cohort_sha256":"48ddbaaa51cfebf6868ef7345e0d7367dae79d558ae0ac82415cbe54fa11efbd","window_blocks":[97963820,98021416],"window_time":[1795651200,1795737600],"wallets":4,"done":4,"reconciled":0,"not_reconciled":4,"pending":0,"not_started":0,"causes":{"goldsky_store_unverified":4,"fill_transaction_legs_disagree":4,"fill_orders_disagree":4,"goldsky_missing_fill_txs":4,"share_residual":4,"cash_residual":4},"stopped":null,"rpc":{"https://polygon-bor-rpc.publicnode.com":{"requests":793,"benched":0,"errors":{}},"https://polygon.drpc.org":{"requests":632,"benched":0,"errors":{}}},"requests":1425}
+absorb_exit=0

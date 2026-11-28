@@ -1,0 +1,34 @@
+{
+  "cohort_sha256": "48ddbaaa51cfebf6868ef7345e0d7367dae79d558ae0ac82415cbe54fa11efbd",
+  "window_time": [
+    1795651200,
+    1795737600
+  ],
+  "window_blocks": [
+    97963820,
+    98021416
+  ],
+  "routes": {
+    "eth_blockNumber": [
+      "https://polygon-bor-rpc.publicnode.com",
+      "https://polygon.drpc.org"
+    ],
+    "eth_call": [
+      "https://polygon.drpc.org"
+    ],
+    "eth_getBlockByNumber": [
+      "https://polygon-bor-rpc.publicnode.com",
+      "https://polygon.drpc.org"
+    ],
+    "eth_getCode": [
+      "https://polygon.drpc.org"
+    ],
+    "eth_getLogs": [
+      "https://polygon-bor-rpc.publicnode.com"
+    ],
+    "eth_getTransactionReceipt": [
+      "https://polygon-bor-rpc.publicnode.com",
+      "https://polygon.drpc.org"
+    ]
+  }
+}

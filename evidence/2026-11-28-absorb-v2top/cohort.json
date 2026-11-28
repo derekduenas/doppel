@@ -1,0 +1,117 @@
+{
+  "summary": {
+    "cohort_sha256": "48ddbaaa51cfebf6868ef7345e0d7367dae79d558ae0ac82415cbe54fa11efbd",
+    "window_blocks": [
+      97963820,
+      98021416
+    ],
+    "window_time": [
+      1795651200,
+      1795737600
+    ],
+    "wallets": 4,
+    "done": 4,
+    "reconciled": 4,
+    "not_reconciled": 0,
+    "pending": 0,
+    "not_started": 0,
+    "causes": {},
+    "stopped": null,
+    "rpc": {
+      "https://polygon-bor-rpc.publicnode.com": {
+        "requests": 0,
+        "benched": 0,
+        "errors": {}
+      },
+      "https://polygon.drpc.org": {
+        "requests": 0,
+        "benched": 0,
+        "errors": {}
+      }
+    },
+    "requests": 0
+  },
+  "rows": [
+    {
+      "wallet": "0x596b928ea8168b239c9d846282777f79030c21e5",
+      "status": "reconciled",
+      "causes": "",
+      "fills": 6081,
+      "tokens": 582,
+      "tokens_with_share_residual": 0,
+      "max_share_residual": 0.0,
+      "cash_residual": 0.0,
+      "completing_share_of_buys": null,
+      "paired_share_of_holding_time": null,
+      "longest_one_sided_s": null,
+      "splits": 0,
+      "merges": 0,
+      "redeems": 0,
+      "transfers": 375,
+      "role": "cand",
+      "state": "done",
+      "chain_error": null
+    },
+    {
+      "wallet": "0x4343e9a79b35c4b5bde8a8a4573fce09d133d2aa",
+      "status": "reconciled",
+      "causes": "",
+      "fills": 274,
+      "tokens": 309,
+      "tokens_with_share_residual": 0,
+      "max_share_residual": 0.0,
+      "cash_residual": 0.0,
+      "completing_share_of_buys": null,
+      "paired_share_of_holding_time": null,
+      "longest_one_sided_s": null,
+      "splits": 0,
+      "merges": 0,
+      "redeems": 0,
+      "transfers": 153,
+      "role": "cand",
+      "state": "done",
+      "chain_error": null
+    },
+    {
+      "wallet": "0x72e550c3a5a33c2f167cab44372fcaed6bf2f533",
+      "status": "reconciled",
+      "causes": "",
+      "fills": 135,
+      "tokens": 48,
+      "tokens_with_share_residual": 0,
+      "max_share_residual": 0.0,
+      "cash_residual": 0.0,
+      "completing_share_of_buys": null,
+      "paired_share_of_holding_time": null,
+      "longest_one_sided_s": null,
+      "splits": 0,
+      "merges": 0,
+      "redeems": 0,
+      "transfers": 24,
+      "role": "cand",
+      "state": "done",
+      "chain_error": null
+    },
+    {
+      "wallet": "0xe8d68fd271ad704a55f9bb0e4fc6276ee9adc964",
+      "status": "reconciled",
+      "causes": "",
+      "fills": 3539,
+      "tokens": 1942,
+      "tokens_with_share_residual": 0,
+      "max_share_residual": 0.0,
+      "cash_residual": 0.0,
+      "completing_share_of_buys": null,
+      "paired_share_of_holding_time": null,
+      "longest_one_sided_s": null,
+      "splits": 0,
+      "merges": 0,
+      "redeems": 0,
+      "transfers": 626,
+      "role": "cand",
+      "state": "done",
+      "chain_error": null
+    }
+  ],
+  "shared_verified_signers": []
+}
