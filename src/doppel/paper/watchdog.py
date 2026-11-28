@@ -80,7 +80,8 @@ def realized_promo_net(w: LiveWindow, y: int) -> float:
     charges = []
     for i, fill in enumerate(w.sim.fills):
         if fill["role"] == "taker":
-            key = fill.get("order") or ("single_fill", i)
+            order = w.sim.fill_order_ids[i] if i < len(w.sim.fill_order_ids) else None
+            key = order if order is not None else ("single_fill", i)
             if key not in orders:
                 orders[key] = PmusOrderFees()
             charges.append(orders[key].charge(fill["px"], fill["qty"], coef=API_COEF, rebate=API_REBATE))

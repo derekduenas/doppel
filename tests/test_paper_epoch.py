@@ -95,7 +95,13 @@ def test_admitted_monitor_commits_canonical_paper_marks_and_resumes(tmp_path, mo
     assert monitor["decay_watchdog"]["status"] == "UNMEASURED"
     assert monitor["e_value"]["reason"] == "awaiting_complete_block"
     assert monitor["e_value"]["n_windows"] == 1
-    assert monitor["epoch_net_c"] == round(row["net_usd"] * 100, 4)
+    from doppel.lab.xvenue import API_COEF, API_REBATE, pmus_fee
+    taker_fills = [r for r in iter_records(target) if r["k"] == "fill" and
+                   r["slug"] == row["slug"] and r["role"] == "taker"]
+    # Each taker fill in this fixture is a separate order.
+    assert len({r["oid"] for r in taker_fills}) == len(taker_fills)
+    fees = sum(pmus_fee(r["px"], r["qty"], coef=API_COEF, rebate=API_REBATE) for r in taker_fills)
+    assert monitor["epoch_net_c"] == round((row["gross_usd"] - fees) * 100, 4)
     if mode == "maker":
         return  # this fixture has complete native volume and fills
     if mode == "taker":

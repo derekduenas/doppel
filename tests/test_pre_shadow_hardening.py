@@ -123,8 +123,9 @@ def test_one_cent_rounding_is_identical_for_shadow_and_epoch():
     w = LiveWindow("btc", "5m", S, g, SimConfig(), RefLive())
     w.wt.source = "ws"
     w.wt.books = [book(t) for t in range(S * NS - NS, E * NS, NS)]
-    w.sim.fills = [{"role": "taker", "order": "one", "t_ns": S * NS, "qty": 1, "px": .5,
+    w.sim.fills = [{"role": "taker", "t_ns": S * NS, "qty": 1, "px": .5,
                     "markout_c": {"2": 0, "10": 0}} for _ in range(3)]
+    w.sim.fill_order_ids = ["one"] * 3
     w.sim.cash, w.sim.inv = -1.5, 3
     actual = realized_promo_net(w, 1)
     assert actual == 1.485
@@ -212,6 +213,6 @@ def test_single_fill_fee_grid_across_replay_markout_and_shadow():
                     assert result["contracts"] == qty and result["fees_usd"] == fee
                 if tier == "api_live_rebated":
                     w = LiveWindow("btc", "5m", S, g, SimConfig(), RefLive())
-                    w.sim.fills = [{"role": "taker", "order": "a", "px": px, "qty": qty}]
+                    w.sim.fills = [{"role": "taker", "px": px, "qty": qty}]
                     w.sim.cash, w.sim.inv = -px * qty, qty
                     assert realized_promo_net(w, 1) == pytest.approx((1 - px) * qty - fee)
