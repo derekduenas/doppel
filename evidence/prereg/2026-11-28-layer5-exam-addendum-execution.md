@@ -34,3 +34,10 @@ The rules, code (9eac081), inputs, seeds and pass thresholds of `2026-11-28-laye
 - Fix: the 12 reference stream directories from the sealed root ship byte-for-byte in release asset `exam-refs.tar` (sha256 6970497c…).
   - All 307 files are verified against Apex's sha256 list.
   - The job fails before the exam if the staged stream set differs from the expected one.
+
+## Update 2026-11-28 ~22:58 UTC: seeds 2 and 3 move to GitHub
+
+On the owner's instruction, seeds 271067 and 271091 run on GitHub Actions (run 46198969733, same workflow, same pinned
+code 9eac081, tape and reference inputs as seed 1). The Apex seed 271067 run, started after the cohort freeze, was
+stopped about 20 minutes in, before it produced any result. Its partial output is kept at
+`/var/tmp/doppel-exam/apex-stopped-271067-b` and is not used. Seed 271091 never started on Apex.
