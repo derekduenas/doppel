@@ -33,6 +33,8 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 import math
+import os
+import subprocess
 from pathlib import Path
 
 import orjson
@@ -365,9 +367,42 @@ def _records(root: Path, stream: str, t_from: int, t_to: int, *, strict: bool = 
                 yield rec
 
 
+def _native_replay(binary: Path, root: Path, stream: str, t_from: int, t_to: int,
+                   book: IntlBook) -> Iterator[list[Item]]:
+    """Consume the native record stream. A missing footer is a replay failure."""
+    constructors = (LevelEvent, Print, Reset)
+    with subprocess.Popen([str(binary), str(root), stream, str(t_from), str(t_to)],
+                          stdout=subprocess.PIPE) as process:
+        assert process.stdout is not None
+        summary = None
+        try:
+            for line in process.stdout:
+                row = orjson.loads(line)
+                if summary is not None:
+                    raise ValueError("native CLOB replay returned data after its footer")
+                if isinstance(row[0], int):
+                    summary = row
+                else:
+                    yield [constructors[event[0]](*event[1:]) for event in row]
+            if process.wait() != 0 or summary is None:
+                raise ValueError("native CLOB replay failed or returned an incomplete stream")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+        book.dropped, counts, book.spans, book.market_of, levels = summary
+        book.levels = {asset: {(price, side): size for price, side, size in rows}
+                       for asset, rows in levels.items()}
+        book.clock_counts.update(counts)
+
+
 def replay(root: Path, stream: str, t_from: int, t_to: int, book: IntlBook, *, strict: bool = False,
            book_cache: Path | None = None) -> Iterator[list[Item]]:
     """Yield events grouped by captured record in [t_from, t_to). Missing segments reset the book."""
+    native_dir = os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR")
+    if (native_dir and strict and book.strict_clocks and book_cache is None
+            and not (book.levels or book.spans or book.market_of or book.clock_counts or book.dropped)):
+        yield from _native_replay(Path(native_dir).resolve() / "intlbook_native", root, stream, t_from, t_to, book)
+        return
     for rec in _records(root, stream, t_from, t_to, strict=strict, book_cache=book_cache):
         items = book.feed(rec, cached=book_cache is not None)
         if items:

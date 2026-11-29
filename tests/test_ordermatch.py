@@ -459,3 +459,48 @@ def test_cli_end_to_end(tmp_path, capsys):
     # same answers as the in-memory tape
     doc2, rows2, _ = run(tmp_path / "tape", op, T0, T0 + 3600, [W])
     assert doc2["tape"]["reset:connect"] == 1 and {r["order_id"]: r["outcome"] for r in rows2} == got
+
+
+@pytest.mark.parametrize("slice_s", [0, 2])
+def test_native_matcher_tool_output_byte_parity(tmp_path, monkeypatch, slice_s):
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from doppel.lab import ordermatch_native, orderreplay
+
+    # Isolate the matcher kernels from the optional native book reader. The
+    # cross-language book-reader test exercises the combined path separately.
+    monkeypatch.delenv("DOPPEL_RUST_BOOKMATCH_DIR", raising=False)
+    rustc = shutil.which("rustc")
+    if not rustc:
+        local = Path.home() / ".cargo" / "bin" / "rustc"
+        rustc = str(local) if local.is_file() else None
+    if not rustc:
+        pytest.skip("rustc is required to check native matcher parity")
+    name = "libordermatch_native.dylib" if sys.platform == "darwin" else "libordermatch_native.so"
+    source = Path(__file__).resolve().parents[1] / "crates/doppel-tape/src/ordermatch_native.rs"
+    subprocess.run([rustc, "--edition=2021", "--crate-type=cdylib", "-O", str(source), "-o", str(tmp_path / name)],
+                   check=True)
+    native = ordermatch_native._library(str(tmp_path))
+
+    tape = tmp_path / "tape"
+    writer = SegmentWriter(tape, "clob_btc_5m")
+    for ms, msg in FRAMES:
+        writer.append(orjson.dumps(msg).decode(), tw=(MS + ms) * 1_000_000)
+    writer.close()
+    decoded = tmp_path / "decoded.jsonl"
+    decoded.write_bytes(b"".join(orjson.dumps(row | {"verified": True}) + b"\n"
+                                for o in CASES for row in orow(o)))
+    for t_to in (T0 + 9, T0 + 3600):
+        artifacts = []
+        for mode in (None, native):
+            monkeypatch.setattr(ordermatch_native, "matcher", lambda: mode)
+            args = ["--data", str(tape), "--orders", str(decoded), "--from", str(T0), "--to", str(t_to)]
+            out = tmp_path / ("native" if mode else "python")
+            assert main([*args, "--out", str(out), "--min-orders", "1", "--slice-s", str(slice_s)]) == 0
+            assert orderreplay.main([*args, "--out", str(out), "--ordermatch-dir", str(out)]) == 0
+            artifacts.append({path.name: path.read_bytes() for path in out.iterdir()})
+        assert artifacts[0] == artifacts[1]
+        assert artifacts[0]["orders.jsonl"]

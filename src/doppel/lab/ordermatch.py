@@ -81,6 +81,7 @@ import numpy as np
 import orjson
 import pyarrow.parquet as pq
 
+from . import ordermatch_native
 from .flow import _ts
 from .intlbook import NS, IntlBook, Item, LevelEvent, Print, px, replay
 from .ordertape import STATE_DIR, committed_parts
@@ -337,10 +338,17 @@ def build_tape(root: Path, streams: list[str], t_from: int, t_to: int, tokens: s
 def _fill_prints(o: Order, tape: LevelTape) -> dict[str, Print | None]:
     """Bind a fill time to a unique venue instant with compatible transaction evidence."""
     out: dict[str, Print | None] = {}
+    native = ordermatch_native.matcher()
     for tx, (shares, block_ts) in o.fills.items():
         allocation = tape.allocations.get(tx)
         compatible = []
         records = tape.prints_tx.get(tx, ())
+        if native is not None:
+            selected = ordermatch_native.fill_print(native, records, o, block_ts, shares, allocation,
+                                                      tape.mate, PRINT_BLOCK_TOL_MS)
+            if selected is not NotImplemented:
+                out[tx] = selected
+                continue
         for q in records:
             if block_ts is None or abs(q.venue_ms - block_ts * 1000) > PRINT_BLOCK_TOL_MS:
                 continue
@@ -402,19 +410,46 @@ def _canonical(k: Key, tape: LevelTape) -> Key:
 
 def _order_pairs(o: Order, k: Key, indexed: Iterable[tuple[int, LevelEvent]], canonical: Key, p: Params,
                  shift_ms: int, prints: dict[str, Print | None], pairs: list, counts: Counter,
-                 rejected: Counter, owners: dict[tuple, set[str]]) -> None:
+                 rejected: Counter, owners: dict[tuple, set[str]], *,
+                 native_window: tuple[ordermatch_native.PlacementWindow, int, _Window] | None = None) -> None:
     """Candidate adds of one order among (index, event) of its key, appended to ``pairs``."""
     anchor = o.created_ms + shift_ms
     located = [q for q in prints.values() if q]
     cutoff_ms = min((q.venue_ms + shift_ms for q in located), default=None)
     cutoff_tw = min((q.tw_ns + shift_ms * 1_000_000 for q in located), default=None)
+    native = ordermatch_native.matcher()
+    if native is not None:
+        if native_window is not None:
+            window, i0, pinned = native_window
+            scan = window.scan(native, i0 - pinned.base, anchor + p.lo_ms, anchor + p.hi_ms,
+                               cutoff_ms, cutoff_tw, o.size, p.tol(o.size))
+            if scan is not None:
+                matches, rejected_count = scan
+                if rejected_count:
+                    rejected[o.order_id] += rejected_count
+                indexed = ((pinned.base + j, pinned.buf[j]) for j in matches)
+        else:
+            entries = list(indexed)
+            scan = ordermatch_native.PlacementWindow([e for _, e in entries]).scan(
+                native, 0, anchor + p.lo_ms, anchor + p.hi_ms, cutoff_ms, cutoff_tw, o.size, p.tol(o.size))
+            if scan is not None:
+                matches, rejected_count = scan
+                if rejected_count:
+                    rejected[o.order_id] += rejected_count
+                indexed = (entries[j] for j in matches)
+            else:
+                indexed = entries
+    else:
+        scan = None
+
     for i, e in indexed:
         ms = e.venue_ms
-        if not anchor + p.lo_ms <= ms <= anchor + p.hi_ms or e.delta <= 0 or not p.near(e.delta, o.size):
-            continue
-        if (cutoff_ms is not None and ms > cutoff_ms) or (cutoff_tw is not None and e.tw_ns >= cutoff_tw):
-            rejected[o.order_id] += 1
-            continue
+        if scan is None:
+            if not anchor + p.lo_ms <= ms <= anchor + p.hi_ms or e.delta <= 0 or not p.near(e.delta, o.size):
+                continue
+            if (cutoff_ms is not None and ms > cutoff_ms) or (cutoff_tw is not None and e.tw_ns >= cutoff_tw):
+                rejected[o.order_id] += 1
+                continue
         physical = (canonical, ms, round(e.delta, 6))
         pairs.append((abs(ms - anchor), o.order_id, k, i, physical))
         counts[o.order_id] += 1
@@ -424,6 +459,14 @@ def _order_pairs(o: Order, k: Key, indexed: Iterable[tuple[int, LevelEvent]], ca
 def _greedy(pairs: list, owners: dict[tuple, set[str]], selected: dict[str, tuple[Key, int]],
             contenders: dict[str, int]) -> None:
     """Nearest pair first: one physical add per order and one order per physical add."""
+    native = ordermatch_native.matcher()
+    if native is not None:
+        accepted = ordermatch_native.greedy(native, pairs)
+        if accepted is not None:
+            for _, oid, k, i, physical in accepted:
+                selected[oid] = (k, i)
+                contenders[oid] = len(owners[physical])
+            return
     used = set()
     for _, oid, k, i, physical in sorted(pairs):
         if oid not in selected and physical not in used:
@@ -1144,14 +1187,20 @@ def _match_sliced(orders: list[Order], tape: _SlicedTape, p: Params, prints: dic
             if not pins[k]:
                 tape.windows[k] = _Window(count[k])
             pins[k][o.order_id] = count[k]
+        native = ordermatch_native.matcher()
+        native_windows: dict[Key, ordermatch_native.PlacementWindow] = {}
         for o in done_at.pop(b, ()):
             oid, k = o.order_id, o.key
             complete.add(oid)
             w, i0 = tape.windows[k], pins[k][oid]
+            if native is not None and k not in native_windows:
+                native_windows[k] = ordermatch_native.PlacementWindow(w.buf)
+            native_window = (native_windows[k], i0, w) if native is not None else None
             for si, shift in enumerate(shifts):
                 pairs: list = []
                 _order_pairs(o, k, ((i, w[i]) for i in range(i0, len(w))), canon[oid], p, shift, prints[oid],
-                             pairs, searches[si].candidates, searches[si].rejected_chronology, owners[si])
+                             pairs, searches[si].candidates, searches[si].rejected_chronology, owners[si],
+                             native_window=native_window)
                 if pairs:
                     pending[si][oid] = pairs
                 else:
