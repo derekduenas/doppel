@@ -62,8 +62,7 @@ THE PUBLIC EVIDENCE (``public/``), in the formats the tools read, and nothing mo
 
 KNOWN LIMITS: injected quotes and trades do not change any other participant's behaviour; a
 book-cross fill (the opposite side reached a resting quote with no print) is published as the
-crossed book itself plus a ZERO-SIZE print that carries its tx and time (so the fill can be
-located, and is not counted a second time); frames' own best_bid/best_ask and hash fields are not
+trade at the maker's price with its executed size, followed by the remaining depth; frames' own best_bid/best_ask and hash fields are not
 recomputed; while an asset's state is unknown nothing is injected for it (the next snapshot
 carries the overlay); RTDS activity is absent.
 
@@ -382,7 +381,6 @@ class Sim:
         self.dirty = False                                      # the current record was rewritten
         self.t_stop = 0
         self.seen_prints: dict[tuple, float] = {}               # print view key -> shares taken from it
-        self.markers: set[str] = set()                          # txs of book-cross fills (zero-size prints)
         self.next_decide = 0
         self.n = 0
         self.stats: Counter = Counter()
@@ -421,22 +419,41 @@ class Sim:
 
     def fill(self, o: Order, ms: int, tw: int, q: float, via: str) -> list[dict]:
         """Book one fill of a maker order: truth, inventory, overlay; returns the frames to inject."""
+        if via == "book_cross" and (o.land_ms is None or ms < o.land_ms):
+            self.stats["book_cross_before_land"] += 1
+            raise ValueError("book_cross_before_land: simulated execution precedes its order")
         tx = "0x" + _h("tx", self.wallet, o.oid, len(o.fills))
         self.dirty = True
         o.fills.append([ms, tw, round(q, 6), tx, via])
         self.inv[o.slug] += q if o.up else -q
         for k in self.keys(o.token, o.price):
             self.rest[k] -= q
-        # A book-cross fill is already in the public book (the opposite side is shown at the quote's
-        # price), so its print carries the tx and the time but NO size: the execution is published once.
-        if via == "book_cross":
-            self.markers.add(tx)
-        out = [self.print_msg(o.token, o.price, 0.0 if via == "book_cross" else q, "SELL", ms, tx)]
-        out.extend(self.level_messages(self.keys(o.token, o.price)))
+        out = [self.print_msg(o.token, o.price, q, "SELL", ms, tx)]
+        if via != "book_cross":
+            out.extend(self.level_messages(self.keys(o.token, o.price)))
         if o.remaining <= TOL:
             o.status, o.end_ms = "filled", ms
             self._drop(o)
         return out
+
+    def consume_cross(self, o: Order, quantity: float, touched: set[tuple]) -> None:
+        """Publish the residual of native crossing asks, including their mirrored bids."""
+        levels = self.book.levels[o.token]
+        for price, side in sorted(levels):
+            if price > o.price:
+                break
+            if side != "SELL":
+                continue
+            ask = o.token, price, side
+            taken = min(quantity, max(0.0, levels[(price, side)] + self.consumed.get(ask, 0.0)))
+            if taken <= 0:
+                continue
+            for key in (ask, (self.mate[o.token], px(1 - price), "BUY")):
+                self.consumed[key] = self.consumed.get(key, 0.0) - taken
+                touched.add(key)
+            quantity -= taken
+            if quantity <= 1e-9:
+                break
 
     def _drop(self, o: Order) -> None:
         for k in self.keys(o.token, o.price):
@@ -523,14 +540,15 @@ class Sim:
             chs = []
             for ch in m.get("price_changes") or []:
                 k = (ch.get("asset_id"), px(ch["price"]), str(ch["side"]))
-                off = self.rest.get(k, 0.0)
+                off = self.rest.get(k, 0.0) + self.consumed.get(k, 0.0)
                 if off:
                     self.dirty = True
-                chs.append(ch | {"size": fmt(float(ch["size"]) + off)} if off else ch)
+                chs.append(ch | {"size": fmt(max(0.0, float(ch["size"]) + off))} if off else ch)
             return m | {"price_changes": chs}
         if et == "book":
             a = m["asset_id"]
-            mine = {(k[1], k[2]): v for k, v in self.rest.items() if k[0] == a and v > TOL}
+            mine = {(p, side): self.rest.get((a, p, side), 0.0) + self.consumed.get((a, p, side), 0.0)
+                    for token, p, side in self.rest.keys() | self.consumed.keys() if token == a}
             if not mine:
                 return m
             self.dirty = True
@@ -540,7 +558,10 @@ class Sim:
                 for (p, s), v in mine.items():
                     if s == side:
                         old = float(lv[p]["size"]) if p in lv else 0.0
-                        lv[p] = {"price": lv[p]["price"] if p in lv else fpx(p), "size": fmt(old + v)}
+                        if old + v > 0:
+                            lv[p] = {"price": lv[p]["price"] if p in lv else fpx(p), "size": fmt(old + v)}
+                        else:
+                            lv.pop(p, None)
                 out[key] = [lv[p] for p in sorted(lv, reverse=rev)]
             return out
         return m
@@ -563,7 +584,8 @@ class Sim:
         for it in items:
             if isinstance(it, LevelEvent):
                 self.consumed.pop((it.asset, it.price, it.side), None)
-        out = [self.overlay(m)]
+        out: list[dict] = []
+        touched: set[tuple] = set()
         changed = {it.asset for it in items if isinstance(it, LevelEvent)}
         for a in changed:
             orders = [o for o in self.live.get(a, ()) if o.sim is not None]
@@ -578,10 +600,24 @@ class Sim:
                 sim._on_book(b)
                 for _, q, via in sim.got[k:]:
                     out += self.fill(o, ms, tw, q, via)
+                    self.consume_cross(o, q, touched)
+                    touched.update(self.keys(o.token, o.price))
                     self.stats["book_cross_fills"] += 1
+        book = self.overlay(m)
+        if touched and kind == "price_change":
+            existing = {(c["asset_id"], px(c["price"]), c["side"]) for c in book["price_changes"]}
+            missing = self.level_messages(sorted(touched - existing))
+            for update in missing:
+                if update["timestamp"] == book["timestamp"] and update["market"] == book["market"]:
+                    book["price_changes"].extend(update["price_changes"])
+                else:
+                    out.append(update)
+        elif touched and kind == "book":
+            out.extend(self.level_messages(sorted(k for k in touched if k[0] != m["asset_id"])))
+        out.append(book)
         for it in items:
             if isinstance(it, Print):
-                out += self.trade(it, out[0])
+                out += self.trade(it, book)
         return out
 
     def trade(self, e: Print, msg: dict) -> list[dict]:
@@ -701,8 +737,7 @@ class Sim:
                         new += self.message(m, tw) if isinstance(m, dict) else [m]
                     if writer is not None and self.dirty:
                         new = [x for x in new if not (isinstance(x, dict) and x.get("event_type") == "last_trade_price"
-                                                     and float(x.get("size") or 0) <= 1e-9
-                                                     and x.get("transaction_hash") not in self.markers)]
+                                                     and float(x.get("size") or 0) <= 1e-9)]
                         raw = orjson.dumps(new if isinstance(obj, list) or len(new) != 1 else new[0]).decode()
                     if writer is not None:
                         writer.append(raw, tw=tw, tm=rec.get("tm"), meta=rec.get("meta"))
