@@ -229,7 +229,7 @@ jobs:
           rustc --edition=2021 --test crates/doppel-tape/src/ordermatch_native.rs -o "$RUNNER_TEMP/ordermatch-native-tests"
           "$RUNNER_TEMP/ordermatch-native-tests"
           rustc --edition=2021 --crate-type cdylib -O crates/doppel-tape/src/ordermatch_native.rs -o "$DOPPEL_RUST_BOOKMATCH_DIR/libordermatch_native.so"
-          uv run --no-sync pytest -q tests/test_native_intlbook.py tests/test_ordermatch.py tests/test_orderreplay.py
+          uv run --no-sync pytest -q tests/test_native_intlbook.py tests/test_ordermatch.py tests/test_orderreplay.py tests/test_decision_book.py
 
   recorder-release:
     name: Linux recorder release

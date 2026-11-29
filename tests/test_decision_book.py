@@ -143,3 +143,40 @@ def test_receive_clock_reversal_rejects_the_input(tmp_path):
     write_tape(tmp_path, [opening(10), opening(5)])
     with pytest.raises(ValueError, match="non-monotonic receive clock"):
         query(tmp_path, [(7, "U")])
+
+
+def native_scan():
+    import os
+    from doppel.lab.decision_book import scan_native
+
+    if not os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR"):
+        pytest.skip("native book artifacts were not requested")
+    return scan_native
+
+
+@pytest.mark.parametrize("with_cancels", [False, True])
+def test_native_decision_scan_matches_queries_grid_cancels_and_prints(tmp_path, with_cancels):
+    rust = native_scan()
+    invalid_clock = opening(2000)[1] | {"timestamp": None}
+    write_tape(tmp_path, [opening(1), opening(2, "D"), trade(150, "U", .4, 4, "tx", "m"),
+                          pc(1000, "U", .41, 20, "BUY", "m"),
+                          (1000, [pc(1000, "U", .39, 100, "SELL", "m")[1],
+                                  pc(1000, "U", .40, 2, "BUY", "m")[1]]),
+                          pc(1400, "U", .4, 7, "BUY", "m", ts=999),
+                          (2000, invalid_clock), opening(2001), (3000, "disconnect"), opening(4000)])
+    queries = [((MS + ms) * 1_000_000, token, (ms, token))
+               for ms, token in [(1, "U"), (1000, "U"), (1001, "U"), (1400, "U"), (2001, "D"),
+                                 (2100, "U"), (3000, "U"), (12000, "U")]]
+    cancels = {("U", .4, "BUY", MS + 1000): [("one", 5)]} if with_cancels else {}
+    grid = {T0: [("U", "w", 0), ("D", "w", 1)]}
+    args = (tmp_path, STREAM, T0, T0 + 30, queries, cancels, {"tx"}, grid, 300)
+    def encode(got):
+        return orjson.dumps({key: list(table.items()) for key, table in got.items()})
+    assert encode(rust(*args)) == encode(scan(*args))
+
+
+def test_native_receive_clock_reversal_rejects_the_input(tmp_path):
+    rust = native_scan()
+    write_tape(tmp_path, [opening(10), opening(5)])
+    with pytest.raises(ValueError, match="non-monotonic receive clock"):
+        rust(tmp_path, STREAM, T0, T0 + 30, [], {}, set(), {}, 300)

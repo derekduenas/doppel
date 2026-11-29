@@ -106,6 +106,7 @@ import bisect
 import hashlib
 from array import array
 import math
+import os
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -123,7 +124,7 @@ from .census import LEN, window_of
 from ..tape.universe import ASSETS, HORIZONS
 from .flow import _ts
 from .market_opportunities import merge_identity, observable_identity, opportunity_panel, public_listings
-from .decision_book import GRID_S, scan
+from .decision_book import GRID_S, scan, scan_native
 from .intlbook import NS, px
 from .goldsky_proof import digest
 from .ledger import TokenMap
@@ -690,8 +691,12 @@ class Fair:
 def decision_table(root: Path, om_dir: Path | None, orders_path: Path, wallet: str, t_from: int, t_to: int,
                    token_files: list[Path], brti_root: Path | None = None, asof: str = "placement",
                    max_candidates: int = MAX_CANDIDATES, *, matched_orders: Path | None = None,
-                   match_summary: Path | None = None) -> dict:
+                   match_summary: Path | None = None, engine: str | None = None) -> dict:
     wallet = wallet.lower()
+    engine = engine if engine is not None else os.environ.get("DOPPEL_ENGINE", "python")
+    if engine not in ("python", "rust"):
+        raise ValueError("DOPPEL_ENGINE must be python or rust")
+    scan_book = scan_native if engine == "rust" else scan
     if t_from >= t_to:
         raise ValueError("rulefit interval must end after it begins")
     if om_dir is not None:
@@ -769,7 +774,7 @@ def decision_table(root: Path, om_dir: Path | None, orders_path: Path, wallet: s
         for t, info in tok.items():
             if _stream(info) == s and (info["asset"], info["hz"]) in pairs:
                 by_start[info["start"]].append((t, info["slug"], info["idx"]))
-        got = scan(root, s, scan_from, t_to, qs, cancels, txs, by_start, LEN.get(hz, 300), grid_from=t_from)
+        got = scan_book(root, s, scan_from, t_to, qs, cancels, txs, by_start, LEN.get(hz, 300), grid_from=t_from)
         res["grid_integrity"].update(got["grid_integrity"])
         res["grid_bracket"].update(got["grid_bracket"])
         res["mate_known_tw"].update(got["mate_known_tw"])
@@ -2418,7 +2423,7 @@ def run(root: Path, om_dir: Path | None, orders_path: Path | None, wallet: str, 
         out: Path | None = None,
         token_files: list[Path] | None = None, brti_root: Path | None = None, asof: str = "placement",
         precision: float | None = None, max_candidates: int = MAX_CANDIDATES, *,
-        reconstruct_manifest: Path | None = None,
+        reconstruct_manifest: Path | None = None, engine: str | None = None,
         ) -> tuple[dict | None, dict, list[dict]]:
     """(draft genome dict or None, fit report, decision-table rows); written to ``out`` when given.
     No genome (and no ``genome.json``) when the emitted rule could not act like the fit; the
@@ -2435,7 +2440,7 @@ def run(root: Path, om_dir: Path | None, orders_path: Path | None, wallet: str, 
     if orders_path is None:
         raise ValueError("missing order tape")
     T = decision_table(root, om_dir, orders_path, wallet, t_from, t_to, token_files or [], brti_root, asof,
-                       max_candidates, matched_orders=matched_orders, match_summary=match_summary)
+                       max_candidates, matched_orders=matched_orders, match_summary=match_summary, engine=engine)
     if reconstruct_manifest is not None:
         T["inputs"]["reconstruct_manifest"] = str(reconstruct_manifest)
         T["inputs"]["candidates"]["unavailable"] = "reconstruction does not publish per-wallet candidate quotes"
@@ -2478,6 +2483,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="doppel-rulefit",
                                  epilog="Use --taker-entries --help for receipt-time taker fitting and replay.")
     ap.add_argument("--data", type=Path, required=True, help="tape root")
+    ap.add_argument("--engine", choices=("python", "rust"), help="override DOPPEL_ENGINE for the decision scan")
     ap.add_argument("--ordermatch-dir", type=Path, help="doppel-ordermatch output directory")
     ap.add_argument("--orders", type=Path, help="doppel-ordertape output (parquet dir or JSONL)")
     ap.add_argument("--reconstruct-manifest", type=Path, help="use verified artifacts from a reconstruction manifest")
@@ -2507,7 +2513,7 @@ def main(argv=None) -> int:
     try:
         genome, report, _ = run(a.data, a.ordermatch_dir, a.orders, a.wallet, a.t_from, a.t_to, a.out, toks, brti,
                                 a.asof, a.identity_precision, a.max_candidates,
-                                reconstruct_manifest=a.reconstruct_manifest)
+                                reconstruct_manifest=a.reconstruct_manifest, engine=a.engine)
     except ValueError as exc:
         ap.error(str(exc))
     if "taker_rule" in report:   # a wallet with no maker order: "no rule found" is a result, not a failure
