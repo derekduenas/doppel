@@ -540,11 +540,7 @@ def test_maker_placement_survives_native_depth_delays(tmp_path, book_cross):
     assert rows[0]["placed_tw_ns"] == sim.orders[0].land_tw
 
 
-@pytest.mark.parametrize("crossing,expected", [
-    ([(.45, 4)], {(.45, "SELL"): 0}),
-    ([(.44, 2), (.45, 8)], {(.44, "SELL"): 0, (.45, "SELL"): 6}),
-])
-def test_book_cross_publishes_execution_and_residual(crossing, expected):
+def crossing_fixture(quantity):
     up, down = tok(0, True), tok(0, False)
     ms = T0 * 1000
     sim = ak.Sim(ak.MidMaker(1), ak.addr("book-cross"), [ak.IntlWindow("btc", "5m", T0, up, down, 1)], None, 1)
@@ -558,7 +554,7 @@ def test_book_cross_publishes_execution_and_residual(crossing, expected):
         read(sim.message({"event_type": "book", "asset_id": asset, "market": market(0),
                           "timestamp": str(ms), "bids": [{"price": ".40", "size": "50"}],
                           "asks": [{"price": ".60", "size": "50"}]}, ms * ak.MS_NS))
-    o = ak.Order("test", "maker", up, True, sim.slug_of[up], .45, 4, "", ms * ak.MS_NS,
+    o = ak.Order("test", "maker", up, True, sim.slug_of[up], .45, quantity, "", ms * ak.MS_NS,
                  ms, (ms + 1) * ak.MS_NS, {}, 0)
     sim.orders.append(o)
     sim.open[o.oid] = o
@@ -572,6 +568,15 @@ def test_book_cross_publishes_execution_and_residual(crossing, expected):
         return sim.message({"event_type": "price_change", "market": market(0), "timestamp": str(t),
                             "price_changes": changes}, t * ak.MS_NS)
 
+    return sim, o, reader, read, update, ms, up, down
+
+
+@pytest.mark.parametrize("crossing,expected", [
+    ([(.45, 4)], {(.45, "SELL"): 0}),
+    ([(.44, 2), (.45, 8)], {(.44, "SELL"): 0, (.45, "SELL"): 6}),
+])
+def test_book_cross_publishes_execution_and_residual(crossing, expected):
+    sim, o, reader, read, update, ms, up, down = crossing_fixture(4)
     batch = update(ms + 2, crossing)
     fill_ms, _, size, tx, via = o.fills[0]
     fill, book = batch
@@ -591,6 +596,36 @@ def test_book_cross_publishes_execution_and_residual(crossing, expected):
     assert not sim.consumed
     for p, q in crossing:
         assert reader.size(up, p, "SELL") == q + 1
+
+
+def test_partial_cross_suppresses_depth_until_cancel():
+    sim, o, reader, read, update, ms, up, down = crossing_fixture(20)
+    for offset, native, sent, leaves in ((2, 12, [12], 8), (3, 10, [], 8), (4, 15, [5], 3)):
+        messages = update(ms + offset, [(.45, native)])
+        assert [float(m["size"]) for m in messages if m["event_type"] == "last_trade_price"] == sent
+        read(messages)
+        assert reader.size(up, .45, "BUY") == leaves == o.remaining
+        assert reader.size(up, .45, "SELL") == 0
+        assert reader.size(down, .55, "BUY") == 0
+    cancel = (ms + 5) * ak.MS_NS
+    sim.pending.append((cancel, 0, ("cancel", o.oid), None))
+    read(sim.land(cancel))
+    assert [fill[2] for fill in o.fills] == [12, 5]
+    assert o.status == "cancelled"
+    assert reader.size(up, .45, "BUY") == 0
+    assert reader.size(up, .45, "SELL") == reader.size(down, .55, "BUY") == 15
+
+
+def test_cross_suppression_counts_unfilled_increase_once_across_mirrors():
+    sim, _, reader, read, update, ms, up, down = crossing_fixture(20)
+    read(update(ms + 2, [(.45, 12)]))
+    messages = update(ms + 3, [(.45, 12.004)])
+    assert all(m["event_type"] != "last_trade_price" for m in messages)
+    read(messages)
+    assert reader.size(up, .45, "SELL") == reader.size(down, .55, "BUY") == 0
+    pipeline = ak.pipeline_checks(sim, {})
+    assert pipeline["cross_suppressed_unfilled_qty"] == pytest.approx(.004)
+    assert pipeline["cross_suppressed_unfilled_events"] == 1
 
 
 def test_full_hour_public_execution_and_depth_invariants(tmp_path):
