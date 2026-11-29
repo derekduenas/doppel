@@ -137,7 +137,16 @@ class ScenarioSim(WindowSim):
                 if limit is None or (px <= limit + EPS if side == "buy" else px >= limit - EPS)]
 
     def _taker(self, d: int, t: int, x: dict, book: Book | None) -> None:
-        fired = {id(rule) for rule in self.g.taker_actions(x)}
+        if self.policy is None:
+            fired = {id(rule) for rule in self.g.taker_actions(x)}
+        else:
+            if not self.g._in_universe(x):
+                return
+            fired = set()
+            for rule in self.g.taker:
+                features = self.policy.features(x, book, self._target(rule.size))
+                if all(condition.holds(features) for condition in rule.when):
+                    fired.add(id(rule))
         for i, rule in enumerate(self.g.taker):
             if id(rule) not in fired or self.inflight[i] or self.entries[i] >= rule.max_entries_per_window:
                 continue
@@ -247,10 +256,13 @@ class ScenarioSim(WindowSim):
     def _maker(self, t: int, x: dict) -> None:
         rule = self.g.maker
         assert rule is not None
+        book = self.valid_book(t)
+        target = self._target(rule.size)
         if self.policy is None:
             want = self._quote_policy.maker_quotes(x)
             want = tuple(None if q is None else round(q) / 100 for q in want)
         else:
+            x = self.policy.features(x, book, target)
             want = tuple(None if q is None else self.policy.price(side, q)
                          for side, q in zip(("buy", "sell"), self.policy.quotes(self._quote_policy, x), strict=True))
         if want[0] is not None and want[1] is not None and want[1] <= want[0]:
@@ -258,8 +270,6 @@ class ScenarioSim(WindowSim):
         fair = x["fair_up"]
         ref_c = 100 * fair if rule.quote_ref == "fair" else x.get("mid_up_c", math.nan)
         can_open = self.inv != 0 or self.can_open(t)
-        book = self.valid_book(t)
-        target = self._target(rule.size)
         for quote_side, price in zip(("bid", "ask"), want, strict=True):
             working = self._working(quote_side)
             if price is None or target < MIN_QTY:

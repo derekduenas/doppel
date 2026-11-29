@@ -156,3 +156,21 @@ def test_adapted_v2_refuses_unclaimed_tape_read(monkeypatch, tmp_path):
     registration = {"genome": to_dict(g), "eval_window": {"start_s": S, "end_s": E}}
     with pytest.raises(ValueError, match="signed freeze and durable pre-read claim"):
         v2.replay_snapshot(tmp_path, None, registration, binding=v2.protocol_binding())
+
+
+def test_adapted_edge_features_use_rounded_rebated_fee_without_mutating_public_inputs():
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+    from doppel.lab.pmus_execution import AdaptedExecution
+    from doppel.lab.xvenue import API_COEF, API_REBATE, pmus_fee
+
+    src = _taker()
+    intl = replace(src, universe=replace(src.universe, venue="intl_sim"))
+    policy = AdaptedExecution.for_genome(adapt_genome(
+        intl, VenueTerms(.01, 1, 1, 500_000_000, "a" * 64, "b" * 64, "c" * 64),
+    ))
+    features = {"fair_up": 0.6, "edge_buy_up_c": -99.0}
+    book = _book(-100, [(0.55, 30)])
+    evaluated = policy.features(features, book, 25)
+    assert features["edge_buy_up_c"] == -99.0
+    fee = pmus_fee(.55, 25, coef=API_COEF, rebate=API_REBATE)
+    assert evaluated["edge_buy_up_c"] == pytest.approx(100 * (.6 - .55 - fee / 25))

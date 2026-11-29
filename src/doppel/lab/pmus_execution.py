@@ -9,8 +9,9 @@ import math
 from ..strategy.genome import Genome
 from ..tape.universe import HORIZONS, pmus_slug
 from ..twin.engine import SimConfig
-from ..twin.tape import WindowTape
+from ..twin.tape import Book, WindowTape
 from .pmus_adaptation import FIT_SCHEMA, STREAMS, VenueTerms
+from .xvenue import API_COEF, API_REBATE, pmus_fee
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,20 @@ class AdaptedExecution:
             return self.terms.size(qty)
         except ValueError:
             return 0.0
+
+    def features(self, x: dict, book: Book | None, quantity: float) -> dict:
+        """Keep the declared rule but convert its executable-edge features to PM US fees."""
+        fair = x.get("fair_up", math.nan)
+        converted = {**x, "edge_buy_up_c": math.nan, "edge_buy_down_c": math.nan}
+        if book is None or quantity <= 0 or not math.isfinite(fair):
+            return converted
+        sides = (("edge_buy_up_c", fair, book.best_ask),
+                 ("edge_buy_down_c", 1 - fair, 1 - book.best_bid if book.best_bid is not None else None))
+        for key, probability, price in sides:
+            if price is not None and 0 < price < 1:
+                fee = pmus_fee(price, quantity, coef=API_COEF, rebate=API_REBATE)
+                converted[key] = 100 * (probability - price - fee / quantity)
+        return converted
 
     def quotes(self, genome: Genome, features: dict) -> tuple[float | None, float | None]:
         """Return the unconstrained buy and sell limits in dollars, before venue rounding."""
