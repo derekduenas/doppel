@@ -177,3 +177,97 @@ def test_run_spec_digest_is_required_before_trials_begin(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="independently pinned"):
         exporter.export_run(*args)
     assert not run.out.exists()
+
+
+def test_v2_export_claims_before_input_and_binds_first_result_and_observations(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    from doppel import evaluator_v2 as v2
+    from doppel.strategy.genome import from_dict
+    from doppel.strategy.registry import Registry
+
+    base = tmp_path / "base"
+    base.mkdir()
+    b = Bundle(base, evaluator_v2=True)
+    other = from_dict(b.registry.registration(b.plan["attempts"][1]["genome_id"])["genome"])
+    registry = Registry(tmp_path / "registry-v2", now=lambda: b.start - 60,
+                        code={"sha": b.commit, "dirty": False})
+    protocol = v2.protocol()
+    for genome in (b.genome, other):
+        registry.register(genome, "fixture", "synthetic v2 exporter", (b.start, b.end), evaluation_protocol=protocol)
+    registry.bind_protocol(v2.protocol_binding(), family="fixture")
+
+    observed = exporter._sha(encode([asdict(row) for row in b.observations]))
+    fit_sha = exporter._digest(b.freeze / "fit.json")
+    claims = tmp_path / "replay-journal"
+    claim = claims / b.genome.id / "replay.started.json"
+    paths = tmp_path / "synthetic-input"
+    paths.write_bytes(b"synthetic input binding")
+    input_sha = exporter._digest(paths)
+    seen = []
+
+    def input_files(*args):
+        assert claim.is_file()
+        seen.append("input")
+        return {"synthetic-input": paths}
+    monkeypatch.setattr(exporter, "git_sha", lambda: {"sha": b.commit, "dirty": False})
+    monkeypatch.setattr(exporter, "evaluation_inputs", input_files)
+    monkeypatch.setattr(exporter, "fingerprint", lambda *args, **kwargs: (
+        input_sha, {"synthetic-input": stamp(paths)},
+    ))
+    monkeypatch.setattr(exporter, "verify_hours", lambda *args, **kwargs: None)
+    rows = b.replay["windows"]
+    windows = [(w["start"], w["end"]) for w in rows]
+    monkeypatch.setattr(exporter, "_panel", lambda *args, **kwargs: (windows, True))
+    def playback(data, lab, reg, *, binding, **proofs):
+        is_adapted = reg["genome_id"] == b.genome.id
+        binding_fields = {"range": [b.start, b.end], "input_sha256": input_sha, "protocol_unbound": False}
+        if is_adapted:
+            assert proofs["claim"] == claim and proofs["freeze"] == b.freeze
+            binding_fields.update(pmus_observations_sha256=observed,
+                                  pmus_replay_started_sha256=exporter._digest(claim))
+        return v2.Replay(windows=rows, observations=b.observations if is_adapted else []), {**protocol, **binding_fields}
+    monkeypatch.setattr(v2, "replay_snapshot", playback)
+    monkeypatch.setattr(exporter, "verdict", lambda genome, *args, **kwargs: {
+        "decision": "PASS" if genome.id == b.genome.id else "CONTINUE", "p_value": 0.01,
+    })
+    def scenarios(data, lab, genome, start, end, cfg, panel, *, trace, receipt_history):
+        assert panel == windows and receipt_history is exporter._v2_receipt_history
+        trace({"start": panel[0][0], "filled_qty": 25})
+        return b.replay["scenarios"], {"synthetic": True}
+    monkeypatch.setattr(exporter, "replay_scenarios", scenarios)
+
+    attempts, registrations = [], []
+    run_id = label("v2 exporter run")
+    for i, g in enumerate((b.genome, other)):
+        path = tmp_path / f"variant-{i}.json"
+        variant = write(path, {"i": i})
+        subject = label(f"v2 wallet {i}")
+        trial = exporter._sha(encode([run_id, g.id, subject, variant]))
+        registrations.append({"trial_id": trial, "genome_id": g.id, "subject_id": subject, "variant_id": variant})
+        attempt = {"trial_id": trial, "variant": {"path": path.name, "sha256": variant}}
+        if i == 0:
+            attempt["freeze"] = {"path": "base/freeze", "sha256": fit_sha}
+        attempts.append(attempt)
+    plan_file, spec_file, out = tmp_path / "plan.json", tmp_path / "spec.json", tmp_path / "export"
+    plan_sha = write(plan_file, {**b.plan, "schema": promotion.ABSTENTION_PLAN_SCHEMA,
+                                "attempts": registrations, "abstentions": {}})
+    spec_sha = write(spec_file, {"schema": exporter.V2_RUN_SCHEMA, "run_id": run_id, "family": "fixture",
+                                 "plan_sha256": plan_sha, "commit_sha": b.commit, "scoring_sha256": v2.code_sha256(),
+                                 "simulation_sha256": simulation_digest(b.cfg), "forward_range_s": [b.start, b.end],
+                                 "panel_trial_id": registrations[0]["trial_id"],
+                                 "window_policy_sha256": exporter._sha(encode(exporter.V2_WINDOW_POLICY)),
+                                 "scenario_policy_sha256": exporter._sha(encode(exporter.V2_SCENARIO_POLICY)),
+                                 "attempts": attempts})
+    args = (spec_file, spec_sha, plan_file, plan_sha, tmp_path, None, registry.root, b.commit, out)
+    keys = {"public_key": b.private.public_key().public_bytes_raw(), "replay_journal": claims}
+    receipt = exporter.export_run(*args, **keys)
+    assert receipt["status"] == "READY" and receipt["dispositions"]["PASS"] == 1
+    recorded = next(row for row in registry.records() if row["kind"] == "result" and row["genome_id"] == b.genome.id)
+    assert recorded["binding"] and recorded["verdict"]["evaluation"]["pmus_replay_started_sha256"] == exporter._digest(claim)
+    candidate = out / "candidates" / registrations[0]["trial_id"]
+    panel = exporter.load_exported_holdout(candidate, candidate)
+    assert panel.observations == b.observations
+    before = len(seen)
+    with pytest.raises(ValueError, match="already has a planned attempt or a binding result"):
+        exporter.export_run(*args, **keys)
+    assert len(seen) == before
