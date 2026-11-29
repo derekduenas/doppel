@@ -114,7 +114,7 @@ pub fn translate_action(action: CoreAction, id_gen: &mut ClientOrderIdGen) -> Wi
             batch.push(VenueWireCommand::CancelAll { venue: Venue::Pmus, reason: "riskd_emergency_kill" });
             batch.push(VenueWireCommand::CancelAll { venue: Venue::Kalshi, reason: "riskd_emergency_kill" });
         }
-        CoreAction::PlaceTaker(intent) => {
+        CoreAction::PlaceTaker(intent) | CoreAction::PlaceRatchetLock(intent) => {
             batch.push(VenueWireCommand::PlaceOrder {
                 venue: Venue::Pmus,
                 client_order_id: id_gen.next_id(),
@@ -124,6 +124,32 @@ pub fn translate_action(action: CoreAction, id_gen: &mut ClientOrderIdGen) -> Wi
                 tif: TimeInForce::Ioc,
                 post_only: false,
             });
+        }
+        CoreAction::PlaceSweepReload(sr) => {
+            // 1. Cancel opposite resting side to eliminate adverse pickoff.
+            batch.push(VenueWireCommand::CancelAll { venue: Venue::Pmus, reason: "predatory_sweep_cancel_opposite" });
+            // 2. Fire IOC taker sweep.
+            batch.push(VenueWireCommand::PlaceOrder {
+                venue: Venue::Pmus,
+                client_order_id: id_gen.next_id(),
+                side: sr.sweep.side,
+                limit_c: sr.sweep.limit_c,
+                qty: sr.sweep.qty,
+                tif: TimeInForce::Ioc,
+                post_only: false,
+            });
+            // 3. Reload 1-sided 0%-fee post-only maker quote behind sweep if inventory room allows.
+            if sr.reload_qty >= 1.0 {
+                batch.push(VenueWireCommand::PlaceOrder {
+                    venue: Venue::Pmus,
+                    client_order_id: id_gen.next_id(),
+                    side: sr.reload_side,
+                    limit_c: sr.reload_limit_c,
+                    qty: sr.reload_qty,
+                    tif: TimeInForce::PostOnlyGtc,
+                    post_only: true,
+                });
+            }
         }
         CoreAction::PlaceMaker(quote) => {
             if let Some(bid_c) = quote.bid_c {

@@ -26,6 +26,9 @@ class PosteriorEstimate:
     uncertainty_score: float
 
 
+_LOG_CHI2_1_BIAS = 1.2703628454614782  # -(EulerGamma + log(2)), corrects E[log(chi^2_1)] Jensen bias
+
+
 @dataclass
 class AmortizedPosteriorEstimator:
     """Fast amortized heteroscedastic posterior estimator (zero GPU, <1 ms inference).
@@ -46,8 +49,9 @@ class AmortizedPosteriorEstimator:
 
     @staticmethod
     def _basis(z: np.ndarray) -> np.ndarray:
-        """Nonlinear feature expansion: [1, z, z^2, tanh(z)]."""
-        return np.hstack([np.ones((z.shape[0], 1), dtype=float), z, z * z, np.tanh(z)])
+        """Nonlinear feature expansion: [1, z, z^2, tanh(z)] with OOD clipping."""
+        zc = np.clip(z, -10.0, 10.0)
+        return np.hstack([np.ones((zc.shape[0], 1), dtype=float), zc, zc * zc, np.tanh(zc)])
 
     def fit(self, thetas: np.ndarray, summaries: np.ndarray) -> dict:
         """Amortize posterior inference over ``(N, P)`` parameters and ``(N, D)`` summary stats."""
@@ -84,8 +88,8 @@ class AmortizedPosteriorEstimator:
         self._w_mean = w_mean
         self._w_logvar = w_logvar
 
-        # Posterior contraction diagnostic (1 - avg(post_sd / prior_sd)).
-        post_sd = np.sqrt(np.exp(np.clip(phi @ w_logvar, -16.0, 16.0)))
+        # Posterior contraction diagnostic (1 - avg(post_sd / prior_sd)) with log-chi2_1 bias correction.
+        post_sd = np.sqrt(np.exp(np.clip(phi @ w_logvar + _LOG_CHI2_1_BIAS, -16.0, 16.0)))
         contraction = float(1.0 - np.mean(np.minimum(post_sd / prior_sd, 1.0)))
         return {
             "schema": SCHEMA,
@@ -109,7 +113,7 @@ class AmortizedPosteriorEstimator:
         z = (s - self._s_mu) / self._s_sd
         phi = self._basis(z)
         mu = (phi @ self._w_mean)[0]
-        sd = np.sqrt(np.exp(np.clip((phi @ self._w_logvar)[0], -16.0, 16.0)))
+        sd = np.sqrt(np.exp(np.clip((phi @ self._w_logvar)[0] + _LOG_CHI2_1_BIAS, -16.0, 16.0)))
         rel = np.clip(sd / self._prior_sd, 0.0, 1.0)
         uncertainty = float(np.mean(rel))
         if not math.isfinite(uncertainty):

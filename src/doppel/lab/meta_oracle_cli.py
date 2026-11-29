@@ -157,7 +157,8 @@ def run_meta_oracle_pipeline(
             offset_s=offset_s,
         )
         written_sha = _atomic_write(out_dir / "probability.json", prob_bytes)
-        assert written_sha == prob_sha
+        if written_sha != prob_sha:
+            raise RuntimeError(f"probability.json digest mismatch: written={written_sha} expected={prob_sha}")
         files["probability.json"] = prob_sha
 
     manifest: dict[str, Any] = {

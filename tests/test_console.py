@@ -163,21 +163,48 @@ def test_journal_tailer_ingests_paper_and_shadow_jsonl_incrementally(tmp_path: P
     assert snap["telemetry"]["recent_fills"][0]["strategy"] == "v4-predator-sweep-reload-meta"
     assert snap["ladder"][0]["realized_pnl_usd"] == 12.87
 
-    # Appending a shadow POST maker order updates open_orders & recorder liveness.
+    # Appending a shadow POST maker order with real PM US price dict & heartbeat (ignored) works.
+    hb_rec = orjson.dumps({
+        "mode": "shadow",
+        "ts_ns": 123456780,
+        "venue": "Pmus",
+        "method": "POST",
+        "path": "/v1/heartbeat",
+        "body": {"ttlMs": 5000},
+    })
     shadow_rec = orjson.dumps({
         "mode": "shadow",
         "ts_ns": 123456789,
         "venue": "Pmus",
         "method": "POST",
         "path": "/v1/orders",
-        "body": {"clientOrderId": "dpl-1", "side": "BUY", "price": 0.47, "quantity": 30, "postOnly": True},
+        "body": {
+            "clientOrderId": "dpl-1",
+            "intent": "ORDER_INTENT_SELL_LONG",
+            "price": {"value": "0.4700", "currency": "USD"},
+            "quantity": 30,
+            "postOnly": True,
+        },
     })
-    shadow_file.write_bytes(shadow_rec + b"\n")
-    assert tailer.poll() == 1
+    shadow_file.write_bytes(hb_rec + b"\n" + shadow_rec + b"\n")
+    assert tailer.poll() == 2
     snap2 = state.snapshot()
     assert len(snap2["telemetry"]["open_orders"]) == 1
     assert snap2["telemetry"]["open_orders"][0]["order_id"] == "dpl-1"
+    assert snap2["telemetry"]["open_orders"][0]["side"] == "SELL UP"
+    assert snap2["telemetry"]["open_orders"][0]["price_c"] == 47.0
     assert snap2["recorders"]["doppel-core-exec"]["status"] == "SHADOW_LIVE"
+
+    # Rotated doppel-paper journal-YYYYMMDD.jsonl with real px/fee/side="up" schema ingests cleanly.
+    rot_file = run_dir / "journal-20261129.jsonl"
+    rot_file.write_bytes(
+        orjson.dumps({"k": "fill", "side": "up", "px": 0.52, "qty": 10.0, "fee": 0.05, "inv": 10.0}) + b"\n"
+    )
+    assert tailer.poll() == 1
+    snap3 = state.snapshot()
+    assert snap3["telemetry"]["recent_fills"][0]["side"] == "BUY UP"
+    assert snap3["telemetry"]["recent_fills"][0]["price_c"] == 52.0
+    assert snap3["telemetry"]["recent_fills"][0]["fee_usd"] == 0.05
 
     # Re-polling with no new bytes is a no-op.
     assert tailer.poll() == 0

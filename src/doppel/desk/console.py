@@ -12,9 +12,11 @@ Zero-dependency HTTP/SSE server exposing:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import math
+import os
 import random
 import threading
 import time
@@ -116,6 +118,7 @@ class ControlPlaneState:
     telemetry: dict[str, Any] = field(default_factory=_default_telemetry)
     events: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=120))
     owner_armed: bool = False
+    _used_nonces: set[str] = field(default_factory=set, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def log_event(self, kind: str, msg: str) -> None:
@@ -139,7 +142,10 @@ class ControlPlaneState:
                 {"reason": reason, "ts_ns": time.time_ns()}, option=orjson.OPT_SORT_KEYS
             ) + b"\n"
             tmp = self.kill_file.with_suffix(".tmp")
-            tmp.write_bytes(payload)
+            with tmp.open("wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
             tmp.replace(self.kill_file)
             return self.snapshot_unlocked()
 
@@ -185,8 +191,13 @@ class ControlPlaneState:
         with self._lock:
             if self.kill_active():
                 return False, "kill_latch_present", self.snapshot_unlocked()
+            if nonce in self._used_nonces:
+                return False, "nonce_replayed", self.snapshot_unlocked()
             if not self.verify_arm_token(token_hex, nonce):
                 return False, "invalid_arm_signature", self.snapshot_unlocked()
+            if len(self._used_nonces) > 4096:
+                self._used_nonces.clear()
+            self._used_nonces.add(nonce)
             self.owner_armed = True
             self.log_event("RECONCILE", f"Owner cryptographic arm verified (nonce={nonce})")
             return True, "armed", self.snapshot_unlocked()
@@ -363,8 +374,8 @@ class ControlPlaneState:
                 "upgrade_alerts": list(self.upgrade_alerts[-20:]),
             },
             "meta_oracle_weights": dict(self.meta_oracle_weights),
-            "ladder": list(self.ladder),
-            "telemetry": self.telemetry,
+            "ladder": copy.deepcopy(self.ladder),
+            "telemetry": copy.deepcopy(self.telemetry),
             "events": list(self.events),
         }
 
@@ -437,7 +448,7 @@ class JournalTailer:
         if not self.journal_dir.exists():
             return []
         found: list[Path] = []
-        for pattern in ("journal.jsonl", "shadow.jsonl", "*/journal.jsonl", "*/shadow.jsonl"):
+        for pattern in ("journal*.jsonl", "shadow*.jsonl", "*/journal*.jsonl", "*/shadow*.jsonl"):
             for p in sorted(self.journal_dir.glob(pattern)):
                 if p.is_file() and p not in found:
                     found.append(p)
@@ -514,15 +525,23 @@ class JournalTailer:
             eng_key = "engine_a" if is_maker else "engine_b"
             row = self._find_or_create_row(strat, mode="MAKER" if is_maker else "TAKER")
             qty = float(rec.get("qty", rec.get("size", 0.0)))
-            raw_px = float(rec.get("price_c", float(rec.get("price", 0.5)) * 100.0))
+            if "price_c" in rec:
+                raw_px = float(rec["price_c"])
+            elif "px" in rec:
+                raw_px = float(rec["px"]) * 100.0
+            else:
+                raw_px = float(rec.get("price", 0.5)) * 100.0
             side_raw = str(rec.get("side", "buy")).upper()
-            side = "BUY UP" if side_raw in ("BUY", "BUY_UP", "BUY UP", "BID") else "SELL UP"
-            fee = float(rec.get("fee_usd", 0.0))
+            side = "BUY UP" if side_raw in ("BUY", "BUY_UP", "BUY UP", "BID", "UP") else "SELL UP"
+            fee = float(rec.get("fee", rec.get("fee_usd", 0.0)))
             mk_2s = float(rec.get("markout_2s_c", 0.0))
             net_pnl = float(rec.get("net_pnl_usd", -fee))
 
             row["fills"] = int(row.get("fills", 0)) + 1
-            row["inv"] = round(float(row.get("inv", 0.0)) + (qty if side == "BUY UP" else -qty), 4)
+            if "inv" in rec:
+                row["inv"] = round(float(rec["inv"]), 4)
+            else:
+                row["inv"] = round(float(row.get("inv", 0.0)) + (qty if side == "BUY UP" else -qty), 4)
             row["fees_usd"] = round(float(row.get("fees_usd", 0.0)) + fee, 4)
             if "net_pnl_usd" in rec:
                 row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + net_pnl, 4)
@@ -557,12 +576,14 @@ class JournalTailer:
             fees_usd = float(rec.get("fees_usd", 0.0))
             row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + net_usd, 4)
             row["unrealized_pnl_usd"] = 0.0
-            row["inv"] = 0
+            final_inv = float(rec.get("final_inventory", 0.0))
+            if final_inv != 0.0:
+                row["inv"] = round(float(row.get("inv", 0.0)) - final_inv, 4)
             row["settled_windows"] = int(row.get("settled_windows", 0)) + 1
             if net_usd > 0:
                 row["wins"] = int(row.get("wins", 0)) + 1
-            if fees_usd > 0 and float(row.get("fees_usd", 0.0)) == 0.0:
-                row["fees_usd"] = round(fees_usd, 4)
+            if fees_usd > 0 and int(row.get("fills", 0)) == 0:
+                row["fees_usd"] = round(float(row.get("fees_usd", 0.0)) + fees_usd, 4)
             eng_key = "engine_a" if row.get("mode") == "MAKER" else "engine_b"
             pnl_by = self.state.telemetry["pnl_summary"]["by_engine"]
             pnl_by[eng_key] = round(float(pnl_by.get(eng_key, 0.0)) + net_usd, 2)
@@ -578,22 +599,35 @@ class JournalTailer:
         if rec.get("mode") == "shadow":
             venue = str(rec.get("venue", "PMUS")).upper()
             method = str(rec.get("method", "POST")).upper()
+            req_path = str(rec.get("path", ""))
             raw_body = rec.get("body")
             body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
             self.state.recorders["doppel-core-exec"] = {
                 "status": "SHADOW_LIVE",
                 "last_ts_ns": int(rec.get("ts_ns", time.time_ns())),
             }
+            if "heartbeat" in req_path:
+                return
             if method == "DELETE":
                 self.state.telemetry["open_orders"] = []
-                self.state.log_event("VETO", f"Shadow {venue} DELETE {rec.get('path', '')}")
+                self.state.log_event("VETO", f"Shadow {venue} DELETE {req_path}")
             elif method == "POST":
                 post_only = bool(body.get("postOnly", body.get("post_only", False)))
                 oid = str(body.get("clientOrderId", body.get("client_order_id", "shadow-ord")))
-                px_raw = float(body.get("price", body.get("yes_price", 50.0)))
+                px_obj = body.get("price", body.get("yes_price", 50.0))
+                if isinstance(px_obj, dict):
+                    px_raw = float(px_obj.get("value", 0.5))
+                else:
+                    px_raw = float(px_obj)
                 px_c = px_raw * 100.0 if px_raw <= 1.0 else px_raw
                 qty = float(body.get("quantity", body.get("count", body.get("size", 1.0))))
-                side = str(body.get("side", "BUY")).upper()
+                intent_raw = str(body.get("intent", "")).upper()
+                if "SELL" in intent_raw:
+                    side = "SELL UP"
+                elif "BUY" in intent_raw:
+                    side = "BUY UP"
+                else:
+                    side = str(body.get("side", "BUY")).upper()
                 if post_only:
                     orders: list[dict[str, Any]] = self.state.telemetry["open_orders"]
                     orders.insert(0, {
@@ -759,7 +793,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="DOPPEL v4 Institutional Command Center v2")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
-    parser.add_argument("--kill-file", type=Path, default=Path("/var/lib/doppel-console/KILL"))
+    parser.add_argument("--kill-file", type=Path, default=Path("/var/lib/doppel-core/KILL"))
     parser.add_argument("--arm-secret-file", type=Path, default=None)
     parser.add_argument("--repo", type=Path, default=None, help="Hydrate registry genomes & Cohort v2 slices")
     parser.add_argument(
@@ -784,7 +818,11 @@ def main(argv: list[str] | None = None) -> int:
 
         def _tail_loop() -> None:
             while not stop_bg.is_set():
-                tailer.poll()
+                try:
+                    tailer.poll()
+                except Exception as exc:  # noqa: BLE001
+                    with state._lock:
+                        state.log_event("VETO", f"JournalTailer poll error: {exc}")
                 stop_bg.wait(0.5)
 
         threading.Thread(target=_tail_loop, daemon=True).start()

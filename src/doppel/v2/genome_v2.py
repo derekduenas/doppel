@@ -154,8 +154,12 @@ class GenomeV2:
         if m.spread_mode == "logit":
             p = min(max(ref / 100.0, 0.01), 0.99)
             h = m.half_spread_c * 4.0 * p * (1.0 - p)
-        bid = min(round(ref - h - skew), math.floor(round(fair_c - m.min_edge_vs_fair_c, 6)))
-        ask = max(round(ref + h - skew), math.ceil(round(fair_c + m.min_edge_vs_fair_c, 6)))
+        # Anchor min_edge_vs_fair_c to the active spine (ref when meta_oracle, else fair_c).
+        anchor_c = ref if m.quote_ref == "meta_oracle" else fair_c
+        bid = min(round(ref - h - skew), math.floor(round(anchor_c - m.min_edge_vs_fair_c, 6)))
+        ask = max(round(ref + h - skew), math.ceil(round(anchor_c + m.min_edge_vs_fair_c, 6)))
+        if bid >= ask:
+            ask = min(99, bid + 1)
         inv = x.get("inventory_up", 0.0)
         bid_ok = m.sides in ("both", "bid_only") and inv < self.risk.max_inventory
         ask_ok = m.sides in ("both", "ask_only") and inv > -self.risk.max_inventory
@@ -233,6 +237,8 @@ def validate_v2(g: GenomeV2) -> list[str]:
         for c in g.maker.pause_when:
             if c.feature not in FEATURES:
                 errs.append(f"unknown feature {c.feature}")
+            if c.op == "between" and c.value_hi is None:
+                errs.append(f"between without value_hi on {c.feature}")
     if g.kill.min_windows < 30:
         errs.append("kill.min_windows < 30: verdict would be noise")
     if g.universe.venue == "pmus" and g.costs.taker_fee_coef <= 0:

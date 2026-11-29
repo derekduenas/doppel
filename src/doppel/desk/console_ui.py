@@ -514,10 +514,14 @@ function drawLatCanvas(hist) {
   });
 }
 
+function escHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 function renderFrame() {
-  if (!S) return;
   const stale = Date.now() - lastFrameAt > 3000;
   document.getElementById('stale-banner').style.display = stale ? 'grid' : 'none';
+  if (!S) return;
   if (!rafDirty) return;
   rafDirty = false;
 
@@ -584,23 +588,23 @@ function renderFrame() {
   if (blotterTab === 'orders') {
     btbl.innerHTML = `<thead><tr><th>Order ID</th><th>Strategy</th><th>Side</th><th>Px</th><th>Qty</th><th>Edge</th><th>Flags</th></tr></thead><tbody>` +
       (openOrders.length ? openOrders.map(o => `<tr>
-        <td class="mono" style="color:var(--muted);">${o.order_id}</td>
-        <td style="font-weight:600;">${o.strategy}</td>
-        <td class="mono" style="color:${o.side.includes('BUY')?'var(--emerald)':'var(--red)'};font-weight:700;">${o.side}</td>
+        <td class="mono" style="color:var(--muted);">${escHtml(o.order_id)}</td>
+        <td style="font-weight:600;">${escHtml(o.strategy)}</td>
+        <td class="mono" style="color:${String(o.side||'').includes('BUY')?'var(--emerald)':'var(--red)'};font-weight:700;">${escHtml(o.side)}</td>
         <td class="mono">${Number(o.price_c).toFixed(1)}c</td>
-        <td class="mono">${o.qty}</td>
+        <td class="mono">${Number(o.qty)}</td>
         <td class="mono" style="color:var(--emerald);">+${Number(o.edge_c).toFixed(1)}c</td>
         <td><span class="tag tag-hybrid">${o.post_only?'POST-ONLY':'IOC'}</span></td>
       </tr>`).join('') : `<tr><td colspan="7" style="color:var(--dim);text-align:center;padding:18px;">No working orders (ToxicVeto / Killed / Paused)</td></tr>`) + `</tbody>`;
   } else {
     btbl.innerHTML = `<thead><tr><th>Time</th><th>Strategy</th><th>Engine</th><th>Side</th><th>Px</th><th>Qty</th><th>+2s Mk</th><th>Net P&amp;L</th></tr></thead><tbody>` +
       (recentFills.length ? recentFills.map(f => `<tr>
-        <td class="mono" style="color:var(--dim);">${f.time}</td>
-        <td style="font-weight:600;">${f.strategy}</td>
-        <td><span class="tag">${f.engine}</span></td>
-        <td class="mono" style="color:${f.side.includes('BUY')?'var(--emerald)':'var(--red)'};">${f.side}</td>
+        <td class="mono" style="color:var(--dim);">${escHtml(f.time)}</td>
+        <td style="font-weight:600;">${escHtml(f.strategy)}</td>
+        <td><span class="tag">${escHtml(f.engine)}</span></td>
+        <td class="mono" style="color:${String(f.side||'').includes('BUY')?'var(--emerald)':'var(--red)'};">${escHtml(f.side)}</td>
         <td class="mono">${Number(f.price_c).toFixed(1)}c</td>
-        <td class="mono">${f.qty}</td>
+        <td class="mono">${Number(f.qty)}</td>
         <td class="mono" style="color:${pnlColor(f.markout_2s_c)};">${f.markout_2s_c>=0?'+':''}${Number(f.markout_2s_c).toFixed(2)}c</td>
         <td class="mono" style="color:${pnlColor(f.net_pnl_usd)};font-weight:700;">${fmtUsd(f.net_pnl_usd)}</td>
       </tr>`).join('') : `<tr><td colspan="8" style="color:var(--dim);text-align:center;padding:18px;">No fills recorded yet</td></tr>`) + `</tbody>`;
@@ -628,24 +632,24 @@ function renderFrame() {
     const rpnl = Number(g.realized_pnl_usd||0), upnl = Number(g.unrealized_pnl_usd||0);
     const fees = Number(g.fees_usd||0), lr = Number(g.lr_usd||0);
     return `<tr>
-      <td><div style="font-weight:600;">${g.name}</div><div class="mono" style="font-size:10px;color:var(--dim);">${g.genome_id} · ${g.venue} ${g.horizons}</div></td>
-      <td><span class="tag ${mcls}">${g.mode}</span></td>
-      <td><span class="tag ${tcls}">${g.tier}</span></td>
+      <td><div style="font-weight:600;">${escHtml(g.name)}</div><div class="mono" style="font-size:10px;color:var(--dim);">${escHtml(g.genome_id)} · ${escHtml(g.venue)} ${escHtml(g.horizons)}</div></td>
+      <td><span class="tag ${mcls}">${escHtml(g.mode)}</span></td>
+      <td><span class="tag ${tcls}">${escHtml(g.tier)}</span></td>
       <td class="mono" style="color:${inv>0?'var(--emerald)':(inv<0?'var(--red)':'var(--muted)')};">${inv>0?'+':''}${inv}</td>
       <td class="mono">${fills} (${wr})</td>
       <td class="mono" style="color:${pnlColor(rpnl)};font-weight:700;">${fmtUsd(rpnl)}</td>
       <td class="mono" style="color:${pnlColor(upnl)};">${fmtUsd(upnl)}</td>
       <td class="mono" style="color:var(--muted);">-$${fees.toFixed(2)} / +$${lr.toFixed(2)}</td>
-      <td><button class="mini-btn" onclick="genomeAction('${g.genome_id}','demote')">Demote</button></td>
+      <td><button class="mini-btn" onclick="genomeAction('${escHtml(g.genome_id)}','demote')">Demote</button></td>
     </tr>`;
   }).join('');
 
   const evs = (S.events || []).filter(e => evFilter === 'ALL' || e.kind === evFilter).slice().reverse();
   document.getElementById('ev-log').innerHTML = evs.map(e => `
-    <div class="ev-row ${e.kind}">
-      <span style="color:var(--dim);">${e.time}</span>
-      <span style="font-weight:700;">${e.kind}</span>
-      <span>${e.msg}</span>
+    <div class="ev-row ${escHtml(e.kind)}">
+      <span style="color:var(--dim);">${escHtml(e.time)}</span>
+      <span style="font-weight:700;">${escHtml(e.kind)}</span>
+      <span>${escHtml(e.msg)}</span>
     </div>`).join('') || '<div style="color:var(--dim);padding:12px;">Awaiting events...</div>';
 }
 
@@ -723,9 +727,12 @@ function openCmd() { document.getElementById('cmd-modal').style.display = 'grid'
 function closeCmd() { document.getElementById('cmd-modal').style.display = 'none'; }
 function renderCmds() {
   const q = (document.getElementById('cmd-input').value || '').toLowerCase();
-  document.getElementById('cmd-list').innerHTML = CMDS.filter(c => c[0].toLowerCase().includes(q)).map((c, i) =>
-    `<div class="cmd-item" onclick="CMDS[${i}][1]();closeCmd();"><span>${c[0]}</span><span class="kbd mono">ENTER</span></div>`
-  ).join('');
+  document.getElementById('cmd-list').innerHTML = CMDS
+    .map((c, idx) => [c, idx])
+    .filter(([c]) => c[0].toLowerCase().includes(q))
+    .map(([c, idx]) =>
+      `<div class="cmd-item" onclick="CMDS[${idx}][1]();closeCmd();"><span>${escHtml(c[0])}</span><span class="kbd mono">ENTER</span></div>`
+    ).join('');
 }
 document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmd(); }

@@ -141,7 +141,15 @@ pub fn liquidity_reward_score(discount: f64, ticks_from_mid: f64, size: f64) -> 
 /// Returns `None` when `FlowRegime::ToxicVeto` is active (caller must cancel all resting quotes).
 #[inline]
 pub fn eval_maker_quote(cfg: &MakerConfig, p_star_up: f64, book: &BookTop, inv_up: f64, regime: FlowRegime) -> Option<MakerQuoteIntent> {
-    if regime == FlowRegime::ToxicVeto || !p_star_up.is_finite() {
+    if regime == FlowRegime::ToxicVeto
+        || !p_star_up.is_finite()
+        || !inv_up.is_finite()
+        || !book.best_bid_c.is_finite()
+        || !book.best_ask_c.is_finite()
+        || book.best_bid_c <= 0.0
+        || book.best_ask_c >= 100.0
+        || book.best_bid_c >= book.best_ask_c
+    {
         return None;
     }
     let fair_c = 100.0 * p_star_up;
@@ -209,7 +217,14 @@ pub fn eval_s6_arb(
     qty: f64,
     min_locked_profit_c: f64,
 ) -> Option<S6ArbIntent> {
-    if qty < 1.0 || !kalshi_up_ask_c.is_finite() || !kalshi_down_ask_c.is_finite() {
+    if qty < 1.0
+        || !qty.is_finite()
+        || !kalshi_up_ask_c.is_finite()
+        || !kalshi_down_ask_c.is_finite()
+        || !pmus_book.best_bid_c.is_finite()
+        || !pmus_book.best_ask_c.is_finite()
+        || pmus_book.best_bid_c >= pmus_book.best_ask_c
+    {
         return None;
     }
 
