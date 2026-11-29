@@ -1,0 +1,158 @@
+{
+  "params": {
+    "from": 1795672800,
+    "to": 1795694400,
+    "lo_ms": -300,
+    "hi_ms": 2500,
+    "size_tol": 0.02,
+    "size_tol_rel": 0.0,
+    "placebo_ms": 60000,
+    "print_win_ms": 1000,
+    "max_age_s": 600.0,
+    "streams": [
+      "clob_btc_5m"
+    ],
+    "placement_evidence_version": 2
+  },
+  "orders": {
+    "rows_not_verified": 6098,
+    "screened:bad_age": 1,
+    "maker_orders": 3070
+  },
+  "tape": {
+    "reset:unsubscribe": 70,
+    "reset:disconnect": 5,
+    "reset:connect": 5,
+    "reset:subscribe": 5,
+    "price_change_unknown_state": 5172262,
+    "reset:asset_venue_time_reversal": 25959,
+    "malformed_prints": 3341,
+    "level_keys": 29499,
+    "assets": 146,
+    "prints": 105240,
+    "integrity": "strict_segment_frames_and_crc",
+    "sealed_manifest_checked": false
+  },
+  "wallets": {
+    "0x76f10e1578a43561f64ca3c8410ff8cd138f9c4b": {
+      "wallet": "0x76f10e1578a43561f64ca3c8410ff8cd138f9c4b",
+      "maker_orders": 3070,
+      "observable": 0,
+      "matched": 0,
+      "match_rate": null,
+      "placebo_matched": 0,
+      "placebo_rate": null,
+      "match_rate_by_side": {},
+      "matched_all": 1,
+      "diagnostic_rows": 1306,
+      "placement_evidence_counts": {
+        "fill_time_unknown": 868,
+        "no_candidate": 1746,
+        "coverage_incomplete": 376,
+        "ambiguous": 51,
+        "chronology_conflict": 28,
+        "unique_candidate": 1
+      },
+      "placebo_evidence_counts": {},
+      "sign_to_book_ms": {
+        "p10": 136.0,
+        "p50": 136.0,
+        "p90": 136.0,
+        "n": 1
+      },
+      "tw_minus_created_ms": {
+        "p10": 196.6,
+        "p50": 196.6,
+        "p90": 196.6,
+        "n": 1
+      },
+      "outcomes": {
+        "unknown:censored": 1
+      },
+      "cancelled_alone": 0,
+      "cancelled_no_prints_near": 0,
+      "cancelled_seen_as_price_change": 0,
+      "fill_before_placement": 0,
+      "fills": {
+        "n": 1,
+        "located_by_print": 1,
+        "print_at_level": 1,
+        "print_size_equal": 1
+      },
+      "rest_ms_known": {
+        "filled": null,
+        "cancelled": null
+      },
+      "rest_not_known": 1,
+      "rest_censored": 1,
+      "fingerprint": {
+        "sizes": [
+          12.0,
+          24.0,
+          48.0
+        ],
+        "active_tokens": 144,
+        "active_token_hours": 22.234,
+        "control_token_hours": 0.166,
+        "total": {
+          "own": 1,
+          "other_known": 0,
+          "candidates": 47020,
+          "own_unmatched": 3069,
+          "control": 177,
+          "control_per_token_hour": 1067.587,
+          "expected_by_chance": 23736.841,
+          "net_estimate": 20214.159,
+          "known_match_own_share": 1.0,
+          "identity_precision_upper": null
+        },
+        "per_size": {
+          "12.0": {
+            "own": 0,
+            "other_known": 0,
+            "candidates": 16484,
+            "own_unmatched": 992,
+            "control": 5,
+            "control_per_token_hour": 30.158,
+            "expected_by_chance": 670.532,
+            "net_estimate": 14821.468,
+            "known_match_own_share": null,
+            "identity_precision_upper": null
+          },
+          "24.0": {
+            "own": 0,
+            "other_known": 0,
+            "candidates": 23913,
+            "own_unmatched": 1011,
+            "control": 172,
+            "control_per_token_hour": 1037.429,
+            "expected_by_chance": 23066.309,
+            "net_estimate": 0.0,
+            "known_match_own_share": null,
+            "identity_precision_upper": null
+          },
+          "48.0": {
+            "own": 1,
+            "other_known": 0,
+            "candidates": 6623,
+            "own_unmatched": 1066,
+            "control": 0,
+            "control_per_token_hour": 0.0,
+            "expected_by_chance": 0.0,
+            "net_estimate": 5557.0,
+            "known_match_own_share": 1.0,
+            "identity_precision_upper": null
+          }
+        },
+        "candidate_outcomes": {
+          "unknown:censored": 34590,
+          "unknown:level_zero": 11276,
+          "unknown:level_below": 1057,
+          "unknown:venue_time_inversion": 97
+        },
+        "candidate_rest_ms_cancelled": null,
+        "note": "candidates are NOT identified as the wallet's; read net_estimate against expected_by_chance. True identity precision is unmeasured."
+      }
+    }
+  }
+}

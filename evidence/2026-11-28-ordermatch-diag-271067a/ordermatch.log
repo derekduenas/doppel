@@ -1,0 +1,14 @@
+orders: {'rows_not_verified': 6098, 'screened:bad_age': 1, 'maker_orders': 3070}
+tape: {'reset:unsubscribe': 70, 'reset:disconnect': 5, 'reset:connect': 5, 'reset:subscribe': 5, 'price_change_unknown_state': 5172262, 'reset:asset_venue_time_reversal': 25959, 'malformed_prints': 3341, 'level_keys': 29499, 'assets': 146, 'prints': 105240, 'integrity': 'strict_segment_frames_and_crc', 'sealed_manifest_checked': False}
+
+== 0x76f10e1578a43561f64ca3c8410ff8cd138f9c4b
+placement: 0/0 observable orders matched (rate None) vs placebo 0 (rate None); by side {}
+placement evidence: {'fill_time_unknown': 868, 'no_candidate': 1746, 'coverage_incomplete': 376, 'ambiguous': 51, 'chronology_conflict': 28, 'unique_candidate': 1}; diagnostic rows 1306
+sign-to-book ms (venue - created): {'p10': 136.0, 'p50': 136.0, 'p90': 136.0, 'n': 1}; tw - created: {'p10': 196.6, 'p50': 196.6, 'p90': 196.6, 'n': 1}
+outcomes: {'unknown:censored': 1} | cancelled alone 0, no prints near 0, as price_change 0 | WRONG MATCHES (fill printed before placement): 0
+fills: {'n': 1, 'located_by_print': 1, 'print_at_level': 1, 'print_size_equal': 1}
+resting ms where known: {'filled': None, 'cancelled': None}; not known 1 (censored 1)
+fingerprint sizes [12.0, 24.0, 48.0] (ESTIMATE, not identification): own 1, other makers matched 0, candidates 47020 (own filled-but-unmatched hiding among them: 3069)
+  chance: control 177 in 0.166 token-h -> expected 23736.841 in 22.234 active token-h; net 20214.159; own share among matched orders 1.0
+  per size: {'12.0': (16484, 670.532, 0), '24.0': (23913, 23066.309, 0), '48.0': (6623, 0.0, 0)} (candidates, expected, other_known)
+  candidate outcomes {'unknown:censored': 34590, 'unknown:level_zero': 11276, 'unknown:level_below': 1057, 'unknown:venue_time_inversion': 97}; resting ms of cancelled None
