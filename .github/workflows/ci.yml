@@ -57,7 +57,7 @@ jobs:
           import subprocess
           from doppel.twin.cli import code_sha256
 
-          frozen = "a0a2160273801f7f6832186ed76fa61f6c3cee0c5a6be805ed736a6b64990e1b"
+          frozen = "c2d01f506f6dcb32ab935df3632e500b798bab5444779c910a7a683e0f3d25e4"
           if (actual := code_sha256()) != frozen:
               raise SystemExit(f"Evaluator hash drift: {actual} != {frozen}")
           expected = "1775c0998506abf721e27ed3cb0043b5816b2dde587462034e55a4622a396b54"

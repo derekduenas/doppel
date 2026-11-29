@@ -19,3 +19,10 @@ def test_capacity_curve_recovers_optimal_size_q_star() -> None:
     assert 85.0 <= est.q_star <= 115.0
     assert 200.0 <= est.q_max <= 250.0
     assert est.expected_net_c_at_q_star > 80.0
+
+
+def test_capacity_curve_rejects_constant_size_observations() -> None:
+    est = fit_capacity_curve("btc_5m_pmus", [10.0] * 10, [25.0] * 10, max_cap_qty=500.0)
+    assert est.status == "INSUFFICIENT_SIZE_VARIATION"
+    assert est.q_star == 0.0
+    assert est.q_max == 0.0

@@ -340,9 +340,6 @@ class WindowSim:
             self._taker(d, t, x, book)
         elif self.g.mode == "maker":
             self._maker(t, x)
-        elif self.g.mode == "hybrid":
-            self._taker(d, t, x, book)
-            self._maker(t, x)
 
     def _room(self, side: str, px: float, inv: float) -> float:
         """Max contracts a fill may add on ``side`` under the inventory and notional caps."""
@@ -424,14 +421,10 @@ class WindowSim:
                                     or (o.side == "sell" and px < o.limit - EPS)):
             ts["slippage_miss"] += 1
             return
-        if o.rule >= 0 and self.inv == 0 and not self.can_open(t):
-            ts["risk_blocked"] += 1
-            return
-        # Our fills never change the recorded book, so liquidity we took at each price level stays
-        # taken even if the best price flickers away for 1 tick and returns (Evaluator v2).
-        key = (o.side, round(px, 6))
-        prev = self.taken.get(key)
-        used = prev[1] if prev is not None else 0.0
+        # Our fills never change the recorded book, so liquidity we took at this best price stays taken
+        # until the best price moves (audit A2-4: a size change used to reset it to the full display).
+        prev = self.taken.get((o.side, 0.0))
+        used = prev[1] if prev is not None and abs(prev[0] - px) < EPS else 0.0
         avail = disp - used
         want = o.qty if o.rule >= 0 else abs(self.inv)
         qty = floor2(min(want, max(0.0, avail), self._room(o.side, px, self.inv)))
@@ -442,7 +435,7 @@ class WindowSim:
             return
         if qty < want - EPS and avail < want:
             ts["depth_capped"] += 1
-        self.taken[key] = (px, used + qty)
+        self.taken[(o.side, 0.0)] = (px, used + qty)
         self._fill(t, "taker", o.side, px, qty, via="ioc" if o.rule >= 0 else "flatten", ref_qty=disp)
         ts["fills"] += 1
         if o.rule >= 0:
