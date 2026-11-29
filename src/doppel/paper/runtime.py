@@ -32,7 +32,8 @@ journal (streaming) and cut an uncommitted tail; refuse if the code differs from
 load the newest valid checkpoint; stream the committed cycles after it, re-run each from the same
 tape bytes and require its regenerated records to equal the journaled batch; cross-check inventory,
 cash and resting orders of every open window against the journal; continue. Any mismatch is
-journaled and refused (exit 3). Memory stays bounded: the journal is never held in memory.
+journaled and refused (exit 3). Journal replay streams one batch at a time. V2 retains a compact
+payout index for settled positions so later corrections remain attributable after book state expires.
 
 FAILURE. A tape CRC/JSON error, or a segment whose bytes never become a complete frame within
 ``stall_s``, is journaled as a ``tape_error`` risk event and stops the runtime (exit 3).
@@ -55,11 +56,12 @@ from pathlib import Path
 import orjson
 
 from ..strategy.genome import Genome, from_dict, to_dict, validate
+from ..lab.pmus_execution import ADAPTED_L2_DEPTH
 from ..twin.cli import code_sha256
 from ..twin.engine import SimConfig
 from ..twin.flowfeat import uses_intl
 from ..twin.tape import NS, PRE_S
-from ..tape.universe import HORIZONS
+from ..tape.universe import HORIZONS, pmus_slug
 from .epoch import ShadowEpochs
 from .inputs import LiveWindow, RefLive, route_ws
 from .journal import Journal, JournalError, iter_records, strip
@@ -71,6 +73,7 @@ from .watchdog import KILL, WARN, ShadowWatchdog
 REF_STREAMS = ("ref_brti_live", "ref_prices")
 PERELMAN = "perelman"
 UNSETTLED_AFTER_S = 3600
+DAY_S = 86400
 CKPT_VERSION = 4
 NOT_REPLAYED = ("cycle", "recovery", "resume", "run")
 SRC = Path(__file__).resolve().parent
@@ -169,6 +172,16 @@ class _Settled:
 
 
 @dataclass
+class _V2Resolution:
+    """Compact payout state, retained after the full book and simulator are freed."""
+    inventory: float
+    opening: float | None
+    closing: float | None
+    outcome: int
+    through_ns: int
+
+
+@dataclass
 class State:
     """Everything a checkpoint holds."""
     cursor: int
@@ -179,6 +192,9 @@ class State:
     pending: list = field(default_factory=list)
     windows: dict[str, LiveWindow] = field(default_factory=dict)
     settled: list[_Settled] = field(default_factory=list)
+    resolutions: dict[str, _V2Resolution] = field(default_factory=dict)
+    cash_events: list[tuple[int, int, float]] = field(default_factory=list)  # receipt, UTC day, cash delta
+    payout_updates: dict[tuple[int, str], dict[str, float | None]] = field(default_factory=dict)
     ref: RefLive = field(default_factory=RefLive)
     halted: str | None = None
     last_commit_w: int = 0
@@ -213,6 +229,10 @@ class PaperRuntime:
     def finished(self) -> bool:
         """Halted with nothing left to settle: the run can exit."""
         return self.st is not None and self.st.halted is not None and not self.st.windows
+
+    @property
+    def _uses_v2(self) -> bool:
+        return self._shadow is not None and self._shadow.holdout_sha256 is not None
 
     # ================================================================== start / resume
     def start(self, from_s: int | None) -> None:
@@ -307,6 +327,7 @@ class PaperRuntime:
             self._halt(c0 + 1, stop_reason)
         if W > c0:
             self._ingest(W, None)
+            self._reconcile_revisions()
             self._ensure_windows(W)
             self._advance(W, now)
             st.cursor = W
@@ -339,6 +360,7 @@ class PaperRuntime:
         if c0 <= st.cursor:
             return
         self._ingest(c0, late_keys)
+        self._reconcile_revisions()
         self._ensure_windows(c0)
         self._advance(c0)
         st.cursor = c0
@@ -377,13 +399,16 @@ class PaperRuntime:
         st = self.st
         assert st is not None
         if s.startswith("pmus_ws_"):
-            route_ws(s, r, st.windows, st.cursor, self.cfg.depth_levels)
+            depth = ADAPTED_L2_DEPTH if self._uses_v2 else self.cfg.depth_levels
+            route_ws(s, r, st.windows, st.cursor, depth)
             return
         if s == "ref_prices":
             for a, t in st.ref.on_prices(r, floor_ns):
                 for w in st.windows.values():
                     if w.asset == a and t in (w.start - 1, w.end - 1):
                         w.refresh_bounds(st.ref)
+                if self._uses_v2:
+                    self._queue_revision(a, t, max(r["tw"], floor_ns))
             return
         for sec in st.ref.on_brti_live(r, floor_ns):
             self._brti_to_windows(sec)
@@ -413,6 +438,7 @@ class PaperRuntime:
         for start, _, a, h in sorted(new):
             key = (start, HORIZONS[h], a)
             w = LiveWindow(a, h, start, self.g, self.cfg, st.ref, emit=st.hub.emit,
+                           evaluator_v2=self._uses_v2,
                            can_open=functools.partial(st.hub.can_open, key),
                            stand_down_fn=functools.partial(st.hub.stand_down, key), max_book_age_ns=age)
             st.windows[w.slug] = w
@@ -430,7 +456,8 @@ class PaperRuntime:
         st = self.st
         assert st is not None
         n = sum(1 for w in st.windows.values() if w.key < key and w.sim.first_fill_ns is not None
-                and w.sim.first_fill_ns <= t < w.end * NS)
+                and w.sim.first_fill_ns <= t
+                and (w.first_resolution(st.ref, t) is None if w.evaluator_v2 else t < w.end * NS))
         return n < self.g.risk.max_open_windows
 
     @staticmethod
@@ -461,6 +488,61 @@ class PaperRuntime:
             return w.sim.cash - w.sim.fees + w.sim.inv * o
         return self._worst(w, t)
 
+    @staticmethod
+    def _initial_day(end: int, receipt: int) -> int:
+        return (end - 1) // DAY_S if receipt == end * NS else receipt // (DAY_S * NS)
+
+    def _v2_open_value(self, w: LiveWindow, t: int, day: int) -> float:
+        """Cash already witnessed for a still-retained window, or its unresolved risk."""
+        st = self.st
+        assert st is not None
+        history = w.resolutions(st.ref, t)
+        if not history:
+            return self._worst(w, t)
+        first, opening, closing = history[0]
+        outcome = int(closing >= opening)
+        value = (round(w.sim.cash + w.sim.inv * outcome - w.sim.fees, 6)
+                 if self._initial_day(w.end, first) == day else 0.0)
+        for tw, opening, closing in history[1:]:
+            previous, outcome = outcome, int(closing >= opening)
+            if tw // (DAY_S * NS) == day:
+                value += round(w.sim.inv * (outcome - previous), 6)
+        return value
+
+    def _queue_revision(self, asset: str, second: int, receipt: int) -> None:
+        st = self.st
+        assert st is not None
+        value = st.ref.bounds[asset][second][receipt]
+        for horizon in self.g.universe.horizons:
+            for start, side in ((second + 1, "opening"), (second + 1 - HORIZONS[horizon], "closing")):
+                slug = pmus_slug(asset, horizon, start)
+                if (position := st.resolutions.get(slug)) is not None and receipt > position.through_ns:
+                    st.payout_updates.setdefault((receipt, slug), {})[side] = value
+
+    def _book_revision(self, slug: str, tw: int, position: _V2Resolution, outcome: int) -> None:
+        st = self.st
+        assert st is not None
+        previous, position.outcome = position.outcome, outcome
+        delta = round(position.inventory * (outcome - previous), 6)
+        if delta:
+            st.cash_events.append((tw, tw // (DAY_S * NS), delta))
+            self._emit({"k": "settlement_revision", "slug": slug, "t": tw, "previous_outcome": previous,
+                        "outcome": outcome, "cash_delta_usd": delta})
+
+    def _reconcile_revisions(self) -> None:
+        st = self.st
+        assert st is not None
+        for (tw, slug), update in sorted(st.payout_updates.items()):
+            position = st.resolutions[slug]
+            if tw <= position.through_ns:
+                continue
+            position.opening = update.get("opening", position.opening)
+            position.closing = update.get("closing", position.closing)
+            position.through_ns = tw
+            if position.opening is not None and position.closing is not None:
+                self._book_revision(slug, tw, position, int(position.closing >= position.opening))
+        st.payout_updates.clear()
+
     def _stand_down(self, key: tuple) -> bool:
         """twin.engine.run_windows' daily stand-down, with what is known at this window's start: an
         ended window whose outcome was not yet received counts at its worst case."""
@@ -469,6 +551,10 @@ class PaperRuntime:
         start = key[0]
         day = start // 86400
         t = start * NS
+        if self._uses_v2:
+            realized = sum(net for tw, d, net in st.cash_events if tw <= t and d == day)
+            realized += sum(self._v2_open_value(w, t, day) for w in st.windows.values() if w.end <= start)
+            return realized <= -self.g.risk.max_loss_per_day + 1e-12
         realized = sum(s.net if s.t_settle <= t else s.worst for s in st.settled
                        if s.end <= start and (s.end - 1) // 86400 == day)
         realized += sum(self._value(w, t) for w in st.windows.values()
@@ -514,12 +600,68 @@ class PaperRuntime:
         if st.halted is not None:
             return
         day = W // NS // 86400
-        total = sum(s.net for s in st.settled if (s.end - 1) // 86400 == day)
-        total += sum(self._value(w, W) for w in st.windows.values())
+        if self._uses_v2:
+            total = sum(net for tw, d, net in st.cash_events if tw <= W and d == day)
+            total += sum(self._v2_open_value(w, W, day) for w in st.windows.values())
+        else:
+            total = sum(s.net for s in st.settled if (s.end - 1) // 86400 == day)
+            total += sum(self._value(w, W) for w in st.windows.values())
         if total <= -self.max_loss + 1e-12:
             self._emit({"k": "risk", "t": W, "event": "max_loss", "day_worst_case_net_usd": round(total, 6),
                         "limit_usd": self.max_loss})
             self._halt(W, "max_loss")
+
+    def _monitor_settlement(self, w: LiveWindow, receipt: int, W: int, result: dict | None, *,
+                            missing: bool = False) -> dict:
+        st = self.st
+        assert st is not None
+        monitor = {}
+        if st.shadow_epochs is not None:
+            monitor = st.shadow_epochs.settle(w, result, inactive=st.halted is not None)
+        if st.shadow_watchdog is not None:
+            assert st.shadow_epochs is not None
+            row, changes = st.shadow_watchdog.settle(w, receipt, result, st.shadow_epochs.snapshot()["e_n"],
+                                                      active=st.halted is None, missing=missing)
+            self._emit({"k": "shadow_probability", "t": receipt, "row": row})
+            monitor["decay_watchdog"] = st.shadow_watchdog.snapshot()
+            for change in changes:
+                self._emit({"k": "shadow_watchdog", "t": W, "row": {
+                    "stage": "watchdog", "ts_ns": W, "genome_id": self.g.id, **change}})
+                if change["event"] != "transition":
+                    continue
+                if change["state"] == WARN:
+                    for current in st.windows.values():
+                        if current.end * NS > W:
+                            current.sim.throttle(W)
+                elif change["state"] == KILL:
+                    self._halt(W, KILL)
+                    if self._capture is None:
+                        assert self._shadow is not None
+                        try:
+                            self._shadow.record_demotion({"genome_id": self.g.id, **change}, self.clock())
+                        except (OSError, ValueError) as exc:
+                            self._write_failed = True
+                            raise JournalError("failed to persist Shadow demotion") from exc
+        w.monitor_reconciled = True
+        return monitor
+
+    def _record_v2_settlement(self, w: LiveWindow, W: int, net: float,
+                              history: tuple[tuple[int, float, float], ...]) -> None:
+        st = self.st
+        assert st is not None
+        receipt, opening, closing = history[0]
+        st.cash_events.append((receipt, self._initial_day(w.end, receipt), net))
+        if not w.sim.inv:
+            return  # A payout revision cannot change a flat window's P&L.
+
+        # Persist the latest boundary values, including an ambiguous simultaneous
+        # receipt. Later corrections can arrive even after RefLive prunes the window.
+        a = next((v for tw, v in reversed(st.ref.history(w.asset, w.start - 1)) if tw <= W), None)
+        b = next((v for tw, v in reversed(st.ref.history(w.asset, w.end - 1)) if tw <= W), None)
+        position = _V2Resolution(w.sim.inv, a, b, int(closing >= opening), W)
+        for tw, a, b in history[1:]:
+            self._book_revision(w.slug, tw, position, int(b >= a))
+        st.resolutions[w.slug] = position
 
     def _settle(self, W: int) -> None:
         st = self.st
@@ -527,52 +669,52 @@ class PaperRuntime:
         for w in sorted(list(st.windows.values()), key=lambda w: w.key):
             if W < w.hi:
                 continue
-            ts = w.settle_time(st.ref)
             res = None
-            if ts is not None and ts <= W:
-                w.refresh_bounds(st.ref)
+            if w.evaluator_v2:
+                history = w.resolutions(st.ref, W)
+                deadline = w.hi + UNSETTLED_AFTER_S * NS
+                if W >= deadline and (not history or history[0][0] > deadline) and not w.monitor_reconciled:
+                    # Resolve the monitor's queue, leaving cash and the position slot open.
+                    self._monitor_settlement(w, deadline, W, None, missing=True)
+                if not history:
+                    continue
+                ts, w.ref.ptb, w.ref.settle = history[0]
+                # Initial settlement and its forecast are sealed against the first receipt.
+                # Any later resolution is a separate cash event, not an outcome rewrite.
+                w.sim.outcomes = [(ts, int(w.ref.settle >= w.ref.ptb))]
                 res = w.sim.close()
-                net = res["net_usd"]
-                body = {k: res[k] for k in ("ptb", "settle", "outcome", "net_usd", "gross_usd", "fees_usd",
-                                            "contracts", "n_fills", "final_inventory", "first_fill_ns")}
-            elif W >= w.hi + UNSETTLED_AFTER_S * NS:
-                ts = w.hi + UNSETTLED_AFTER_S * NS
+            else:
+                ts = w.settle_time(st.ref)
+                if ts is not None and ts <= W:
+                    w.refresh_bounds(st.ref)
+                    res = w.sim.close()
+                elif W >= w.hi + UNSETTLED_AFTER_S * NS:
+                    ts = w.hi + UNSETTLED_AFTER_S * NS
+                else:
+                    continue
+            if res is None:
                 net = round(self._worst(w, ts), 6)
                 body = {"outcome": None, "net_usd": net, "status": "unsettled_worst_case"}
             else:
-                continue
-            if st.shadow_epochs is not None:
-                body["shadow_monitor"] = st.shadow_epochs.settle(w, res, inactive=st.halted is not None)
-            if st.shadow_watchdog is not None:
-                assert st.shadow_epochs is not None
-                row, changes = st.shadow_watchdog.settle(w, ts, res, st.shadow_epochs.snapshot()["e_n"],
-                                                       active=st.halted is None)
-                self._emit({"k": "shadow_probability", "t": ts, "row": row})
-                body["shadow_monitor"]["decay_watchdog"] = st.shadow_watchdog.snapshot()
-                for change in changes:
-                    self._emit({"k": "shadow_watchdog", "t": W, "row": {
-                        "stage": "watchdog", "ts_ns": W, "genome_id": self.g.id, **change}})
-                    if change["state"] == WARN:
-                        for current in st.windows.values():
-                            if current.end * NS > W:
-                                current.sim.throttle(W)
-                    elif change["state"] == KILL:
-                        self._halt(W, KILL)
-                        if self._capture is None:
-                            assert self._shadow is not None
-                            try:
-                                self._shadow.record_demotion({"genome_id": self.g.id, **change}, self.clock())
-                            except (OSError, ValueError) as exc:
-                                self._write_failed = True
-                                raise JournalError("failed to persist Shadow demotion") from exc
+                net = res["net_usd"]
+                body = {k: res[k] for k in ("ptb", "settle", "outcome", "net_usd", "gross_usd", "fees_usd",
+                                            "contracts", "n_fills", "final_inventory", "first_fill_ns")}
+            if not w.monitor_reconciled:
+                monitor = self._monitor_settlement(w, ts, W, res)
+                if monitor:
+                    body["shadow_monitor"] = monitor
             self._emit({"k": "settle", "slug": w.slug, "t": ts, "start": w.start, "end": w.end,
                         "horizon": w.horizon, "asset": w.asset, "late": w.late,
                         "opening_source": w.feats.source, "opening_switches": w.feats.switches,
                         "stale_book_s": w.sim.stale_book_s, **body})
-            st.settled.append(_Settled(w.slug, w.key, w.end, net, ts, round(self._worst(w, ts), 6)))
+            if w.evaluator_v2:
+                self._record_v2_settlement(w, W, net, history)
+            else:
+                st.settled.append(_Settled(w.slug, w.key, w.end, net, ts, round(self._worst(w, ts), 6)))
             del st.windows[w.slug]
-        today = W // NS // 86400
-        st.settled = [s for s in st.settled if (s.end - 1) // 86400 >= today - 1]
+        today = W // (NS * DAY_S)
+        st.settled = [s for s in st.settled if (s.end - 1) // DAY_S >= today - 1]
+        st.cash_events = [event for event in st.cash_events if event[1] >= today - 1]
 
     # ================================================================== journal
     def _emit(self, rec: dict) -> None:

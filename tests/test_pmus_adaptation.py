@@ -189,3 +189,35 @@ def test_holdout_observer_ignores_book_at_decision_and_later(sealed):
     assert (row.features["mid_up_c"], row.book_received_ns, row.reference_cutoff_ns) == (50.0, when - 1, when - NS)
     tape.gaps = [when - 1]
     assert observe() is None
+
+
+def test_export_reserves_the_signed_freeze_before_reading_holdout(tmp_path, monkeypatch, sealed):
+    from doppel import evaluator_v2 as v2
+    from doppel.lab import shadow_replay_export as exporter
+    from doppel.twin.engine import SimConfig
+
+    freeze, trust, _, genome = sealed
+    registry = object()
+    monkeypatch.setattr(exporter, "_registration", lambda *args: (
+        genome, {}, v2.protocol_binding(), SimConfig(opening="received_raw"),
+    ))
+    digest = exporter._digest(freeze / "fit.json")
+    spec = {"forward_range_s": list(HOLDOUT), "scoring_sha256": v2.code_sha256(), "plan_sha256": trust.plan_sha256}
+    plan = {"attempts": [{"trial_id": TRIAL, "genome_id": genome.id}], "abstentions": {}}
+    source = {"freeze": {"path": freeze.name, "sha256": digest}}
+    journal = tmp_path / "market-replay-journal"
+    args = (spec, "a" * 64, tmp_path, registry, [], plan, [source], trust.public_key, journal)
+    sources = exporter._reserve_v2(*args)
+    claim = sources[genome.id]["claim"]
+    assert not claim.exists()
+    reserved = pmus._json(claim.with_name("replay.reserved.json").read_bytes())
+    assert (reserved["freeze_sha256"], reserved["holdout_range"], reserved["trial_id"]) == (
+        digest, list(HOLDOUT), TRIAL,
+    )
+    assert exporter._reserve_v2(*args) == sources
+    claim_hash = v2.consume_replay_claim(claim, reserved)
+    assert claim_hash == exporter._digest(claim)
+    with pytest.raises(FileExistsError):
+        v2.consume_replay_claim(claim, reserved)
+    with pytest.raises(ValueError, match="different sealed run"):
+        exporter._reserve_v2(spec, "b" * 64, *args[2:])

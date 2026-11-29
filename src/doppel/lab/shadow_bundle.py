@@ -172,7 +172,7 @@ def build_shadow_bundle(promotion_dir: Path, replay_artifact: Path, trial_ledger
     return ShadowBundle(_canon(approval), tuple(sorted(files.items())), trust.public_key)
 
 
-def _local_signature(bundle: ShadowBundle, path: Path) -> bytes:
+def _local_signing_key(path: Path, public_key: bytes):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -181,9 +181,13 @@ def _local_signature(bundle: ShadowBundle, path: Path) -> bytes:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_size != 32:
             raise ValueError("signing key must be a root-owned, owner-only raw 32-byte Ed25519 seed")
         key = Ed25519PrivateKey.from_private_bytes(source.read(33))
-    if key.public_key().public_bytes_raw() != bundle.public_key:
+    if key.public_key().public_bytes_raw() != public_key:
         raise ValueError("signing key does not match the independently configured public key")
-    return key.sign(SIGNATURE_DOMAIN + bundle.approval)
+    return key
+
+
+def _local_signature(bundle: ShadowBundle, path: Path) -> bytes:
+    return _local_signing_key(path, bundle.public_key).sign(SIGNATURE_DOMAIN + bundle.approval)
 
 
 def main(argv=None) -> int:

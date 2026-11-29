@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import math
-
-import numpy as np
+import pickle
+from copy import deepcopy
 from dataclasses import replace
 
+import numpy as np
 import orjson
 import pytest
 
@@ -15,7 +16,9 @@ from doppel.paper.inputs import LiveWindow, RefLive
 from doppel.paper.journal import Journal, JournalError, iter_records
 from doppel.paper.probability_log import ProbabilityLog
 from doppel.paper.shadow import ShadowSession
-from doppel.paper.watchdog import MARKETS_PER_BLOCK, UNARMED, KILL, WARN, DecayBlocks, ShadowWatchdog, paper_marks
+from doppel.paper.watchdog import (
+    HEALTHY, KILL, MARKETS_PER_BLOCK, UNARMED, WARN, DecayBlocks, ShadowWatchdog, _adverse_markout, paper_marks,
+)
 from doppel.strategy.genome import Condition, Risk
 from doppel.strategy.shadow_probability import ShadowProbability, load_probability
 from doppel.tape.universe import pmus_slug
@@ -182,7 +185,7 @@ def test_paper_kill_persists_outside_journal_and_stops_runtime(tmp_path, monkeyp
     drive(rt, tape, clock, clock.t, (S + 615) * NS, 5 * NS)
     tape.close()
     rows = _rows(folder / "shadow_probs.jsonl")
-    assert [row["state"] for row in rows if row["stage"] == "watchdog"] == [WARN, KILL]
+    assert [row["state"] for row in rows if row.get("event") == "transition"] == [WARN, KILL]
     assert rt.finished
     assert orjson.loads(demotion.read_bytes())["receipt_sha256"] == active.receipt_sha256
 
@@ -246,19 +249,99 @@ def test_noisy_steady_and_lost_edge_on_independent_block_sequences(metric):
     assert hit >= 180
 
 
-def test_detector_uses_complete_market_blocks_and_floors_constant_variance():
+def _monitor_row(**changes):
+    return {"monitor_eligible": True, "p_hat": .8, "p_mkt_mid": .5, "realized_y": 1,
+            "markout_2s": .4, "markout_10s": .4, "window_id": "fixture", **changes}
+
+
+def _block(wd, observed=100, *, missing_row=None, **changes):
+    row = _monitor_row(**changes)
+    events = []
+    for idx in range(MARKETS_PER_BLOCK):
+        part = row if idx < observed else row | (missing_row or {"monitor_eligible": False})
+        events += wd.consume(part)
+        if idx + 1 < MARKETS_PER_BLOCK:
+            assert not events
+    return events
+
+
+def _armed_watchdog():
     wd = ShadowWatchdog(model(), "fixture")
-    row = {"monitor_eligible": True, "p_hat": .8, "p_mkt_mid": .5, "realized_y": 1,
-           "markout_2s": .2, "markout_10s": .2, "window_id": "fixture"}
-    for _ in range(MARKETS_PER_BLOCK - 1):
-        assert wd.consume(row) == []
-    assert wd.detectors["delta_log_loss"].completed == 0
-    assert wd.consume(row | {"monitor_eligible": False}) == []
-    assert wd.detectors["delta_log_loss"].completed == 0
-    for _ in range(20 * MARKETS_PER_BLOCK):
-        assert wd.consume(row) == []
+    for _ in range(20):
+        _block(wd, 95)
+    assert wd.state == HEALTHY
+    return wd
+
+
+@pytest.mark.parametrize("observed", [95, 99, 100])
+def test_sufficient_blocks_update_all_detectors_and_use_observed_calibration(observed):
+    wd = _armed_watchdog()
+    event, = _block(wd, observed)
+    assert event["state"] == HEALTHY
+    assert set(event["coverage"].values()) == {observed}
+    assert set(event["missing"].values()) == {100 - observed}
+    assert set(event["insufficient_streak"].values()) == {0}
+    assert all(metric.completed == 21 for metric in wd.detectors.values())
+    for name in ("markout_2s", "markout_10s"):
+        assert wd.detectors[name].mean == pytest.approx(.4)
+        assert event["observed_means"][name] == pytest.approx(.4)
+        assert event["adverse_means"][name] == pytest.approx((observed * .4 - (100 - observed) * 100.) / 100)
     assert wd.detectors["delta_log_loss"].sigma == .01
     assert wd.detectors["markout_2s"].sigma == .10
+
+
+def test_insufficient_blocks_preserve_affected_detector_history_and_recover():
+    wd = _armed_watchdog()
+    _block(wd)
+    prior = deepcopy(wd.detectors["markout_2s"])
+    for streak in (1, 2):
+        event, = _block(wd, 94, missing_row={"markout_2s": float("nan")})
+        assert event["state"] == UNARMED
+        assert event["coverage"] == {"delta_log_loss": 100, "markout_2s": 94, "markout_10s": 100}
+        assert event["missing"]["markout_2s"] == 6
+        assert event["insufficient_streak"]["markout_2s"] == streak
+        assert event["observed_means"]["markout_2s"] is None
+        assert wd.detectors["markout_2s"] == prior
+    event, = _block(wd, 95, missing_row={"markout_2s": None})
+    assert event["state"] == HEALTHY
+    assert event["insufficient_streak"]["markout_2s"] == 0
+    assert wd.detectors["markout_2s"].completed == prior.completed + 1
+    assert wd.detectors["markout_10s"].completed == prior.completed + 3
+
+
+def test_adverse_missing_marks_can_kill_while_the_observed_stream_stays_healthy():
+    wd = _armed_watchdog()
+    for _ in range(19):
+        event, = _block(wd, 95, missing_row={"markout_2s": None}, adverse_markout_c=-50.)
+        assert event["event"] == "block" and event["state"] == HEALTHY
+    event, = _block(wd, 95, missing_row={"markout_2s": None}, adverse_markout_c=-50.)
+    assert event["event"] == "transition" and event["state"] == KILL
+    assert event["metrics"] == ["markout_2s"]
+    assert event["observed_means"]["markout_2s"] == pytest.approx(.4)
+    assert event["adverse_means"]["markout_2s"] == pytest.approx(-2.12)
+    assert wd.consume(_monitor_row(monitor_eligible=False)) == []
+    assert wd.state == KILL
+
+
+def test_insufficient_data_cannot_downgrade_warn():
+    wd = _armed_watchdog()
+    for _ in range(20):
+        event, = _block(wd, markout_2s=.02)
+    assert event["event"] == "transition" and event["state"] == WARN
+    event, = _block(wd, 94)
+    assert event["event"] == "block" and event["state"] == WARN
+
+
+def test_adverse_values_use_fill_side_and_opposite_forecast_outcome():
+    w = LiveWindow("btc", "5m", S, _taker(), SimConfig(), RefLive())
+    assert _adverse_markout(w) == -100.
+    w.sim.fills = [{"px": .20, "side": "buy", "qty": 2.}, {"px": .65, "side": "sell", "qty": 3.}]
+    assert _adverse_markout(w) == -29.
+    wd = _armed_watchdog()
+    event, = _block(wd, 95, p_hat=.2, p_mkt_mid=.5, realized_y=0, missing_row={"realized_y": None})
+    assert event["observed_means"]["delta_log_loss"] == pytest.approx(math.log(.8 / .5))
+    assert event["adverse_means"]["delta_log_loss"] == pytest.approx(
+        (95 * math.log(.8 / .5) + 5 * math.log(.2 / .5)) / 100)
 
 
 def test_late_fsync_aborts_forecast_batch_and_projection_refuses_tampering(tmp_path):
@@ -298,6 +381,48 @@ def test_throttle_halves_new_quotes_and_taker_entries_preserving_flatten():
     assert sim.pending["bid"][1].remaining == 5.
 
 
+def test_admitted_v2_paper_execution_shares_price_lot_latency_and_fee_logic():
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+    from doppel.lab.xvenue import API_COEF, API_REBATE, PmusOrderFees
+    from doppel.paper.sim import AdaptedPaperSim
+    from doppel.twin.features import WindowRef
+    from doppel.twin.tape import WindowTape
+
+    base = _taker()
+    intl = replace(base, universe=replace(base.universe, venue="intl_sim"),
+                   taker=(replace(base.taker[0], size=9.9, when=(Condition("tau_s", ">=", 0),),
+                                  limit_slippage_c=0.0),))
+    g = adapt_genome(intl, VenueTerms(0.01, 2, 2, 800_000_000, "a" * 64, "b" * 64, "c" * 64))
+    t, land = S * NS, S * NS + 800_000_000
+    wt = WindowTape(pmus_slug("btc", "5m", S), "btc", "5m", S, S + 300, source="ws", stream="pmus_ws_5m")
+    records = []
+    paper = AdaptedPaperSim(g, wt, WindowRef("btc", S, S + 300, 100_000., 100_001.), emit=records.append)
+    paper.throttle(t)
+    decision_book = Book(t, ((0.40, 5.0),), ((0.501, 20.0),))
+    paper._on_book(decision_book)
+    paper._taker(S, t, {"tau_s": 0.0, "tte_s": 300.0}, decision_book)
+    intent, = [row for row in records if row["k"] == "intent"]
+    assert (intent["qty"], intent["limit"], intent["land"]) == (4, 0.5, land)
+    paper._on_book(Book(land, ((0.40, 5.0),), ((0.49, 2.0), (0.50, 4.0))))
+    paper.advance(land)
+    fills = [row for row in records if row["k"] == "fill"]
+    assert [(row["px"], row["qty"], row["oid"]) for row in fills] == [(0.49, 2, intent["oid"]),
+                                                                    (0.50, 2, intent["oid"])]
+    fees = PmusOrderFees()
+    assert [row["fee"] for row in fills] == [fees.charge(row["px"], row["qty"], coef=API_COEF, rebate=API_REBATE)
+                                            for row in fills]
+
+
+def test_v2_slot_uses_first_resolution_as_of_the_new_decision():
+    w = LiveWindow("btc", "5m", S, _taker(), SimConfig(), RefLive())
+    close = w.end * NS
+    ref = RefLive()
+    ref.bounds["btc"] = {S - 1: {S * NS: 50., close + 5: 51.}, w.end - 1: {close + 10: 52., close + 20: None}}
+    assert w.first_resolution(ref, close + 9) is None
+    assert w.first_resolution(ref, close + 10) == close + 10
+    assert w.first_resolution(ref, close + 21) == close + 10
+
+
 def test_maker_live_e_value_requires_exact_volume_receipts():
     g = maker()
     w = LiveWindow("btc", "5m", S, g, SimConfig(), RefLive())
@@ -329,7 +454,132 @@ def test_positive_markouts_decline_to_zero_and_independently_trip_watchdog():
         events.extend(monitor.consume({"window_id": str(i + 1), "monitor_eligible": True,
                                        "p_hat": None, "p_mkt_mid": None, "realized_y": None,
                                        "markout_2s": value, "markout_10s": value}))
+    events = [event for event in events if event["event"] == "transition"]
     assert [r["state"] for r in events] == [WARN, KILL]
     assert all(int(r["window_id"]) % MARKETS_PER_BLOCK == 0 for r in events)
     assert 30 < int(events[-1]["window_id"]) // MARKETS_PER_BLOCK <= 60
     assert all(r["metrics"] == ["markout_2s", "markout_10s"] for r in events)
+
+
+def _v2_runtime(tmp_path):
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+
+    base = _taker()
+    base = replace(base, risk=replace(base.risk, max_open_windows=1))
+    intl = replace(base, universe=replace(base.universe, venue="intl_sim"))
+    genome = adapt_genome(intl, VenueTerms(0.01, 1, 1, 800_000_000, "a" * 64, "b" * 64, "c" * 64))
+    rt = runtime.PaperRuntime(genome, tmp_path / "data", tmp_path / "journal")
+    rt._shadow = ShadowSession("1" * 64, 2**62, "2" * 64, probability=model(), holdout_sha256="3" * 64)
+    rt.st = rt._fresh_state(S)
+    rt.st.hub.rt = rt
+    rt._capture = []
+    return rt
+
+
+def _v2_window(rt, start, *, inv=0.0):
+    st = rt.st
+    w = LiveWindow("btc", "5m", start, rt.g, rt.cfg, st.ref, evaluator_v2=True)
+    w.sim._heap.clear()
+    w.sim.inv = inv
+    if inv:
+        w.sim.cash = -0.4 * inv
+        w.sim.first_fill_ns = (start + 1) * NS
+    st.windows[w.slug] = w
+    t = (start + st.shadow_watchdog.model.offset_s) * NS
+    st.shadow_watchdog.forecast(w, t, t, active=True)
+    return w
+
+
+def _price_receipt(rt, second, stamp, value):
+    rt._route("ref_prices", {"tw": stamp, "meta": {"asset": "crypto:btc", "status": 200},
+                             "raw": orjson.dumps({"series": [{"candles": [
+                                 {"timestamp": second, "close": value}]}]})}, 0)
+
+
+def test_v2_missing_settlement_consumes_queue_once_without_releasing_risk(tmp_path):
+    rt = _v2_runtime(tmp_path)
+    w = _v2_window(rt, S, inv=2.0)
+    # Use a nonadjacent next market so its opening does not itself resolve w.
+    next_w = _v2_window(rt, S + 600)
+    _price_receipt(rt, w.start - 1, w.start * NS, 50)
+    _price_receipt(rt, next_w.start - 1, next_w.start * NS, 50)
+    _price_receipt(rt, next_w.end - 1, next_w.hi + NS, 52)
+    rt._settle(next_w.hi + NS)
+    monitor = rt.st.shadow_watchdog
+    assert next_w.slug in monitor.ready and monitor.block_rows == 0
+
+    deadline = w.hi + runtime.UNSETTLED_AFTER_S * NS
+    rt._settle(deadline)
+    assert w.slug in rt.st.windows
+    assert w.first_resolution(rt.st.ref, deadline) is None and rt._v2_open_value(w, deadline, S // 86400) == -0.8
+    assert rt.st.cash_events == [(next_w.hi + NS, (next_w.hi + NS) // (86400 * NS), 0.0)]
+    assert not rt._can_open((S + 1200, 300, "btc"), deadline)
+    assert not monitor.ready and not monitor.pending and monitor.block_rows == 2
+    missing, = [row["row"] for row in rt._capture
+                if row["k"] == "shadow_probability" and row["row"]["stage"] == "missing_settlement"]
+    assert (missing["window_id"], missing["ts_ns"], missing["realized_y"]) == (w.slug, deadline, None)
+    assert rt.st.shadow_epochs.snapshot()["reason"] == "unsettled_market"
+
+    _price_receipt(rt, w.end - 1, deadline + NS, 52)
+    rt._settle(deadline + NS)
+    assert w.slug not in rt.st.windows and monitor.block_rows == 2
+    assert rt._can_open((S + 1200, 300, "btc"), deadline + NS)
+    assert rt.st.cash_events[-1] == (deadline + NS, (deadline + NS) // (86400 * NS), 1.2)
+    assert [r["row"]["stage"] for r in rt._capture if r["k"] == "shadow_probability"].count("settlement") == 1
+
+
+def test_v2_cash_revision_keeps_first_outcome_and_survives_reference_pruning(tmp_path):
+    results = []
+    for split in (False, True):
+        rt = _v2_runtime(tmp_path / str(split))
+        w = _v2_window(rt, S, inv=2.0)
+        first, correction = w.hi + NS, w.hi + 2 * NS
+        _price_receipt(rt, w.start - 1, w.start * NS, 50)
+        _price_receipt(rt, w.end - 1, first, 52)
+        if split:
+            rt._settle(first)
+            rt.st.ref.prune(w.end + 1)
+            rt.st = pickle.loads(pickle.dumps(rt.st))
+            rt.st.hub.rt = rt
+        _price_receipt(rt, w.end - 1, correction, 48)
+        rt._reconcile_revisions()
+        rt._settle(correction)
+        # An identical repeated receipt and repeated settlement pass are idempotent.
+        _price_receipt(rt, w.end - 1, correction, 48)
+        rt._reconcile_revisions()
+        rt._settle(correction)
+        settle, = [row for row in rt._capture if row["k"] == "settle"]
+        revision, = [row for row in rt._capture if row["k"] == "settlement_revision"]
+        observed, = [row["row"] for row in rt._capture if row["k"] == "shadow_probability"]
+        assert (settle["t"], settle["outcome"], settle["net_usd"], observed["realized_y"]) == (first, 1, 1.2, 1)
+        assert (revision["t"], revision["previous_outcome"], revision["outcome"], revision["cash_delta_usd"]) == (
+            correction, 1, 0, -2.)
+        results.append((rt.st.cash_events, settle, revision, observed))
+    assert results[0] == results[1]
+
+
+def test_v2_paper_route_uses_full_adapted_depth(tmp_path, monkeypatch):
+    from doppel.lab.pmus_execution import ADAPTED_L2_DEPTH
+    rt = _v2_runtime(tmp_path)
+    called = []
+    monkeypatch.setattr(runtime, "route_ws", lambda stream, row, windows, cursor, depth: called.append(depth))
+    rt._route("pmus_ws_5m", {}, 0)
+    rt._shadow = None
+    rt._route("pmus_ws_5m", {}, 0)
+    assert called == [ADAPTED_L2_DEPTH, rt.cfg.depth_levels]
+
+
+def test_v2_late_outcome_cannot_backfill_a_missing_observation_in_same_cycle(tmp_path):
+    observations = []
+    for split in (False, True):
+        rt = _v2_runtime(tmp_path / str(split))
+        w = _v2_window(rt, S, inv=2.0)
+        deadline = w.hi + runtime.UNSETTLED_AFTER_S * NS
+        _price_receipt(rt, w.start - 1, w.start * NS, 50)
+        if split:
+            rt._settle(deadline)
+        _price_receipt(rt, w.end - 1, deadline + NS, 52)
+        rt._settle(deadline + NS)
+        observations.append(rt._capture)
+    assert observations[0] == observations[1]
+    assert [r["row"]["stage"] for r in observations[0] if r["k"] == "shadow_probability"] == ["missing_settlement"]

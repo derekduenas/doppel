@@ -34,12 +34,13 @@ import numpy as np
 import orjson
 
 from ..lab.brti_import import _first_received, _imported_receive_s
+from ..lab.pmus_execution import settlement_boundaries
 from ..twin.engine import P_BOOK, P_GAP, P_TRADE, SimConfig
 from ..twin.features import BOUNDARY, RAW_PAD_S, FeatureConfig, Features, WindowRef
 from ..twin.tape import (GROUP_GAP_CTL, INFERRED, NS, POST_S, PRE_S, STREAM_GAP_CTL, UNIDENTIFIED, Book, Trade,
                          WindowTape, rid_group, ws_event)
 from ..tape.universe import HORIZONS, pmus_slug
-from .sim import PaperSim
+from .sim import AdaptedPaperSim, PaperSim
 
 
 class RefLive:
@@ -133,14 +134,15 @@ class PaperFeatures(Features):
 class LiveWindow:
     """One window's tape and reference, growing as records arrive, and its ``PaperSim``."""
 
-    def __init__(self, asset: str, horizon: str, start: int, g, cfg: SimConfig, ref_live: RefLive, **sim_kw):
+    def __init__(self, asset: str, horizon: str, start: int, g, cfg: SimConfig, ref_live: RefLive,
+                 *, evaluator_v2: bool = False, **sim_kw):
         self.asset, self.horizon, self.start = asset, horizon, start
         self.end = start + HORIZONS[horizon]
         self.key = (start, HORIZONS[horizon], asset)
         self.slug = pmus_slug(asset, horizon, start)
         self.book_stream = f"pmus_ws_{horizon}"
         self.lo, self.hi = (start - PRE_S) * NS, (self.end + POST_S) * NS
-        self.cfg = cfg
+        self.evaluator_v2 = evaluator_v2
         self.wt = WindowTape(slug=self.slug, asset=asset, horizon=horizon, start=start, end=self.end,
                              source="none")
         self.ref = WindowRef(asset=asset, start=start, end=self.end, ptb=None, settle=None, ptb_history=())
@@ -153,13 +155,16 @@ class LiveWindow:
                     self.set_brti(s, ref_live.brti[s])
         self.refresh_bounds(ref_live)
         self.feats = PaperFeatures(g, self.ref, cfg.feature_config())
-        self.sim = PaperSim(g, self.wt, self.ref, cfg, features=self.feats, **sim_kw)
+        sim = AdaptedPaperSim if evaluator_v2 else PaperSim
+        self.sim = sim(g, self.wt, self.ref, cfg, features=self.feats, **sim_kw)
+        self.cfg = self.sim.cfg
         self.sim.schedule_decisions()
         self.seen: set = set()
         self.vbooks: list[Book] = []
         self.inferred_done = 0.0
         self.late = 0
         self.result: dict | None = None
+        self.monitor_reconciled = False
 
     # ---------------------------------------------------------------- reference
     def set_brti(self, s: int, obs: tuple[float, float]) -> None:
@@ -183,6 +188,18 @@ class LiveWindow:
         if not a or not b or a[-1][1] is None or b[-1][1] is None:
             return None
         return max(self.hi, a[-1][0], b[-1][0])
+
+    def first_resolution(self, ref_live: RefLive, cutoff: int) -> int | None:
+        """Find the first receipt at which the window could have released its slot."""
+        rows = self.resolutions(ref_live, cutoff)
+        return rows[0][0] if rows else None
+
+    def resolutions(self, ref_live: RefLive, cutoff: int) -> tuple[tuple[int, float, float], ...]:
+        if cutoff < self.end * NS:
+            return ()
+        opens = ((tw, value) for tw, value in ref_live.history(self.asset, self.start - 1) if tw <= cutoff)
+        closes = ((tw, value) for tw, value in ref_live.history(self.asset, self.end - 1) if tw <= cutoff)
+        return settlement_boundaries(opens, closes, self.end * NS)
 
     # ---------------------------------------------------------------- market data
     def _push(self, t: int, prio: int, kind: str, payload, cursor: int) -> None:
