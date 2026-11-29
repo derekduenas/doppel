@@ -48,6 +48,38 @@ fill quantity `q` at our price `o.price`:
 6. **Never print before landing.** If the crossing update's venue ms is earlier than the order's landing ms, the fill is
    invalid. Count it in `stats["book_cross_before_land"]` and fail the run when the count is nonzero. Do not emit it.
 
+## Amendment 1 (2026-11-29): crossing depth while our order still rests (supersedes rules 2–3 where they conflict)
+
+Codex found a conflict across receive batches. Bid 20 @ 45 rests, and a native ask 12 @ 45 fills 12. A later native
+update to 10 @ 45 clears `consumed` and shows 10 against our remaining 8, while the sim books no fill.
+
+**Ruling: Option A. The sim and `truth/orders.jsonl` stay unchanged.** Option B is not available: the fill rule is
+`twin/engine.py:_on_book`, a frozen file.
+
+The overlay follows the engine's own rule. It fills only the *increase* in crossing depth
+(`new = crossing − cross_seen`), and `cross_seen` tracks the native total down as well as up. So while our order
+rests, all crossing depth has either been filled to us or deliberately passed over.
+
+- **R1. Suppression while resting.** Take a live sim maker order with `remaining > 0` that has landed. Every native
+  opposite-side level at or through its price is displayed at size 0, on the token and on its mirror on the mate.
+  This is recomputed from the native book on every update, with no carried state. Native decreases, increases and
+  re-appearances are all handled the same way.
+- **R2. Fills.** When a native increase makes the engine fill `f`, emit one print of size `f` (rule 1) in that batch.
+  The level stays displayed at 0 while the order rests.
+- **R3. Crossing depth the engine passes over.** If the engine does not fill the increase (room cap, `MIN_QTY`,
+  `floor2` rounding), the unfilled depth is still suppressed and gets no print. Count it in
+  `stats["cross_suppressed_unfilled_qty"]` and `stats["cross_suppressed_unfilled_events"]`, and report both in the
+  scorecard `pipeline`. It does not fail the run.
+- **R4. When the order leaves.** In the batch where it is filled out or cancelled, suppression ends. The previously
+  suppressed levels show `native − (fills booked in this same batch)`, via `consumed` (rule 2). From the level's
+  next native update onward they show native, by the existing rule.
+
+**Required test: Codex's scenario.**
+1. Bid 20 @ 45 rests. Native ask 12 → fill 12, print 12, ask displayed 0, 8 left.
+2. Native ask 10 → no fill, no print, ask displayed 0, truth unchanged.
+3. Native ask 15 → engine fills 5 (15 − 10), print 5, ask displayed 0, 3 left.
+4. Cancel → in that batch the ask shows 15. No book in the sequence is crossed.
+
 ## Not changed
 - The sim's fill decision (`sim._on_book`) and every truth field.
 - Fees, the trade path's allocation, the frozen files, and `ordermatch`/`rulefit` acceptance rules.
