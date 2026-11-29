@@ -91,16 +91,39 @@ def _default_telemetry() -> dict[str, Any]:
     }
 
 
+def _empty_live_telemetry() -> dict[str, Any]:
+    """Zero-fabrication telemetry for non-demo live/shadow mode until real feeds arrive."""
+    return {
+        "fair_series": [],
+        "markout_curve": {"labels": ["-2s", "0", "+500ms", "+2s", "+10s", "+60s"], "doppel": [], "snipers": [], "donors": []},
+        "l2_book": {"pmus_bids": [], "pmus_asks": [], "kalshi_bids": [], "kalshi_asks": [], "s6_arb_lock_c": None},
+        "latency_hist": {"p50_ns": None, "p95_ns": None, "p99_ns": None, "buckets": []},
+        "pnl_summary": {
+            "total_net_usd": 0.0,
+            "realized_usd": 0.0,
+            "unrealized_usd": 0.0,
+            "fees_usd": 0.0,
+            "liquidity_rewards_usd": 0.0,
+            "win_rate_pct": 0.0,
+            "total_fills": 0,
+            "by_engine": {"engine_b": 0.0, "engine_a": 0.0, "engine_c": 0.0},
+        },
+        "pnl_series": [],
+        "open_orders": [],
+        "recent_fills": [],
+    }
+
+
 @dataclass
 class ControlPlaneState:
     kill_file: Path
     arm_secret: bytes
     demo_mode: bool = False
     recorders: dict[str, dict[str, Any]] = field(default_factory=dict)
-    reconcile_status: str = "ARMED"
+    reconcile_status: str = "UNVERIFIED"
     toxicity_regime: str = "Normal"
-    toxicity_vpin: float = 0.28
-    toxicity_ssm_2s_c: float = 0.65
+    toxicity_vpin: float = 0.0
+    toxicity_ssm_2s_c: float = 0.0
     toxicity_veto_count: int = 0
     operator_cluster_count: int = 0
     donor_radar_count: int = 0
@@ -115,11 +138,16 @@ class ControlPlaneState:
         default_factory=lambda: {"engine_b": True, "engine_a": True, "engine_c": False}
     )
     ladder: list[dict[str, Any]] = field(default_factory=list)
-    telemetry: dict[str, Any] = field(default_factory=_default_telemetry)
+    telemetry: dict[str, Any] = field(default_factory=_empty_live_telemetry)
     events: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=120))
     owner_armed: bool = False
     _used_nonces: set[str] = field(default_factory=set, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.demo_mode and not self.telemetry.get("fair_series"):
+            self.telemetry = _default_telemetry()
+            self.reconcile_status = "ARMED_DEMO"
 
     def log_event(self, kind: str, msg: str) -> None:
         self.events.append({"time": _utc_hms(), "kind": kind, "msg": msg})
@@ -129,14 +157,7 @@ class ControlPlaneState:
 
     def trigger_kill(self, reason: str = "console_manual_kill") -> dict[str, Any]:
         with self._lock:
-            self.owner_armed = False
-            self.reconcile_status = "KILLED_MANUAL"
-            for k in self.engines:
-                self.engines[k] = False
-            for row in self.ladder:
-                row["owner_armed"] = False
-            self.telemetry["open_orders"] = []
-            self.log_event("KILL", f"Global riskd KILL triggered ({reason}) -> Dual-venue DELETE sent")
+            # Write & fsync the durable KILL latch FIRST before mutating state or claiming success.
             self.kill_file.parent.mkdir(parents=True, exist_ok=True)
             payload = orjson.dumps(
                 {"reason": reason, "ts_ns": time.time_ns()}, option=orjson.OPT_SORT_KEYS
@@ -147,6 +168,17 @@ class ControlPlaneState:
                 fh.flush()
                 os.fsync(fh.fileno())
             tmp.replace(self.kill_file)
+
+            self.owner_armed = False
+            self.reconcile_status = "KILL_LATCH_WRITTEN_UNRESOLVED"
+            for k in self.engines:
+                self.engines[k] = False
+            for row in self.ladder:
+                row["owner_armed"] = False
+            self.log_event(
+                "KILL",
+                f"Durable KILL latch written ({reason}) -> awaiting runtime cancel confirmation",
+            )
             return self.snapshot_unlocked()
 
     def toggle_engine(self, engine: str, enabled: bool) -> tuple[bool, dict[str, Any]]:
@@ -800,18 +832,41 @@ def main(argv: list[str] | None = None) -> int:
         "--journal-dir",
         type=Path,
         default=None,
-        help="Tail real doppel-paper journal.jsonl and doppel-core-exec shadow.jsonl files",
+        help="Tail real doppel-paper journal*.jsonl and doppel-core-exec shadow.jsonl files",
+    )
+    parser.add_argument(
+        "--tape-dir",
+        type=Path,
+        default=None,
+        help="Read live APEX tape dir (pmus_books, kalshi_books, ref_brti_live, status.json) for real-time books & Shadow edge eval",
     )
     parser.add_argument("--demo-feed", action="store_true", help="Stream simulated microstructure telemetry locally")
     args = parser.parse_args(argv)
 
     secret = _load_arm_secret(args.arm_secret_file)
-    demo_mode = bool(args.demo_feed) and args.journal_dir is None
+    demo_mode = bool(args.demo_feed) and args.journal_dir is None and args.tape_dir is None
     state = ControlPlaneState(kill_file=args.kill_file, arm_secret=secret, demo_mode=demo_mode)
     if args.repo is not None:
         hydrate_from_repo(state, args.repo)
 
     stop_bg = threading.Event()
+    if args.tape_dir is not None:
+        from .live_tape import LiveTapeFeed
+
+        tape_feed = LiveTapeFeed(state=state, tape_dir=args.tape_dir)
+        tape_feed.poll()
+
+        def _tape_loop() -> None:
+            while not stop_bg.is_set():
+                try:
+                    tape_feed.poll()
+                except Exception as exc:  # noqa: BLE001
+                    with state._lock:
+                        state.log_event("VETO", f"LiveTapeFeed poll error: {exc}")
+                stop_bg.wait(0.75)
+
+        threading.Thread(target=_tape_loop, daemon=True).start()
+
     if args.journal_dir is not None:
         tailer = JournalTailer(state, args.journal_dir)
         tailer.poll()
