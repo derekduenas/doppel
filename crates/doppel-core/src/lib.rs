@@ -18,3 +18,4 @@ pub mod fair_spine;
 pub mod oms;
 pub mod runner;
 pub mod toxicity;
+pub mod venue_oms;
