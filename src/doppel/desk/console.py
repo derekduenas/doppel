@@ -424,6 +424,228 @@ def hydrate_from_repo(state: ControlPlaneState, repo_root: Path) -> None:
     )
 
 
+class JournalTailer:
+    """Incrementally tails real ``doppel-paper`` (journal.jsonl) & ``doppel-core-exec`` (shadow.jsonl)."""
+
+    def __init__(self, state: ControlPlaneState, journal_dir: Path) -> None:
+        self.state = state
+        self.journal_dir = journal_dir
+        self._offsets: dict[Path, int] = {}
+        self._file_strategy: dict[Path, str] = {}
+
+    def _discover_files(self) -> list[Path]:
+        if not self.journal_dir.exists():
+            return []
+        found: list[Path] = []
+        for pattern in ("journal.jsonl", "shadow.jsonl", "*/journal.jsonl", "*/shadow.jsonl"):
+            for p in sorted(self.journal_dir.glob(pattern)):
+                if p.is_file() and p not in found:
+                    found.append(p)
+        return found
+
+    def _find_or_create_row(self, strategy_name: str, mode: str = "HYBRID", venue: str = "PMUS") -> dict[str, Any]:
+        for row in self.state.ladder:
+            if row.get("name") == strategy_name or row.get("genome_id") == strategy_name:
+                return row
+        row: dict[str, Any] = {
+            "genome_id": strategy_name[:12],
+            "name": strategy_name,
+            "mode": mode,
+            "venue": venue,
+            "horizons": "5m",
+            "tier": "SHADOW",
+            "watchdog": "LIVE",
+            "e_value": 1.0,
+            "allocation_usd": 0.0,
+            "owner_armed": False,
+            "fills": 0,
+            "wins": 0,
+            "inv": 0,
+            "realized_pnl_usd": 0.0,
+            "unrealized_pnl_usd": 0.0,
+            "fees_usd": 0.0,
+            "lr_usd": 0.0,
+        }
+        self.state.ladder.append(row)
+        return row
+
+    def _recompute_pnl_unlocked(self) -> None:
+        pnl = self.state.telemetry["pnl_summary"]
+        realized = round(math.fsum(float(r.get("realized_pnl_usd", 0.0)) for r in self.state.ladder), 2)
+        unrealized = round(math.fsum(float(r.get("unrealized_pnl_usd", 0.0)) for r in self.state.ladder), 2)
+        fees_tot = round(math.fsum(float(r.get("fees_usd", 0.0)) for r in self.state.ladder), 2)
+        lr_tot = round(math.fsum(float(r.get("lr_usd", 0.0)) for r in self.state.ladder), 2)
+        tot_fills = sum(int(r.get("fills", 0)) for r in self.state.ladder)
+        tot_wins = sum(int(r.get("wins", 0)) for r in self.state.ladder)
+        tot_settled = sum(int(r.get("settled_windows", 0)) for r in self.state.ladder)
+        denom = tot_settled if tot_settled > 0 else tot_fills
+        pnl["realized_usd"] = realized
+        pnl["unrealized_usd"] = unrealized
+        pnl["fees_usd"] = fees_tot
+        pnl["liquidity_rewards_usd"] = lr_tot
+        pnl["total_net_usd"] = round(realized + unrealized + lr_tot, 2)
+        pnl["total_fills"] = tot_fills
+        pnl["win_rate_pct"] = round(100.0 * tot_wins / denom, 1) if denom else 0.0
+
+        pseries: list[dict[str, float]] = self.state.telemetry["pnl_series"]
+        pseries.append({
+            "total": pnl["total_net_usd"],
+            "engine_b": float(pnl["by_engine"].get("engine_b", 0.0)),
+            "engine_a": float(pnl["by_engine"].get("engine_a", 0.0)),
+            "engine_c": float(pnl["by_engine"].get("engine_c", 0.0)),
+        })
+        if len(pseries) > 80:
+            del pseries[: len(pseries) - 80]
+
+    def _apply_record_unlocked(self, path: Path, rec: dict[str, Any]) -> None:
+        kind = rec.get("k")
+        if kind == "run":
+            raw_g = rec.get("genome")
+            g: dict[str, Any] = raw_g if isinstance(raw_g, dict) else {}
+            name = str(rec.get("genome_name") or g.get("name") or path.parent.name or "paper-run")
+            self._file_strategy[path] = name
+            self._find_or_create_row(name, mode=str(g.get("mode", "HYBRID")).upper())
+            self.state.log_event("RECONCILE", f"Attached live paper journal for {name}")
+            return
+
+        if kind == "fill":
+            strat = str(rec.get("strategy") or self._file_strategy.get(path) or path.parent.name or "doppel-paper")
+            is_maker = bool(rec.get("maker", rec.get("role") == "maker"))
+            eng_key = "engine_a" if is_maker else "engine_b"
+            row = self._find_or_create_row(strat, mode="MAKER" if is_maker else "TAKER")
+            qty = float(rec.get("qty", rec.get("size", 0.0)))
+            raw_px = float(rec.get("price_c", float(rec.get("price", 0.5)) * 100.0))
+            side_raw = str(rec.get("side", "buy")).upper()
+            side = "BUY UP" if side_raw in ("BUY", "BUY_UP", "BUY UP", "BID") else "SELL UP"
+            fee = float(rec.get("fee_usd", 0.0))
+            mk_2s = float(rec.get("markout_2s_c", 0.0))
+            net_pnl = float(rec.get("net_pnl_usd", -fee))
+
+            row["fills"] = int(row.get("fills", 0)) + 1
+            row["inv"] = round(float(row.get("inv", 0.0)) + (qty if side == "BUY UP" else -qty), 4)
+            row["fees_usd"] = round(float(row.get("fees_usd", 0.0)) + fee, 4)
+            if "net_pnl_usd" in rec:
+                row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + net_pnl, 4)
+                if net_pnl > 0:
+                    row["wins"] = int(row.get("wins", 0)) + 1
+                pnl_by = self.state.telemetry["pnl_summary"]["by_engine"]
+                pnl_by[eng_key] = round(float(pnl_by.get(eng_key, 0.0)) + net_pnl, 2)
+
+            fills_list: list[dict[str, Any]] = self.state.telemetry["recent_fills"]
+            fills_list.insert(0, {
+                "time": _utc_hms(),
+                "strategy": strat,
+                "engine": eng_key.replace("_", " ").upper(),
+                "venue": str(rec.get("venue", "PMUS")).upper(),
+                "side": side,
+                "price_c": round(raw_px, 2),
+                "qty": qty,
+                "fee_usd": round(fee, 4),
+                "markout_2s_c": round(mk_2s, 2),
+                "net_pnl_usd": round(net_pnl, 2),
+            })
+            if len(fills_list) > 40:
+                del fills_list[40:]
+            self._recompute_pnl_unlocked()
+            self.state.log_event("FILL", f"{strat} {side} {qty:g} @ {raw_px:.1f}c (fee ${fee:.3f})")
+            return
+
+        if kind == "settle":
+            strat = str(rec.get("strategy") or self._file_strategy.get(path) or path.parent.name or "doppel-paper")
+            row = self._find_or_create_row(strat)
+            net_usd = float(rec.get("net_usd", 0.0))
+            fees_usd = float(rec.get("fees_usd", 0.0))
+            row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + net_usd, 4)
+            row["unrealized_pnl_usd"] = 0.0
+            row["inv"] = 0
+            row["settled_windows"] = int(row.get("settled_windows", 0)) + 1
+            if net_usd > 0:
+                row["wins"] = int(row.get("wins", 0)) + 1
+            if fees_usd > 0 and float(row.get("fees_usd", 0.0)) == 0.0:
+                row["fees_usd"] = round(fees_usd, 4)
+            eng_key = "engine_a" if row.get("mode") == "MAKER" else "engine_b"
+            pnl_by = self.state.telemetry["pnl_summary"]["by_engine"]
+            pnl_by[eng_key] = round(float(pnl_by.get(eng_key, 0.0)) + net_usd, 2)
+            self._recompute_pnl_unlocked()
+            self.state.log_event("RECONCILE", f"Settled {rec.get('slug', strat)} net={net_usd:+.2f} USD")
+            return
+
+        if kind == "risk":
+            ev = str(rec.get("event", "risk"))
+            self.state.log_event("KILL" if "loss" in ev or "halt" in ev else "VETO", f"Paper risk event: {ev}")
+            return
+
+        if rec.get("mode") == "shadow":
+            venue = str(rec.get("venue", "PMUS")).upper()
+            method = str(rec.get("method", "POST")).upper()
+            raw_body = rec.get("body")
+            body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+            self.state.recorders["doppel-core-exec"] = {
+                "status": "SHADOW_LIVE",
+                "last_ts_ns": int(rec.get("ts_ns", time.time_ns())),
+            }
+            if method == "DELETE":
+                self.state.telemetry["open_orders"] = []
+                self.state.log_event("VETO", f"Shadow {venue} DELETE {rec.get('path', '')}")
+            elif method == "POST":
+                post_only = bool(body.get("postOnly", body.get("post_only", False)))
+                oid = str(body.get("clientOrderId", body.get("client_order_id", "shadow-ord")))
+                px_raw = float(body.get("price", body.get("yes_price", 50.0)))
+                px_c = px_raw * 100.0 if px_raw <= 1.0 else px_raw
+                qty = float(body.get("quantity", body.get("count", body.get("size", 1.0))))
+                side = str(body.get("side", "BUY")).upper()
+                if post_only:
+                    orders: list[dict[str, Any]] = self.state.telemetry["open_orders"]
+                    orders.insert(0, {
+                        "order_id": oid,
+                        "strategy": "doppel-core-exec",
+                        "engine": "Engine A",
+                        "venue": venue,
+                        "side": side,
+                        "price_c": round(px_c, 2),
+                        "qty": qty,
+                        "post_only": True,
+                        "edge_c": 0.0,
+                    })
+                    if len(orders) > 20:
+                        del orders[20:]
+                self.state.log_event("ENGINE", f"Shadow {venue} POST {side} {qty:g} @ {px_c:.1f}c ({'MAKER' if post_only else 'IOC'})")
+
+    def poll(self) -> int:
+        """Read any newly appended complete JSONL lines across all discovered journals."""
+        processed = 0
+        for path in self._discover_files():
+            offset = self._offsets.get(path, 0)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size < offset:
+                offset = 0
+            if size == offset:
+                continue
+            with path.open("rb") as fh:
+                fh.seek(offset)
+                chunk = fh.read()
+            last_nl = chunk.rfind(b"\n")
+            if last_nl < 0:
+                continue
+            complete = chunk[: last_nl + 1]
+            self._offsets[path] = offset + len(complete)
+            with self.state._lock:
+                for line in complete.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        rec = orjson.loads(line)
+                    except orjson.JSONDecodeError:
+                        continue
+                    if isinstance(rec, dict):
+                        self._apply_record_unlocked(path, rec)
+                        processed += 1
+        return processed
+
+
 def make_console_server(
     state: ControlPlaneState, host: str = "127.0.0.1", port: int = 8787
 ) -> ThreadingHTTPServer:
@@ -540,29 +762,46 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kill-file", type=Path, default=Path("/var/lib/doppel-console/KILL"))
     parser.add_argument("--arm-secret-file", type=Path, default=None)
     parser.add_argument("--repo", type=Path, default=None, help="Hydrate registry genomes & Cohort v2 slices")
+    parser.add_argument(
+        "--journal-dir",
+        type=Path,
+        default=None,
+        help="Tail real doppel-paper journal.jsonl and doppel-core-exec shadow.jsonl files",
+    )
     parser.add_argument("--demo-feed", action="store_true", help="Stream simulated microstructure telemetry locally")
     args = parser.parse_args(argv)
 
     secret = _load_arm_secret(args.arm_secret_file)
-    state = ControlPlaneState(kill_file=args.kill_file, arm_secret=secret, demo_mode=bool(args.demo_feed))
+    demo_mode = bool(args.demo_feed) and args.journal_dir is None
+    state = ControlPlaneState(kill_file=args.kill_file, arm_secret=secret, demo_mode=demo_mode)
     if args.repo is not None:
         hydrate_from_repo(state, args.repo)
 
-    stop_demo = threading.Event()
-    if args.demo_feed:
+    stop_bg = threading.Event()
+    if args.journal_dir is not None:
+        tailer = JournalTailer(state, args.journal_dir)
+        tailer.poll()
+
+        def _tail_loop() -> None:
+            while not stop_bg.is_set():
+                tailer.poll()
+                stop_bg.wait(0.5)
+
+        threading.Thread(target=_tail_loop, daemon=True).start()
+    elif demo_mode:
         rng = random.Random(20261129)
 
         def _demo_loop() -> None:
-            while not stop_demo.is_set():
+            while not stop_bg.is_set():
                 state.step_demo_telemetry(rng)
-                stop_demo.wait(0.5)
+                stop_bg.wait(0.5)
 
         threading.Thread(target=_demo_loop, daemon=True).start()
 
     server = make_console_server(state, host=args.host, port=args.port)
 
     def _stop(_signum: int, _frame: Any) -> None:
-        stop_demo.set()
+        stop_bg.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _stop)
@@ -570,7 +809,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server.serve_forever()
     finally:
-        stop_demo.set()
+        stop_bg.set()
         server.server_close()
     return 0
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import orjson
 
-from doppel.desk.console import ControlPlaneState, make_console_server
+from doppel.desk.console import ControlPlaneState, JournalTailer, make_console_server
 
 
 def test_console_command_center_sse_engine_toggles_hmac_arm_and_kill(tmp_path: Path) -> None:
@@ -124,3 +124,61 @@ def test_console_command_center_sse_engine_toggles_hmac_arm_and_kill(tmp_path: P
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_journal_tailer_ingests_paper_and_shadow_jsonl_incrementally(tmp_path: Path) -> None:
+    state = ControlPlaneState(kill_file=tmp_path / "KILL", arm_secret=b"sec", demo_mode=False)
+    jdir = tmp_path / "journals"
+    run_dir = jdir / "v4-predator"
+    run_dir.mkdir(parents=True)
+    paper_file = run_dir / "journal.jsonl"
+    shadow_file = jdir / "shadow.jsonl"
+
+    tailer = JournalTailer(state, jdir)
+    assert tailer.poll() == 0
+
+    # Write run + fill + settle records from doppel-paper.
+    lines = [
+        orjson.dumps({"k": "run", "genome": {"name": "v4-predator-sweep-reload-meta", "mode": "hybrid"}}),
+        orjson.dumps({
+            "k": "fill",
+            "side": "buy",
+            "price": 0.48,
+            "qty": 25.0,
+            "fee_usd": 0.13,
+            "maker": False,
+            "markout_2s_c": 2.4,
+        }),
+        orjson.dumps({"k": "settle", "slug": "btc-5m-1", "net_usd": 12.87, "fees_usd": 0.13}),
+    ]
+    paper_file.write_bytes(b"\n".join(lines) + b"\n")
+    assert tailer.poll() == 3
+
+    snap = state.snapshot()
+    assert snap["demo_mode"] is False
+    assert snap["telemetry"]["pnl_summary"]["total_net_usd"] == 12.87
+    assert snap["telemetry"]["pnl_summary"]["total_fills"] == 1
+    assert snap["telemetry"]["pnl_summary"]["win_rate_pct"] == 100.0
+    assert len(snap["telemetry"]["recent_fills"]) == 1
+    assert snap["telemetry"]["recent_fills"][0]["strategy"] == "v4-predator-sweep-reload-meta"
+    assert snap["ladder"][0]["realized_pnl_usd"] == 12.87
+
+    # Appending a shadow POST maker order updates open_orders & recorder liveness.
+    shadow_rec = orjson.dumps({
+        "mode": "shadow",
+        "ts_ns": 123456789,
+        "venue": "Pmus",
+        "method": "POST",
+        "path": "/v1/orders",
+        "body": {"clientOrderId": "dpl-1", "side": "BUY", "price": 0.47, "quantity": 30, "postOnly": True},
+    })
+    shadow_file.write_bytes(shadow_rec + b"\n")
+    assert tailer.poll() == 1
+    snap2 = state.snapshot()
+    assert len(snap2["telemetry"]["open_orders"]) == 1
+    assert snap2["telemetry"]["open_orders"][0]["order_id"] == "dpl-1"
+    assert snap2["recorders"]["doppel-core-exec"]["status"] == "SHADOW_LIVE"
+
+    # Re-polling with no new bytes is a no-op.
+    assert tailer.poll() == 0
+
