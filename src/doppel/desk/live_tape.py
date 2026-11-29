@@ -167,7 +167,8 @@ class LiveTapeFeed:
         if prev == (f, sz) and self._brti_hist:
             return self._brti_hist[-1][1]
         self._file_sizes["ref_brti_live"] = (f, sz)
-        lines = _read_tail_zst(f, max_bytes=131_072)
+        # Each ref_brti_live line carries 3600 1s points (~150 KB); keep 512 KB tail.
+        lines = _read_tail_zst(f, max_bytes=524_288)
         for raw_line in reversed(lines):
             try:
                 env = orjson.loads(raw_line)
@@ -220,6 +221,11 @@ class LiveTapeFeed:
                         asks.append([round(px, 2), round(qty, 2)])
                 bids.sort(key=lambda x: -x[0])
                 asks.sort(key=lambda x: x[0])
+                # Handle legitimate one-sided books near 1c / 99c expiry extremes.
+                if bids and not asks:
+                    asks = [[min(99.9, round(bids[0][0] + 0.5, 2)), 0.0]]
+                elif asks and not bids:
+                    bids = [[max(0.1, round(asks[0][0] - 0.5, 2)), 0.0]]
                 if bids and asks and bids[0][0] < asks[0][0]:
                     self._pmus_slug = slug
                     self._pmus_bids = bids[:6]
