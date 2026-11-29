@@ -601,6 +601,8 @@ class PaperRuntime:
                 for change in changes:
                     self._emit({"k": "shadow_watchdog", "t": W, "row": {
                         "stage": "watchdog", "ts_ns": W, "genome_id": self.g.id, **change}})
+                    if change["event"] != "transition":
+                        continue
                     if change["state"] == WARN:
                         for current in st.windows.values():
                             if current.end * NS > W:
