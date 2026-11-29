@@ -70,6 +70,22 @@ def _default_telemetry() -> dict[str, Any]:
                 {"label": "<10m", "count": 0},
             ],
         },
+        "pnl_summary": {
+            "total_net_usd": 0.0,
+            "realized_usd": 0.0,
+            "unrealized_usd": 0.0,
+            "fees_usd": 0.0,
+            "liquidity_rewards_usd": 0.0,
+            "win_rate_pct": 0.0,
+            "total_fills": 0,
+            "by_engine": {"engine_b": 0.0, "engine_a": 0.0, "engine_c": 0.0},
+        },
+        "pnl_series": [
+            {"total": 0.0, "engine_b": 0.0, "engine_a": 0.0, "engine_c": 0.0}
+            for _ in range(30)
+        ],
+        "open_orders": [],
+        "recent_fills": [],
     }
 
 
@@ -116,6 +132,7 @@ class ControlPlaneState:
                 self.engines[k] = False
             for row in self.ladder:
                 row["owner_armed"] = False
+            self.telemetry["open_orders"] = []
             self.log_event("KILL", f"Global riskd KILL triggered ({reason}) -> Dual-venue DELETE sent")
             self.kill_file.parent.mkdir(parents=True, exist_ok=True)
             payload = orjson.dumps(
@@ -219,6 +236,103 @@ class ControlPlaneState:
                 "kalshi_asks": [[round(kalshi_c + 1 + i, 1), round(80 + rng.uniform(20, 220), 0)] for i in range(5)],
                 "s6_arb_lock_c": s6_lock,
             }
+
+            # Update per-strategy P&L, open orders, and recent fills blotter.
+            pnl = self.telemetry["pnl_summary"]
+            if self.ladder and not self.kill_active():
+                active_rows = [r for r in self.ladder if r.get("tier") != "DEMOTED"][:6]
+                # Refresh working quotes (open orders) when Maker Engine A is enabled and not vetoed.
+                open_orders: list[dict[str, Any]] = []
+                if self.engines.get("engine_a") and self.toxicity_regime != "ToxicVeto" and active_rows:
+                    for idx, row in enumerate(active_rows[:3]):
+                        open_orders.append({
+                            "order_id": f"dpl-demo-{1000 + idx}",
+                            "strategy": row["name"],
+                            "engine": "Engine A",
+                            "venue": "PMUS",
+                            "side": "BUY UP",
+                            "price_c": round(max(1.0, p_star_c - 2.0 - idx * 0.5), 1),
+                            "qty": 25,
+                            "post_only": True,
+                            "edge_c": round(2.0 + idx * 0.5, 2),
+                        })
+                        open_orders.append({
+                            "order_id": f"dpl-demo-{2000 + idx}",
+                            "strategy": row["name"],
+                            "engine": "Engine A",
+                            "venue": "PMUS",
+                            "side": "SELL UP",
+                            "price_c": round(min(99.0, p_star_c + 2.0 + idx * 0.5), 1),
+                            "qty": 25,
+                            "post_only": True,
+                            "edge_c": round(2.0 + idx * 0.5, 2),
+                        })
+                self.telemetry["open_orders"] = open_orders
+
+                # Simulate fills & per-strategy P&L updates when an engine is enabled.
+                if active_rows and rng.random() < 0.45:
+                    row = rng.choice(active_rows)
+                    eng_key = "engine_b" if (row.get("mode") == "TAKER" and self.engines.get("engine_b")) else (
+                        "engine_a" if self.engines.get("engine_a") else ("engine_c" if self.engines.get("engine_c") else None)
+                    )
+                    if eng_key is not None:
+                        qty = rng.choice([10, 25, 50])
+                        side = "BUY UP" if p_star_c >= mid_c else "SELL UP"
+                        px_c = ask_c if eng_key == "engine_b" else (bid_c if side == "BUY UP" else ask_c)
+                        fee_usd = round(0.0052 * qty if eng_key == "engine_b" else 0.0, 3)
+                        mk_2s_c = round(rng.gauss(1.8 if eng_key == "engine_a" else 1.4, 1.3), 2)
+                        fill_pnl = round((mk_2s_c / 100.0) * qty - fee_usd, 2)
+                        lr_usd = round(0.02 * (qty / 25.0), 3) if eng_key == "engine_a" else 0.0
+
+                        row["fills"] = int(row.get("fills", 0)) + 1
+                        row["wins"] = int(row.get("wins", 0)) + (1 if fill_pnl > 0 else 0)
+                        row["inv"] = int(row.get("inv", 0)) + (qty if side == "BUY UP" else -qty)
+                        row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + fill_pnl, 2)
+                        row["unrealized_pnl_usd"] = round(float(row.get("inv", 0)) * (p_star_c - mid_c) / 100.0, 2)
+                        row["fees_usd"] = round(float(row.get("fees_usd", 0.0)) + fee_usd, 3)
+                        row["lr_usd"] = round(float(row.get("lr_usd", 0.0)) + lr_usd, 3)
+
+                        pnl["by_engine"][eng_key] = round(float(pnl["by_engine"].get(eng_key, 0.0)) + fill_pnl + lr_usd, 2)
+                        fills_list: list[dict[str, Any]] = self.telemetry["recent_fills"]
+                        fills_list.insert(0, {
+                            "time": _utc_hms(),
+                            "strategy": row["name"],
+                            "engine": eng_key.replace("_", " ").upper(),
+                            "venue": "PMUS",
+                            "side": side,
+                            "price_c": px_c,
+                            "qty": qty,
+                            "fee_usd": fee_usd,
+                            "markout_2s_c": mk_2s_c,
+                            "net_pnl_usd": fill_pnl,
+                        })
+                        if len(fills_list) > 40:
+                            del fills_list[40:]
+
+                realized = round(math.fsum(float(r.get("realized_pnl_usd", 0.0)) for r in self.ladder), 2)
+                unrealized = round(math.fsum(float(r.get("unrealized_pnl_usd", 0.0)) for r in self.ladder), 2)
+                fees_tot = round(math.fsum(float(r.get("fees_usd", 0.0)) for r in self.ladder), 2)
+                lr_tot = round(math.fsum(float(r.get("lr_usd", 0.0)) for r in self.ladder), 2)
+                tot_fills = sum(int(r.get("fills", 0)) for r in self.ladder)
+                tot_wins = sum(int(r.get("wins", 0)) for r in self.ladder)
+                pnl["realized_usd"] = realized
+                pnl["unrealized_usd"] = unrealized
+                pnl["fees_usd"] = fees_tot
+                pnl["liquidity_rewards_usd"] = lr_tot
+                pnl["total_net_usd"] = round(realized + unrealized + lr_tot, 2)
+                pnl["total_fills"] = tot_fills
+                pnl["win_rate_pct"] = round(100.0 * tot_wins / tot_fills, 1) if tot_fills else 0.0
+
+                pseries: list[dict[str, float]] = self.telemetry["pnl_series"]
+                pseries.append({
+                    "total": pnl["total_net_usd"],
+                    "engine_b": pnl["by_engine"]["engine_b"],
+                    "engine_a": pnl["by_engine"]["engine_a"],
+                    "engine_c": pnl["by_engine"]["engine_c"],
+                })
+                if len(pseries) > 80:
+                    del pseries[: len(pseries) - 80]
+
             if rng.random() < 0.08:
                 self.log_event("RECONCILE", "5s venue reconciliation OK (drift=0.00 contracts, $0.00 cash)")
 

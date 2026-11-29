@@ -151,9 +151,9 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
 
   <div class="kpis">
     <div class="kpi">
-      <div class="lbl"><span>Active Genomes</span><span class="mono" id="kpi-e-gate">e_n &ge; 20</span></div>
-      <div class="val mono" id="kpi-genomes">-</div>
-      <div class="sub mono" id="kpi-budget">Shadow $0 · 0 armed</div>
+      <div class="lbl"><span>Total Net P&amp;L</span><span class="mono" id="kpi-winrate">Win --%</span></div>
+      <div class="val mono" id="kpi-pnl">$0.00</div>
+      <div class="sub mono" id="kpi-pnl-sub">Real $0 · Unr $0 · LR $0</div>
     </div>
     <div class="kpi">
       <div class="lbl"><span>Toxicity Shield</span><span class="mono" id="kpi-vetoes">0 vetoes</span></div>
@@ -175,6 +175,34 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
       <div class="lbl"><span>PM US 70% Rebate</span><span class="mono" style="color:var(--amber);">DEC 31 CLIFF</span></div>
       <div class="val mono" id="kpi-countdown">-</div>
       <div class="sub mono" id="kpi-s6">S6 Arb Spread: -- c</div>
+    </div>
+  </div>
+
+  <!-- Row 0: Cumulative Equity Curve & Per-Engine P&L Attribution + Live Open Orders / Recent Fills Blotter -->
+  <div class="charts-row" style="margin-bottom:14px;">
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Live Cumulative P&amp;L &amp; Engine Attribution ($)</h2>
+        <div class="legend mono">
+          <span><span class="ldot" style="background:#10b981;"></span>Total Net</span>
+          <span><span class="ldot" style="background:#38bdf8;"></span>Engine A (Maker)</span>
+          <span><span class="ldot" style="background:#a78bfa;"></span>Engine B (Taker)</span>
+          <span><span class="ldot" style="background:#f59e0b;"></span>Engine C (S6)</span>
+        </div>
+      </div>
+      <canvas id="cv-pnl" height="195"></canvas>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Live Orders &amp; Fills Blotter</h2>
+        <div class="tabs" id="blotter-tabs">
+          <button class="tab active" onclick="setBlotterTab('orders',this)">OPEN ORDERS (<span id="open-ord-cnt">0</span>)</button>
+          <button class="tab" onclick="setBlotterTab('fills',this)">RECENT FILLS (<span id="fills-cnt">0</span>)</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto;max-height:195px;overflow-y:auto;">
+        <table id="blotter-table"></table>
+      </div>
     </div>
   </div>
 
@@ -239,7 +267,7 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
       </div>
       <div style="overflow-x:auto;max-height:310px;overflow-y:auto;">
         <table>
-          <thead><tr><th>Genome</th><th>Mode</th><th>Venue</th><th>Tier</th><th>Watchdog</th><th>E-Val</th><th>Alloc</th><th>Control</th></tr></thead>
+          <thead><tr><th>Strategy / Genome</th><th>Mode</th><th>Tier</th><th>Inv</th><th>Fills (Win%)</th><th>Realized P&amp;L</th><th>Unrealized</th><th>Fees / LR</th><th>Control</th></tr></thead>
           <tbody id="ladder-body"></tbody>
         </table>
       </div>
@@ -289,7 +317,57 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
 let S = null;
 let lastFrameAt = Date.now();
 let evFilter = 'ALL';
+let blotterTab = 'orders';
 let rafDirty = false;
+
+function fmtUsd(v) {
+  const n = Number(v || 0);
+  return `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
+}
+function pnlColor(v) { return Number(v||0) > 0 ? 'var(--emerald)' : (Number(v||0) < 0 ? 'var(--red)' : 'var(--muted)'); }
+
+function drawPnlCanvas(series) {
+  const { ctx, w, h } = prepCanvas('cv-pnl');
+  if (!series || series.length < 2) return;
+  const pad = { l: 46, r: 12, t: 14, b: 20 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  let lo = -1, hi = 1;
+  for (const pt of series) {
+    lo = Math.min(lo, pt.total, pt.engine_a, pt.engine_b, pt.engine_c);
+    hi = Math.max(hi, pt.total, pt.engine_a, pt.engine_b, pt.engine_c);
+  }
+  const span = Math.max(2, hi - lo);
+  lo -= span * 0.12; hi += span * 0.12;
+  const y = v => pad.t + ph * (1 - (v - lo) / (hi - lo));
+  const x = i => pad.l + (pw * i) / (series.length - 1);
+
+  ctx.strokeStyle = '#1f2d42'; ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.moveTo(pad.l, y(0)); ctx.lineTo(w - pad.r, y(0)); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#64748b'; ctx.font = '10px ui-monospace,monospace';
+  ctx.fillText(fmtUsd(hi), 4, pad.t + 8);
+  ctx.fillText('$0.00', 4, y(0) + 3);
+  ctx.fillText(fmtUsd(lo), 4, h - pad.b);
+
+  // Shaded area under Total Net P&L
+  const last = series[series.length - 1];
+  ctx.fillStyle = last.total >= 0 ? '#10b9811c' : '#ef44441c';
+  ctx.beginPath();
+  ctx.moveTo(x(0), y(0));
+  series.forEach((pt, i) => ctx.lineTo(x(i), y(pt.total)));
+  ctx.lineTo(x(series.length - 1), y(0));
+  ctx.closePath(); ctx.fill();
+
+  const line = (key, color, lw) => {
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+    series.forEach((pt, i) => i ? ctx.lineTo(x(i), y(pt[key])) : ctx.moveTo(x(i), y(pt[key])));
+    ctx.stroke();
+  };
+  line('engine_c', '#f59e0b', 1.3);
+  line('engine_b', '#a78bfa', 1.4);
+  line('engine_a', '#38bdf8', 1.5);
+  line('total', last.total >= 0 ? '#10b981' : '#ef4444', 2.4);
+}
 
 function prepCanvas(id) {
   const cv = document.getElementById(id);
@@ -458,10 +536,13 @@ function renderFrame() {
   rp.className = 'pill ' + (S.reconcile_status === 'ARMED' ? 'pill-cyan' : 'pill-kill');
 
   const ladder = S.ladder || [];
-  document.getElementById('kpi-genomes').textContent = `${ladder.length} Sealed`;
-  const alloc = ladder.reduce((a,x)=>a+(x.allocation_usd||0),0);
-  const armedN = ladder.filter(x=>x.owner_armed).length;
-  document.getElementById('kpi-budget').textContent = `Alloc $${alloc.toFixed(0)} · ${armedN} armed`;
+  const tel = S.telemetry || {};
+  const ps = tel.pnl_summary || {};
+  const pnlEl = document.getElementById('kpi-pnl');
+  pnlEl.textContent = fmtUsd(ps.total_net_usd || 0);
+  pnlEl.style.color = pnlColor(ps.total_net_usd || 0);
+  document.getElementById('kpi-winrate').textContent = `Win ${Number(ps.win_rate_pct||0).toFixed(1)}% (${ps.total_fills||0})`;
+  document.getElementById('kpi-pnl-sub').textContent = `Real ${fmtUsd(ps.realized_usd)} · Unr ${fmtUsd(ps.unrealized_usd)} · LR +$${Number(ps.liquidity_rewards_usd||0).toFixed(2)}`;
 
   const tox = S.toxicity || {};
   document.getElementById('kpi-regime').textContent = tox.regime || 'Normal';
@@ -478,7 +559,6 @@ function renderFrame() {
   document.getElementById('kpi-donors').textContent = `${inc.donor_radar_count||0} / ${inc.sniper_count||0}`;
   document.getElementById('kpi-donors-sub').textContent = `${inc.donor_qualifying_count||0} qual donors · ${inc.operator_clusters||0} clusters`;
 
-  const tel = S.telemetry || {};
   const lh = tel.latency_hist || {};
   document.getElementById('kpi-lat').textContent = lh.p99_ns ? `${lh.p99_ns} ns` : '~200 ns';
   document.getElementById('lat-stats').textContent = `p50: ${lh.p50_ns||210}ns · p95: ${lh.p95_ns||340}ns · p99: ${lh.p99_ns||480}ns`;
@@ -490,10 +570,41 @@ function renderFrame() {
   document.getElementById('kpi-s6').textContent = `S6 Arb Lock: ${s6c>=0?'+':''}${Number(s6c||0).toFixed(2)}c`;
   document.getElementById('s6-badge').textContent = `S6 Lock: ${s6c>=0?'+':''}${Number(s6c||0).toFixed(2)}c`;
 
+  drawPnlCanvas(tel.pnl_series);
   drawFairCanvas(tel.fair_series);
   drawMarkoutCanvas(tel.markout_curve);
   drawL2Canvas(tel.l2_book);
   drawLatCanvas(lh);
+
+  const openOrders = tel.open_orders || [];
+  const recentFills = tel.recent_fills || [];
+  document.getElementById('open-ord-cnt').textContent = openOrders.length;
+  document.getElementById('fills-cnt').textContent = recentFills.length;
+  const btbl = document.getElementById('blotter-table');
+  if (blotterTab === 'orders') {
+    btbl.innerHTML = `<thead><tr><th>Order ID</th><th>Strategy</th><th>Side</th><th>Px</th><th>Qty</th><th>Edge</th><th>Flags</th></tr></thead><tbody>` +
+      (openOrders.length ? openOrders.map(o => `<tr>
+        <td class="mono" style="color:var(--muted);">${o.order_id}</td>
+        <td style="font-weight:600;">${o.strategy}</td>
+        <td class="mono" style="color:${o.side.includes('BUY')?'var(--emerald)':'var(--red)'};font-weight:700;">${o.side}</td>
+        <td class="mono">${Number(o.price_c).toFixed(1)}c</td>
+        <td class="mono">${o.qty}</td>
+        <td class="mono" style="color:var(--emerald);">+${Number(o.edge_c).toFixed(1)}c</td>
+        <td><span class="tag tag-hybrid">${o.post_only?'POST-ONLY':'IOC'}</span></td>
+      </tr>`).join('') : `<tr><td colspan="7" style="color:var(--dim);text-align:center;padding:18px;">No working orders (ToxicVeto / Killed / Paused)</td></tr>`) + `</tbody>`;
+  } else {
+    btbl.innerHTML = `<thead><tr><th>Time</th><th>Strategy</th><th>Engine</th><th>Side</th><th>Px</th><th>Qty</th><th>+2s Mk</th><th>Net P&amp;L</th></tr></thead><tbody>` +
+      (recentFills.length ? recentFills.map(f => `<tr>
+        <td class="mono" style="color:var(--dim);">${f.time}</td>
+        <td style="font-weight:600;">${f.strategy}</td>
+        <td><span class="tag">${f.engine}</span></td>
+        <td class="mono" style="color:${f.side.includes('BUY')?'var(--emerald)':'var(--red)'};">${f.side}</td>
+        <td class="mono">${Number(f.price_c).toFixed(1)}c</td>
+        <td class="mono">${f.qty}</td>
+        <td class="mono" style="color:${pnlColor(f.markout_2s_c)};">${f.markout_2s_c>=0?'+':''}${Number(f.markout_2s_c).toFixed(2)}c</td>
+        <td class="mono" style="color:${pnlColor(f.net_pnl_usd)};font-weight:700;">${fmtUsd(f.net_pnl_usd)}</td>
+      </tr>`).join('') : `<tr><td colspan="8" style="color:var(--dim);text-align:center;padding:18px;">No fills recorded yet</td></tr>`) + `</tbody>`;
+  }
 
   const engs = S.engines || {};
   const engMeta = [
@@ -511,14 +622,20 @@ function renderFrame() {
   document.getElementById('ladder-body').innerHTML = rows.map(g => {
     const mcls = g.mode==='MAKER'?'tag-maker':(g.mode==='TAKER'?'tag-taker':'tag-hybrid');
     const tcls = g.tier==='DEMOTED'?'tag-demoted':'';
+    const fills = Number(g.fills||0), wins = Number(g.wins||0);
+    const wr = fills ? ((100*wins)/fills).toFixed(0)+'%' : '-';
+    const inv = Number(g.inv||0);
+    const rpnl = Number(g.realized_pnl_usd||0), upnl = Number(g.unrealized_pnl_usd||0);
+    const fees = Number(g.fees_usd||0), lr = Number(g.lr_usd||0);
     return `<tr>
-      <td><div style="font-weight:600;">${g.name}</div><div class="mono" style="font-size:10px;color:var(--dim);">${g.genome_id}</div></td>
+      <td><div style="font-weight:600;">${g.name}</div><div class="mono" style="font-size:10px;color:var(--dim);">${g.genome_id} · ${g.venue} ${g.horizons}</div></td>
       <td><span class="tag ${mcls}">${g.mode}</span></td>
-      <td class="mono">${g.venue} ${g.horizons}</td>
       <td><span class="tag ${tcls}">${g.tier}</span></td>
-      <td class="mono" style="color:${g.watchdog==='HEALTHY'?'var(--emerald)':'var(--amber)'};">${g.watchdog}</td>
-      <td class="mono">${Number(g.e_value||1).toFixed(2)}</td>
-      <td class="mono">$${Number(g.allocation_usd||0).toFixed(0)}</td>
+      <td class="mono" style="color:${inv>0?'var(--emerald)':(inv<0?'var(--red)':'var(--muted)')};">${inv>0?'+':''}${inv}</td>
+      <td class="mono">${fills} (${wr})</td>
+      <td class="mono" style="color:${pnlColor(rpnl)};font-weight:700;">${fmtUsd(rpnl)}</td>
+      <td class="mono" style="color:${pnlColor(upnl)};">${fmtUsd(upnl)}</td>
+      <td class="mono" style="color:var(--muted);">-$${fees.toFixed(2)} / +$${lr.toFixed(2)}</td>
       <td><button class="mini-btn" onclick="genomeAction('${g.genome_id}','demote')">Demote</button></td>
     </tr>`;
   }).join('');
@@ -575,6 +692,11 @@ async function genomeAction(genome_id, action) {
 function setEvFilter(f, btn) {
   evFilter = f;
   document.querySelectorAll('#ev-tabs .tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active'); rafDirty = true;
+}
+function setBlotterTab(tab, btn) {
+  blotterTab = tab;
+  document.querySelectorAll('#blotter-tabs .tab').forEach(b => b.classList.remove('active'));
   btn.classList.add('active'); rafDirty = true;
 }
 function openArmModal() { document.getElementById('arm-modal').style.display = 'grid'; }
