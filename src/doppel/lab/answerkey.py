@@ -1390,6 +1390,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--policy-params", type=Path, help="frozen JSON object of parameter overrides by subject")
     ap.add_argument("--no-tools", action="store_true", help="simulate and write evidence only")
+    ap.add_argument("--materializer", type=Path,
+                    help="native doppel-tape binary; the tools then read its verified book cache of the public tape")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     split = a.split if a.split is not None else (a.t_from + (a.t_to - a.t_from) // 2) // 60 * 60
@@ -1418,7 +1420,7 @@ def main(argv=None) -> int:
         if k == "e" and "a" in res and "rate_per_s" not in subject_params:
             subject_params["rate_per_s"] = max(res["a"]["train_visible_maker_orders"], 1) / (split - a.t_from)
         res[k] = run_strategy(k, a.data, a.tokens, a.stream, a.t_from, split, a.t_to, a.out, a.seed, subject_params,
-                              not a.no_tools, slice_s=a.slice_s)
+                              not a.no_tools, slice_s=a.slice_s, materializer=a.materializer)
         print(f"{k} {res[k]['policy']}: {res[k]['truth']['status']} sim {res[k]['sim_s']} s", file=sys.stderr)
     card = {"range": [a.t_from, split, a.t_to], "stream": a.stream, "seed": a.seed, "input_preflight": preflight,
             "policy_params_sha256": hashlib.sha256(raw_params).hexdigest(), "scorecard_schema": 2,
