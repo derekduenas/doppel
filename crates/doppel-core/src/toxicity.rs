@@ -85,6 +85,16 @@ impl ToxicityShield {
         }
         let mut rem = qty;
         let bvol = self.cfg.bucket_volume.max(1e-6);
+        let full_ring = bvol * (VPIN_BUCKETS as f64);
+        if rem >= full_ring {
+            // O(VPIN_BUCKETS) fast-path for huge trade prints (prevents DoS loop).
+            self.ring = [1.0; VPIN_BUCKETS];
+            self.ring_len = VPIN_BUCKETS;
+            self.ring_head = 0;
+            self.cur_buy = 0.0;
+            self.cur_sell = 0.0;
+            rem %= bvol;
+        }
         while rem > 0.0 {
             let space = (bvol - (self.cur_buy + self.cur_sell)).max(0.0);
             let take = rem.min(space);

@@ -85,14 +85,14 @@ impl SeqGuard {
                 self.last_seq = Some(seq);
                 SeqAction::Ok
             }
-            Some(prev) if seq == prev + 1 => {
+            Some(prev) if prev.checked_add(1) == Some(seq) => {
                 self.last_seq = Some(seq);
                 SeqAction::Ok
             }
             Some(prev) if seq <= prev => SeqAction::DuplicateOrOld,
             Some(prev) => {
                 self.last_seq = Some(seq);
-                SeqAction::GapCancelAll { expected: prev + 1, got: seq }
+                SeqAction::GapCancelAll { expected: prev.saturating_add(1), got: seq }
             }
         }
     }

@@ -50,7 +50,7 @@ impl RuntimeConfig {
             market_ticker: market_ticker.into(),
             kill_file,
             journal_path: None,
-            reconcile_interval: Duration::from_secs(5),
+            reconcile_interval: Duration::from_secs(2),
             kill_poll_interval: Duration::from_millis(250),
             dms_interval_ns: 2_000_000_000,
             dms_ttl_ms: 5_000,
@@ -234,8 +234,15 @@ pub async fn run_event_loop<T: WireTransport>(
     start_ns: i64,
 ) -> HaltReason {
     let mut core = ExecutionCore::new(cfg.core, start_ns);
-    let mut id_gen = ClientOrderIdGen::new(start_ns as u64);
+    let mut id_gen = ClientOrderIdGen::new(start_ns as u64 ^ (std::process::id() as u64));
     let mut dms = DeadMansSwitch::new(cfg.dms_interval_ns, cfg.dms_ttl_ms, start_ns);
+
+    // Fail-closed startup check: never enter the loop if KILL latch already exists.
+    if cfg.kill_file.exists() {
+        dispatch_action(transport, &cfg.market_ticker, CoreAction::EmergencyKill { latch: RiskLatch::KilledReconcileTimeout }, &mut id_gen)
+            .await;
+        return HaltReason::KillFileDetected;
+    }
 
     let mut kill_tick = tokio::time::interval(cfg.kill_poll_interval);
     kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -247,6 +254,15 @@ pub async fn run_event_loop<T: WireTransport>(
 
     loop {
         tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                dispatch_action(
+                    transport,
+                    &cfg.market_ticker,
+                    CoreAction::EmergencyKill { latch: RiskLatch::KilledReconcileTimeout },
+                    &mut id_gen,
+                ).await;
+                return HaltReason::KillFileDetected;
+            }
             _ = kill_tick.tick() => {
                 if cfg.kill_file.exists() {
                     dispatch_action(

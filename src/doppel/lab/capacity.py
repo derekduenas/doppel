@@ -79,8 +79,13 @@ def fit_capacity_curve(
     rate = y_arr / q_arr
     X = np.column_stack([np.ones(n, dtype=float), -sq])
     coef, *_ = np.linalg.lstsq(X, rate, rcond=None)
-    alpha = float(coef[0])
-    beta = max(0.0, float(coef[1]))
+    if float(coef[1]) < 0.0:
+        # Refit intercept-only model when unconstrained slope is negative (zero measurable impact).
+        alpha = float(np.mean(rate))
+        beta = 0.0
+    else:
+        alpha = float(coef[0])
+        beta = float(coef[1])
 
     if alpha <= 0.0:
         return CapacityEstimate(
@@ -95,8 +100,10 @@ def fit_capacity_curve(
         )
 
     if beta <= 1e-9:
-        q_star = float(max_cap_qty)
-        q_max = float(max_cap_qty)
+        # Cap unconstrained extrapolation to 2x max observed size (never blindly jump to max_cap_qty).
+        cap_obs = min(float(max_cap_qty), 2.0 * float(np.max(q_arr)))
+        q_star = cap_obs
+        q_max = cap_obs
     else:
         q_star = min(float(max_cap_qty), ((2.0 * alpha) / (3.0 * beta)) ** 2)
         q_max = min(float(max_cap_qty), (alpha / beta) ** 2)

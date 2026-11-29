@@ -113,11 +113,15 @@ pub struct SpineOutput {
 }
 
 /// Evaluate `logit(P*) = logit(brti_fair_v1) + w_meta*d_meta + w_kalshi*d_kalshi + w_perp*d_perp`
-/// with final-60s Chainlink-vs-BRTI boundary quarantine on `d_meta`.
+/// with fail-closed final-60s Chainlink-vs-BRTI boundary quarantine on `d_meta`.
 #[inline]
 pub fn evaluate_spine(cfg: &FairSpineConfig, inp: &SpineInput) -> SpineOutput {
-    let quarantined =
-        inp.tte_s <= cfg.quarantine_tte_s && inp.oracle_basis_abs_c.is_finite() && inp.oracle_basis_abs_c > cfg.quarantine_basis_c;
+    let quarantined = !inp.tte_s.is_finite()
+        || (inp.tte_s <= cfg.quarantine_tte_s && (!inp.oracle_basis_abs_c.is_finite() || inp.oracle_basis_abs_c > cfg.quarantine_basis_c));
+
+    if !inp.brti_fair_up.is_finite() {
+        return SpineOutput { p_star_up: f64::NAN, quarantined_meta: true };
+    }
 
     let meta_term = if quarantined || !inp.delta_meta_logit.is_finite() { 0.0 } else { cfg.w_meta * inp.delta_meta_logit };
     let kalshi_term = if inp.delta_kalshi_logit.is_finite() { cfg.w_kalshi * inp.delta_kalshi_logit } else { 0.0 };

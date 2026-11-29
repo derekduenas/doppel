@@ -72,10 +72,13 @@ class OperatorUpgradeDetector:
         if self._cusum_res_up >= self.threshold_sigma and self._cusum_mk_up >= self.threshold_sigma * 0.5:
             action = "REINVERT_AND_PREREGISTER"
             reason = "residual_and_markout_upgrade_break"
+            self.base_res_mean = abs_residual
+            self.base_mk_mean = realized_markout_c
             self._reset_cusums()
         elif self._cusum_mk_down >= self.threshold_sigma:
             action = "DECAY_ALERT"
             reason = "operator_markout_collapse"
+            self.base_mk_mean = realized_markout_c
             self._reset_cusums()
 
         return {

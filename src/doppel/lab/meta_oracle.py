@@ -139,7 +139,9 @@ def prune_losing_regimes(
 
 
 def _residual_corr(a: np.ndarray, b: np.ndarray) -> float:
-    if len(a) != len(b) or len(a) < 2:
+    if len(a) != len(b):
+        raise ValueError(f"misaligned OOS residual vectors: len(a)={len(a)} != len(b)={len(b)}")
+    if len(a) < 2:
         return 0.0
     sa = float(np.std(a))
     sb = float(np.std(b))
@@ -234,8 +236,10 @@ def build_meta_oracle(
             }
         )
 
-    # Drop exact zeros so exported shadow-probability/v2 passes strict non-zero weight validation.
-    clean_weights = {k: round(v, 8) for k, v in sorted(comb_weights.items()) if abs(v) > 1e-12}
+    # Filter exact zeros AFTER rounding so exported shadow-probability/v2 never crashes load_probability().
+    clean_weights = {
+        k: r for k, v in sorted(comb_weights.items()) if (r := round(v, 8)) != 0.0
+    }
     return {
         "schema": SCHEMA_META,
         "status": "READY",

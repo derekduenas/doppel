@@ -36,21 +36,46 @@ fn json_f64(v: &Value) -> Option<f64> {
 }
 
 /// Decode a PM US `marketData` WebSocket frame into `MarketEvent::PmusBook`.
+/// Scans all levels for the best positive-quantity bid and ask (never trusts unsorted index 0).
 pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<MarketEvent> {
     let md = frame.get("marketData").unwrap_or(frame);
     let bids = md.get("bids").and_then(|v| v.as_array())?;
     let asks = md.get("offers").or_else(|| md.get("asks")).and_then(|v| v.as_array())?;
-    let top_bid = bids.first()?;
-    let top_ask = asks.first()?;
 
-    let bid_px = json_f64(top_bid.get("px").and_then(|p| p.get("value")).unwrap_or(top_bid.get("price").unwrap_or(&Value::Null)))?;
-    let bid_qty = json_f64(top_bid.get("qty").unwrap_or(top_bid.get("size").unwrap_or(&Value::Null)))?;
-    let ask_px = json_f64(top_ask.get("px").and_then(|p| p.get("value")).unwrap_or(top_ask.get("price").unwrap_or(&Value::Null)))?;
-    let ask_qty = json_f64(top_ask.get("qty").unwrap_or(top_ask.get("size").unwrap_or(&Value::Null)))?;
+    let mut best_bid_c = f64::NEG_INFINITY;
+    let mut bid_qty = 0.0;
+    for lvl in bids {
+        let px_usd = json_f64(lvl.get("px").and_then(|p| p.get("value")).unwrap_or(lvl.get("price").unwrap_or(&Value::Null)))?;
+        let qty = json_f64(lvl.get("qty").unwrap_or(lvl.get("size").unwrap_or(&Value::Null)))?;
+        if qty > 0.0 {
+            let px_c = if lvl.get("px").is_some() || px_usd < 1.0 { px_usd * 100.0 } else { px_usd };
+            if px_c > best_bid_c {
+                best_bid_c = px_c;
+                bid_qty = qty;
+            }
+        }
+    }
 
-    let best_bid_c = if bid_px <= 1.0 { bid_px * 100.0 } else { bid_px };
-    let best_ask_c = if ask_px <= 1.0 { ask_px * 100.0 } else { ask_px };
-    if !(0.0..=100.0).contains(&best_bid_c) || !(0.0..=100.0).contains(&best_ask_c) {
+    let mut best_ask_c = f64::INFINITY;
+    let mut ask_qty = 0.0;
+    for lvl in asks {
+        let px_usd = json_f64(lvl.get("px").and_then(|p| p.get("value")).unwrap_or(lvl.get("price").unwrap_or(&Value::Null)))?;
+        let qty = json_f64(lvl.get("qty").unwrap_or(lvl.get("size").unwrap_or(&Value::Null)))?;
+        if qty > 0.0 {
+            let px_c = if lvl.get("px").is_some() || px_usd < 1.0 { px_usd * 100.0 } else { px_usd };
+            if px_c < best_ask_c {
+                best_ask_c = px_c;
+                ask_qty = qty;
+            }
+        }
+    }
+
+    if !best_bid_c.is_finite()
+        || !best_ask_c.is_finite()
+        || !(0.0..=100.0).contains(&best_bid_c)
+        || !(0.0..=100.0).contains(&best_ask_c)
+        || best_bid_c >= best_ask_c
+    {
         return None;
     }
 
@@ -59,16 +84,30 @@ pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<Mar
 
 /// Decode a Kalshi `orderbook_snapshot` WebSocket frame into `MarketEvent::KalshiBook`.
 /// Kalshi orderbooks list YES bids (`yes`: `[[price_c, qty], ...]`) and NO bids (`no`: `[[price_c, qty], ...]`).
-/// Best YES ask = `100 - best_no_bid`; best NO ask (= Down ask) = `100 - best_yes_bid`.
+/// Filters out zero-quantity deleted levels before taking the best bid.
 pub fn decode_kalshi_book_frame(ts_ns: i64, frame: &Value) -> Option<MarketEvent> {
     let msg = frame.get("msg").unwrap_or(frame);
     let yes_bids = msg.get("yes").and_then(|v| v.as_array())?;
     let no_bids = msg.get("no").and_then(|v| v.as_array())?;
 
-    let best_yes_bid =
-        yes_bids.iter().filter_map(|lvl| lvl.as_array().and_then(|a| a.first()).and_then(json_f64)).fold(f64::NEG_INFINITY, f64::max);
-    let best_no_bid =
-        no_bids.iter().filter_map(|lvl| lvl.as_array().and_then(|a| a.first()).and_then(json_f64)).fold(f64::NEG_INFINITY, f64::max);
+    let best_yes_bid = yes_bids
+        .iter()
+        .filter_map(|lvl| {
+            let a = lvl.as_array()?;
+            let px = json_f64(a.first()?)?;
+            let qty = json_f64(a.get(1)?)?;
+            (qty > 0.0).then_some(px)
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    let best_no_bid = no_bids
+        .iter()
+        .filter_map(|lvl| {
+            let a = lvl.as_array()?;
+            let px = json_f64(a.first()?)?;
+            let qty = json_f64(a.get(1)?)?;
+            (qty > 0.0).then_some(px)
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
     if !best_yes_bid.is_finite() || !best_no_bid.is_finite() {
         return None;
     }

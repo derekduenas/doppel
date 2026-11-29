@@ -190,9 +190,11 @@ class ContextualBanditAllocator:
                 raw_scores[g.genome_id] = 0.0
                 continue
 
-            # Uncertainty-scaled fractional Kelly (shrinks sizing when SBI posterior is wide).
+            # Uncertainty-scaled fractional Kelly in dimensionless return units (mu_f / var_f = 100 * mu_c / var_c).
             conf_scale = max(0.1, 1.0 - min(1.0, max(0.0, g.posterior_uncertainty)))
-            kelly = self.kelly_fraction * (sampled_edge / var) * conf_scale
+            mu_f = sampled_edge / 100.0
+            var_f = var / 10_000.0
+            kelly = self.kelly_fraction * (mu_f / var_f) * conf_scale
             raw_scores[g.genome_id] = min(cap, max(0.0, kelly * cap))
 
         total_desired = math.fsum(raw_scores.values())

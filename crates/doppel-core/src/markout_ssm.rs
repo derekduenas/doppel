@@ -103,7 +103,7 @@ impl MarkoutSsm {
             markout_500ms_c: out[0],
             markout_2s_c: out[1],
             markout_10s_c: out[2],
-            toxic_veto: out[1] < self.w.veto_markout_2s_c,
+            toxic_veto: !out[1].is_finite() || out[1] < self.w.veto_markout_2s_c,
         }
     }
 }
