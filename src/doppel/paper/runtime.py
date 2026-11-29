@@ -413,6 +413,7 @@ class PaperRuntime:
         for start, _, a, h in sorted(new):
             key = (start, HORIZONS[h], a)
             w = LiveWindow(a, h, start, self.g, self.cfg, st.ref, emit=st.hub.emit,
+                           evaluator_v2=self._shadow is not None and self._shadow.holdout_sha256 is not None,
                            can_open=functools.partial(st.hub.can_open, key),
                            stand_down_fn=functools.partial(st.hub.stand_down, key), max_book_age_ns=age)
             st.windows[w.slug] = w
@@ -430,7 +431,8 @@ class PaperRuntime:
         st = self.st
         assert st is not None
         n = sum(1 for w in st.windows.values() if w.key < key and w.sim.first_fill_ns is not None
-                and w.sim.first_fill_ns <= t < w.end * NS)
+                and w.sim.first_fill_ns <= t
+                and (w.first_resolution(st.ref, t) is None if w.evaluator_v2 else t < w.end * NS))
         return n < self.g.risk.max_open_windows
 
     @staticmethod
@@ -535,7 +537,7 @@ class PaperRuntime:
                 net = res["net_usd"]
                 body = {k: res[k] for k in ("ptb", "settle", "outcome", "net_usd", "gross_usd", "fees_usd",
                                             "contracts", "n_fills", "final_inventory", "first_fill_ns")}
-            elif W >= w.hi + UNSETTLED_AFTER_S * NS:
+            elif not w.evaluator_v2 and W >= w.hi + UNSETTLED_AFTER_S * NS:
                 ts = w.hi + UNSETTLED_AFTER_S * NS
                 net = round(self._worst(w, ts), 6)
                 body = {"outcome": None, "net_usd": net, "status": "unsettled_worst_case"}

@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 import hashlib
 import os
 import time
@@ -39,14 +39,21 @@ def write(path, doc):
     return digest(raw)
 
 
+def _abstention_control():
+    control = {"trial_id": label("no-entry trial"), "genome_id": label("no-entry identity"),
+               "subject_id": label("control wallet"), "variant_id": label("no-entry variant")}
+    return control, label("preregistered fixed no-entry policy")
+
+
 class Bundle:
-    def __init__(self, root, taker=False, maker_kind="maker", offshore_guard=False):
+    def __init__(self, root, taker=False, maker_kind="maker", offshore_guard=False, *, evaluator_v2=False):
         self.root = root
         self.bundle = root / "bundle"
         self.bundle.mkdir()
         self.private = Ed25519PrivateKey.generate()
         self.commit = "e" * 40
         self.cfg = SimConfig(opening="received_raw")
+        self.evaluator_v2 = evaluator_v2
         self.start = 1700000100
         self.end = self.start + 300 * 48
         clock = [self.start - 60]
@@ -57,18 +64,60 @@ class Bundle:
                       "evidence": {"archetype": maker_kind, **({"cancel_guard_sources": ["binance"]} if offshore_guard else {})}}
         self.genome = Genome(name="fixture candidate", universe=Universe(venue="pmus"), source=Source(kind="manual"),
                              mode="taker" if taker else "maker", **kwargs)
+        if evaluator_v2:
+            from doppel.lab.pmus_adaptation import VenueTerms, freeze_candidate
+
+            terms = VenueTerms(0.01, 1, 2, 800_000_000, label("terms"), label("Layer 5"), label("latency"))
+            self.freeze = root / "freeze"
+            end = self.start - 300
+            start = end - 300 * 20
+            intl = replace(self.genome, universe=Universe(venue="intl_sim"))
+            self.genome = freeze_candidate(intl, terms, _samples(start, end, "clob_btc_5m"), dev_range=(start, end),
+                                           holdout_range=(self.start, self.end), offset_s=30,
+                                           features=("fair_up",), destination=self.freeze, signer=self.private)
+            self.observations = list(_samples(self.start, self.end, "pmus_ws_5m"))
         other = Genome(name="fixture alternative", mode="maker", universe=Universe(venue="pmus"),
                        source=Source(kind="manual"), maker=MakerRule(half_spread_c=1.1))
+        identities = [{"trial_id": label(str(i)), "genome_id": g.id, "subject_id": label("wallet"),
+                       "variant_id": label(g.name)} for i, g in enumerate((self.genome, other))]
+        self.plan = {"schema": "doppel.shadow-trial-plan/v1", "family": "fixture",
+                     "frozen_ns": (self.start - 180) * 10**9, "attempts": identities}
         for g in (self.genome, other):
             reg.register(g, "fixture", "held-out fixture", (self.start, self.end))
         bound = protocol_binding(RECEIVED_RAW_OPENING)
+        evaluation = protocol(RECEIVED_RAW_OPENING)
+        if evaluator_v2:
+            from doppel import evaluator_v2 as v2
+            from doppel.lab.pmus_adaptation import FIT_SCHEMA
+
+            bound = v2.protocol_binding()
+            self.claim = root / "replay.started.json"
+            self.candidate = root / "candidate"
+            self.candidate.mkdir()
+            observations_sha = write(self.candidate / "probability-observations.json",
+                                     [asdict(row) for row in self.observations])
+            control, policy = _abstention_control()
+            plan_v2 = {**self.plan, "schema": promotion.ABSTENTION_PLAN_SCHEMA,
+                       "attempts": [*identities, control], "abstentions": {control["trial_id"]: policy}}
+            freeze_sha = digest((self.freeze / "fit.json").read_bytes())
+            self.run_spec_sha = label("run spec")
+            claim_sha = write(self.claim, {"schema": v2.REPLAY_CLAIM, "genome_id": self.genome.id,
+                              "freeze_sha256": freeze_sha, "holdout_range": [self.start, self.end],
+                              "evaluator_sha256": bound["code_sha256"], "run_spec_sha256": self.run_spec_sha,
+                              "plan_sha256": digest(encode(plan_v2)), "trial_id": identities[0]["trial_id"]})
+            evaluation = {**v2.protocol(),
+                          "pmus_adaptation_freeze_sha256": freeze_sha, "pmus_action_policy": FIT_SCHEMA,
+                          "pmus_observations_sha256": observations_sha,
+                          "pmus_probability_sha256": digest((self.freeze / "probability.json").read_bytes()),
+                          "pmus_executable_sha256": digest((self.freeze / "genome.json").read_bytes()),
+                          "pmus_replay_started_sha256": claim_sha}
         reg.bind_protocol(bound, family="fixture")
         windows = [(i, i + 300) for i in range(self.start, self.end, 300)]
         returns = [4.0 + ((i * 37) % 17 - 8) / 4 for i in range(len(windows))]
         prices = [r - 1 for r in returns]
         p = block_bootstrap_p(returns, VERDICT_OPTIONS["block"], VERDICT_OPTIONS["n_boot"], VERDICT_OPTIONS["seed"])
         assert p is not None
-        evaluation = {**protocol(RECEIVED_RAW_OPENING), "range": [self.start, self.end],
+        evaluation = {**evaluation, "range": [self.start, self.end],
                       "input_sha256": label("sealed input"), "protocol_unbound": False}
         verdict = {"decision": "PASS", "p_source": "twin-replay", "p_value": round(p, 6), "evaluation": evaluation}
         clock[0] = self.end + 1
@@ -79,10 +128,8 @@ class Bundle:
                        "scenarios": [{"fee_tier": name, "coefficient": fee, "size": size,
                                       "execution": "l2_book_walk_vwap", "attempted": 15, "filled": 9, "net_c": 6}
                                      for name, fee in FEE_GRID.items() for size in SIZES]}
-        identities = [{"trial_id": label(str(i)), "genome_id": g.id, "subject_id": label("wallet"),
-                       "variant_id": label(g.name)} for i, g in enumerate((self.genome, other))]
-        self.plan = {"schema": "doppel.shadow-trial-plan/v1", "family": "fixture",
-                     "frozen_ns": (self.start - 180) * 10**9, "attempts": identities}
+        if evaluator_v2:
+            self.replay["run_spec_sha256"] = self.run_spec_sha
         plan_sha = digest(encode(self.plan))
         self.trials = {"schema": "doppel.shadow-trial-ledger/v1", "plan_sha256": plan_sha,
                        "windows": windows, "trials": []}
@@ -155,15 +202,16 @@ class Bundle:
         self.trust = AdmissionTrust(self.private.public_key().public_bytes_raw(), reg.root, self.commit, plan_sha, ())
         self.registry = reg
         self.seal()
+        if evaluator_v2:
+            self.enable_abstention()
+            (self.candidate / "replay.json").write_bytes((self.bundle / "replay.json").read_bytes())
 
     def enable_abstention(self):
         windows = self.trials["windows"]
         measured = self.trials["trials"]
         measured[0].update(disposition="PASS", reason="candidate reached its preregistered target")
         measured[1].update(disposition="FAIL", reason="alternative missed its preregistered target")
-        control = {"trial_id": label("no-entry trial"), "genome_id": label("no-entry identity"),
-                   "subject_id": label("control wallet"), "variant_id": label("no-entry variant")}
-        policy = label("preregistered fixed no-entry policy")
+        control, policy = _abstention_control()
         self.plan["attempts"].append(control)
         self.plan.update(schema=promotion.ABSTENTION_PLAN_SCHEMA, abstentions={control["trial_id"]: policy})
         plan_hash = digest(encode(self.plan))
@@ -211,6 +259,8 @@ class Bundle:
                                       "fit_sha256": label("training"), "weights": {"fair_up": 1}, "intercept": 0},
                  "plan.json": self.plan, "trials.json": self.trials, "replay.json": self.replay,
                  "gates.json": self.gates, "promotion.json": report, **self.offshore}
+        if self.evaluator_v2:
+            files["probability.json"] = orjson.loads((self.freeze / "probability.json").read_bytes())
         if self.genome.mode == "taker":
             hashes = {role: digest(encode(doc)) for name, doc in self.offshore.items()
                       for role in [name.removesuffix(".json")]}
@@ -256,13 +306,93 @@ class Bundle:
     def admit(self, **kwargs):
         digest_arg = kwargs.pop("simulation_sha256", simulation_digest(self.cfg))
         return admit_shadow(self.genome, self.bundle, kwargs.pop("trust", self.trust), self.root / "admissions",
-                            simulation_sha256=digest_arg)
+                            simulation_sha256=digest_arg, evaluator_v2=kwargs.pop("evaluator_v2", self.evaluator_v2))
 
     def reject(self, code, **kwargs):
         with pytest.raises(AdmissionRejected) as exc:
             self.admit(**kwargs)
         assert exc.value.code == code
         assert not (self.root / "admissions" / self.genome.id / "admission_receipt.json").exists()
+
+
+def _samples(start, end, stream):
+    from doppel.lab.pmus_adaptation import NS, Sample
+
+    for index, sec in enumerate(range(start, end, 300)):
+        when = (sec + 30) * NS
+        outcome = index % 2
+        yield Sample("btc", "5m", sec, when, when - 1, when - NS, (sec + 300) * NS,
+                     stream, {"fair_up": 0.85 if outcome else 0.15, "mid_up_c": 50.0}, outcome)
+
+
+def _sign_pmus_holdout(fixture):
+    from doppel.lab.pmus_adaptation import finalize_exported_holdout
+
+    return finalize_exported_holdout(fixture.freeze, fixture.trust, fixture.root / "attempts", bundle=fixture.bundle,
+                                     candidate=fixture.candidate, replay_claim=fixture.claim,
+                                     family="fixture", trial_id=fixture.approval["candidate_trial_id"],
+                                     signer=fixture.private)
+
+
+def test_v2_admission_uses_the_signed_one_shot_holdout_and_watchdog_policy(tmp_path, monkeypatch):
+    from doppel.paper import shadow
+
+    b = Bundle(tmp_path, evaluator_v2=True)
+    b.reject("REJECT_NONCANONICAL_REPLAY", evaluator_v2=False)
+    original = b.bundle
+    bound = build_shadow_bundle(original, original / "replay.json", original / "trials.json", original / "gates.json",
+                                genome=b.genome, trust=b.trust, evaluator_v2=True,
+                                validity_ns=(b.approval["valid_from_ns"], b.approval["valid_until_ns"]))
+    b.bundle = tmp_path / "signed-v2-bundle"
+    bound.write(b.bundle, b.private.sign(SIGNATURE_DOMAIN + bound.approval))
+    result = _sign_pmus_holdout(b)
+    assert result["probability"]["ci95"][0] > 0
+    assert result["status"] == "MEASURED_PASS"
+    receipt = b.admit()
+    assert receipt["state"] == "SHADOW_ACTIVE"
+    assert receipt["evaluator_version"] == 2
+    assert receipt["pmus_holdout_sha256"] == digest(encode(result))
+    assert receipt["watchdog_policy"]["min_covered_markets"] == 95
+    assert receipt["watchdog_policy"]["markets_per_block"] == 100
+    assert receipt["watchdog_policy_sha256"] == digest(encode(receipt["watchdog_policy"]))
+
+    tape, journal = tmp_path / "synthetic-tape", tmp_path / "journal"
+    (journal / ".shadow-demotions").mkdir(parents=True)
+    operator = {"schema": "doppel-shadow-operator/2", "public_key_hex": b.trust.public_key.hex(),
+                "plan_sha256": b.trust.plan_sha256, "active_genomes": [], "data_root": str(tape),
+                "journal_root": str(journal), "reference_root": None,
+                "evaluator_code_sha256": receipt["scoring_sha256"]}
+    monkeypatch.setattr(shadow, "RELEASE_ROOT", b.trust.registry_root)
+    monkeypatch.setattr(shadow, "_owner_file", lambda path: encode(operator) if path == shadow.APPROVAL
+                        else b.trust.commit_sha.encode())
+    session = shadow.authorize(b.genome, b.bundle, tape, journal / b.genome.id, None, b.cfg)
+    assert session.journal_binding()["pmus_holdout_sha256"] == receipt["pmus_holdout_sha256"]
+    assert session.journal_binding()["watchdog_policy_sha256"] == receipt["watchdog_policy_sha256"]
+    with pytest.raises(FileExistsError):
+        _sign_pmus_holdout(b)
+
+
+@pytest.mark.parametrize("damage", ["missing", "tampered", "zero-ci", "negative-ci", "other-replay", "other-watchdog"])
+def test_v2_admission_refuses_invalid_one_shot_evidence(tmp_path, damage):
+    from doppel.lab.pmus_adaptation import HOLDOUT_DOMAIN
+
+    b = Bundle(tmp_path, evaluator_v2=True)
+    if damage != "missing":
+        result = _sign_pmus_holdout(b)
+        path = b.bundle / "holdout.json"
+        if damage == "tampered":
+            path.write_bytes(path.read_bytes() + b" ")
+        else:
+            if damage in ("zero-ci", "negative-ci"):
+                result["probability"]["ci95"][0] = 0 if damage == "zero-ci" else -0.1
+            elif damage == "other-replay":
+                result["replay_sha256"] = label("another replay")
+            else:
+                result["watchdog_policy"]["min_covered_markets"] = 94
+            raw = encode(result)
+            path.write_bytes(raw)
+            (b.bundle / "holdout.sig").write_bytes(b.private.sign(HOLDOUT_DOMAIN + raw))
+    b.reject("REJECT_PMUS_HOLDOUT")
 
 
 def test_valid_bundle_issues_immutable_receipt(tmp_path):

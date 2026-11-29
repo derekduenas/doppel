@@ -31,6 +31,7 @@ from typing import Callable, Iterable
 import orjson
 
 from ..strategy.genome import Genome
+from ..lab.shadow_scenarios import ScenarioSim
 from ..twin.engine import MIN_QTY, P_DECIDE, SimConfig, TakerOrder, WindowSim, exclusion, floor2, window_head
 from ..twin.features import Features, WindowRef
 from ..twin.tape import NS, WindowTape
@@ -163,7 +164,7 @@ class PaperSim(WindowSim):
     def _schedule_quote(self, side: str, q, t: int) -> None:
         working = self._working(side)
         if q is not None and self.order_scale != 1:
-            size = floor2(q.size * self.order_scale)
+            size = self._scale_quantity(q.size)
             q = replace(q, size=size, remaining=size) if size >= MIN_QTY else None
         kind = "cancel" if q is None else ("amend" if working is not None else "post")
         super()._schedule_quote(side, q, t)
@@ -179,13 +180,16 @@ class PaperSim(WindowSim):
 
     def _push(self, t: int, prio: int, kind: str, payload) -> None:
         if kind == "ioc" and payload.rule >= 0 and self.order_scale != 1:
-            payload = replace(payload, qty=floor2(payload.qty * self.order_scale))
+            payload = replace(payload, qty=self._scale_quantity(payload.qty))
         super()._push(t, prio, kind, payload)
         if kind == "ioc":
             o: TakerOrder = payload
             self.rec("intent", o.decided_ns, kind="take", rule=o.rule, side=o.side, qty=o.qty,
                      limit=o.limit, land=t, oid=f"{self.slug}:take:{o.decided_ns}:{o.rule}",
                      why="flatten" if o.rule < 0 else "rule")
+
+    def _scale_quantity(self, quantity: float) -> float:
+        return floor2(quantity * self.order_scale)
 
     # ------------------------------------------------------------------ venue responses
     def _on_quote_land(self, t: int, payload: tuple[str, int]) -> None:
@@ -235,9 +239,13 @@ class PaperSim(WindowSim):
 
     def _fill(self, t: int, role: str, side: str, px: float, qty: float, via: str, ref_qty: float) -> None:
         super()._fill(t, role, side, px, qty, via, ref_qty)
+        self._record_fill()
+
+    def _record_fill(self) -> None:
         f = self.fills[-1]
         self.fill_order_ids.append(self._cur_oid)
-        self.rec("fill", t, role=role, side=side, px=px, qty=qty, fee=f["fee"], via=via, oid=self._cur_oid,
+        self.rec("fill", f["t_ns"], role=f["role"], side=f["side"], px=f["px"], qty=f["qty"], fee=f["fee"],
+                 via=f["via"], oid=self._cur_oid,
                  inv=round(self.inv, 6), cash=round(self.cash, 6), fees=round(self.fees, 6))
 
     # ------------------------------------------------------------------ risk
@@ -300,6 +308,19 @@ class PaperSim(WindowSim):
             if q is not None and q.dead_ns is None:
                 q.dead_ns = self.E_ns
         return self._result()
+
+
+class AdaptedPaperSim(PaperSim, ScenarioSim):
+    """Journal the same adapted order path used by evaluator v2."""
+
+    def _scale_quantity(self, quantity: float) -> float:
+        return quantity  # ScenarioSim already scales and lot-rounds the adapted action.
+
+    def _fill(self, t: int, role: str, side: str, px: float, qty: float, via: str, ref_qty: float) -> None:
+        ScenarioSim._fill(self, t, role, side, px, qty, via, ref_qty)
+
+    def _after_fill_attempt(self, attempt) -> None:
+        self._record_fill()
 
 
 def record_windows(g: Genome, items: Iterable[tuple[WindowTape, WindowRef]], cfg: SimConfig,

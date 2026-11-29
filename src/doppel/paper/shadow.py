@@ -18,6 +18,7 @@ APPROVAL = Path("/etc/doppel-shadow/approval.json")
 RELEASE_ROOT = Path("/opt/doppel")
 _REQUIRED = {"schema", "public_key_hex", "plan_sha256", "active_genomes", "data_root",
              "journal_root", "reference_root"}
+_V2_REQUIRED = _REQUIRED | {"evaluator_code_sha256"}
 
 
 def _is_demoted(path: Path) -> bool:
@@ -49,6 +50,8 @@ class ShadowSession:
     approval_sha256: str
     probability: ShadowProbability | None = None
     demotion_path: Path | None = None
+    holdout_sha256: str | None = None
+    watchdog_policy_sha256: str | None = None
 
     def record_demotion(self, event: dict, observed_ns: int) -> None:
         """Latch before publishing the kill cycle. Even a torn marker blocks admission."""
@@ -78,6 +81,9 @@ class ShadowSession:
                "valid_until_ns": self.valid_until_ns, "approval_sha256": self.approval_sha256}
         if self.probability is not None:
             row["probability_sha256"] = self.probability.sha256
+        if self.holdout_sha256 is not None:
+            row.update(evaluator_version=2, pmus_holdout_sha256=self.holdout_sha256,
+                       watchdog_policy_sha256=self.watchdog_policy_sha256)
         return row
 
     def stop_reason(self, now_ns: int) -> str | None:
@@ -97,7 +103,15 @@ def authorize(genome: Genome, bundle: Path, tape: Path, journal: Path,
     try:
         raw = _owner_file(APPROVAL)
         doc = json.loads(raw)
-        if set(doc) != _REQUIRED or doc["schema"] != "doppel-shadow-operator/1":
+        if not isinstance(doc, dict):
+            raise ValueError("unexpected shadow operator configuration")
+        evaluator_v2 = doc.get("schema") == "doppel-shadow-operator/2"
+        if evaluator_v2:
+            from ..lab.pmus_adaptation import _evaluator_v2
+
+            if set(doc) != _V2_REQUIRED or doc["evaluator_code_sha256"] != _evaluator_v2()["code_sha256"]:
+                raise ValueError("operator approval does not pin the installed evaluator v2 code")
+        elif set(doc) != _REQUIRED or doc["schema"] != "doppel-shadow-operator/1":
             raise ValueError("unexpected shadow operator configuration")
         tape_root = Path(doc["data_root"])
         journal_root = Path(doc["journal_root"])
@@ -131,11 +145,12 @@ def authorize(genome: Genome, bundle: Path, tape: Path, journal: Path,
     if blocked:
         raise AdmissionRejected("REJECT_SHADOW_DEMOTED", "genome has a persistent Shadow demotion")
     receipt = admit_shadow(genome, bundle, trust, journal / "admissions",
-                           simulation_sha256=simulation_digest(cfg), require_probability=True)
+                           simulation_sha256=simulation_digest(cfg), require_probability=True,
+                           **({"evaluator_v2": True} if evaluator_v2 else {}))
     try:
         model = load_probability(bundle / "probability.json", receipt["probability_sha256"], genome,
                                  before_ns=receipt["replay_start_ns"])
     except (OSError, TypeError, KeyError, ValueError) as exc:
         raise AdmissionRejected("REJECT_UNMEASURED_GATE", "shadow requires a sealed candidate probability") from exc
     return ShadowSession(receipt["receipt_sha256"], receipt["valid_until_ns"], hashlib.sha256(raw).hexdigest(),
-                         model, demotion)
+                         model, demotion, receipt.get("pmus_holdout_sha256"), receipt.get("watchdog_policy_sha256"))

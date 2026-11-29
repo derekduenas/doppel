@@ -35,6 +35,17 @@ DECLINE_SE = 3.5
 SIGMA_FLOORS = {"delta_log_loss": 0.01, "markout_2s": 0.10, "markout_10s": 0.10}
 
 
+def coverage_policy() -> dict:
+    """The preregistered policy sealed into v2 Shadow admission."""
+    return {"schema": "doppel.shadow-watchdog-coverage/v1", "metrics": list(OBSERVABLE),
+            "markets_per_block": MARKETS_PER_BLOCK, "min_covered_markets": MIN_COVERED_MARKETS,
+            "baseline_blocks": BASELINE_BLOCKS, "confirm_blocks": CONFIRM_BLOCKS,
+            "baseline_se": BASELINE_SE, "decline_se": DECLINE_SE, "sigma_floors": dict(SIGMA_FLOORS),
+            "cusum_lambda": LAM, "log_loss_clip": CLIP,
+            "kill_missing": "worst_bounded_loss", "warn_missing": "observed_only",
+            "insufficient": "unarmed_preserve_history", "recover": "next_sufficient_block"}
+
+
 def _row(body: dict) -> dict:
     return {**body, "record_sha256": hashlib.sha256(orjson.dumps(body, option=orjson.OPT_SORT_KEYS)).hexdigest()}
 

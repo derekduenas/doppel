@@ -39,7 +39,7 @@ from ..twin.features import BOUNDARY, RAW_PAD_S, FeatureConfig, Features, Window
 from ..twin.tape import (GROUP_GAP_CTL, INFERRED, NS, POST_S, PRE_S, STREAM_GAP_CTL, UNIDENTIFIED, Book, Trade,
                          WindowTape, rid_group, ws_event)
 from ..tape.universe import HORIZONS, pmus_slug
-from .sim import PaperSim
+from .sim import AdaptedPaperSim, PaperSim
 
 
 class RefLive:
@@ -133,14 +133,15 @@ class PaperFeatures(Features):
 class LiveWindow:
     """One window's tape and reference, growing as records arrive, and its ``PaperSim``."""
 
-    def __init__(self, asset: str, horizon: str, start: int, g, cfg: SimConfig, ref_live: RefLive, **sim_kw):
+    def __init__(self, asset: str, horizon: str, start: int, g, cfg: SimConfig, ref_live: RefLive,
+                 *, evaluator_v2: bool = False, **sim_kw):
         self.asset, self.horizon, self.start = asset, horizon, start
         self.end = start + HORIZONS[horizon]
         self.key = (start, HORIZONS[horizon], asset)
         self.slug = pmus_slug(asset, horizon, start)
         self.book_stream = f"pmus_ws_{horizon}"
         self.lo, self.hi = (start - PRE_S) * NS, (self.end + POST_S) * NS
-        self.cfg = cfg
+        self.evaluator_v2 = evaluator_v2
         self.wt = WindowTape(slug=self.slug, asset=asset, horizon=horizon, start=start, end=self.end,
                              source="none")
         self.ref = WindowRef(asset=asset, start=start, end=self.end, ptb=None, settle=None, ptb_history=())
@@ -153,7 +154,9 @@ class LiveWindow:
                     self.set_brti(s, ref_live.brti[s])
         self.refresh_bounds(ref_live)
         self.feats = PaperFeatures(g, self.ref, cfg.feature_config())
-        self.sim = PaperSim(g, self.wt, self.ref, cfg, features=self.feats, **sim_kw)
+        sim = AdaptedPaperSim if evaluator_v2 else PaperSim
+        self.sim = sim(g, self.wt, self.ref, cfg, features=self.feats, **sim_kw)
+        self.cfg = self.sim.cfg
         self.sim.schedule_decisions()
         self.seen: set = set()
         self.vbooks: list[Book] = []
@@ -183,6 +186,21 @@ class LiveWindow:
         if not a or not b or a[-1][1] is None or b[-1][1] is None:
             return None
         return max(self.hi, a[-1][0], b[-1][0])
+
+    def first_resolution(self, ref_live: RefLive, cutoff: int) -> int | None:
+        """Find the first receipt at which the window could have released its slot."""
+        if cutoff < self.end * NS:
+            return None
+        opens = dict(ref_live.history(self.asset, self.start - 1))
+        closes = dict(ref_live.history(self.asset, self.end - 1))
+        opening = closing = None
+        for stamp in sorted(opens.keys() | closes.keys()):
+            if stamp > cutoff:
+                break
+            opening, closing = opens.get(stamp, opening), closes.get(stamp, closing)
+            if stamp >= self.end * NS and opening is not None and closing is not None:
+                return stamp
+        return None
 
     # ---------------------------------------------------------------- market data
     def _push(self, t: int, prio: int, kind: str, payload, cursor: int) -> None:

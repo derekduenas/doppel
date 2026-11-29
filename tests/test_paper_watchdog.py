@@ -380,6 +380,48 @@ def test_throttle_halves_new_quotes_and_taker_entries_preserving_flatten():
     assert sim.pending["bid"][1].remaining == 5.
 
 
+def test_admitted_v2_paper_execution_shares_price_lot_latency_and_fee_logic():
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+    from doppel.lab.xvenue import API_COEF, API_REBATE, PmusOrderFees
+    from doppel.paper.sim import AdaptedPaperSim
+    from doppel.twin.features import WindowRef
+    from doppel.twin.tape import WindowTape
+
+    base = _taker()
+    intl = replace(base, universe=replace(base.universe, venue="intl_sim"),
+                   taker=(replace(base.taker[0], size=9.9, when=(Condition("tau_s", ">=", 0),),
+                                  limit_slippage_c=0.0),))
+    g = adapt_genome(intl, VenueTerms(0.01, 2, 2, 800_000_000, "a" * 64, "b" * 64, "c" * 64))
+    t, land = S * NS, S * NS + 800_000_000
+    wt = WindowTape(pmus_slug("btc", "5m", S), "btc", "5m", S, S + 300, source="ws", stream="pmus_ws_5m")
+    records = []
+    paper = AdaptedPaperSim(g, wt, WindowRef("btc", S, S + 300, 100_000., 100_001.), emit=records.append)
+    paper.throttle(t)
+    decision_book = Book(t, ((0.40, 5.0),), ((0.501, 20.0),))
+    paper._on_book(decision_book)
+    paper._taker(S, t, {"tau_s": 0.0, "tte_s": 300.0}, decision_book)
+    intent, = [row for row in records if row["k"] == "intent"]
+    assert (intent["qty"], intent["limit"], intent["land"]) == (4, 0.5, land)
+    paper._on_book(Book(land, ((0.40, 5.0),), ((0.49, 2.0), (0.50, 4.0))))
+    paper.advance(land)
+    fills = [row for row in records if row["k"] == "fill"]
+    assert [(row["px"], row["qty"], row["oid"]) for row in fills] == [(0.49, 2, intent["oid"]),
+                                                                    (0.50, 2, intent["oid"])]
+    fees = PmusOrderFees()
+    assert [row["fee"] for row in fills] == [fees.charge(row["px"], row["qty"], coef=API_COEF, rebate=API_REBATE)
+                                            for row in fills]
+
+
+def test_v2_slot_uses_first_resolution_as_of_the_new_decision():
+    w = LiveWindow("btc", "5m", S, _taker(), SimConfig(), RefLive())
+    close = w.end * NS
+    ref = RefLive()
+    ref.bounds["btc"] = {S - 1: {S * NS: 50., close + 5: 51.}, w.end - 1: {close + 10: 52., close + 20: None}}
+    assert w.first_resolution(ref, close + 9) is None
+    assert w.first_resolution(ref, close + 10) == close + 10
+    assert w.first_resolution(ref, close + 21) == close + 10
+
+
 def test_maker_live_e_value_requires_exact_volume_receipts():
     g = maker()
     w = LiveWindow("btc", "5m", S, g, SimConfig(), RefLive())

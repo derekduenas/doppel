@@ -613,13 +613,62 @@ def _verify_shadow(genome, bundle, trust, simulation_sha256, *, scoring_sha256=N
     return approved, approval_hash, evidence, start_ns, scenarios, measured, stats
 
 
+def _verified_holdout(bundle, trust, approval, approval_hash, replay, simulation_sha256):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from ..lab.pmus_adaptation import HOLDOUT_DOMAIN, holdout_binding
+
+    code = "REJECT_PMUS_HOLDOUT"
+    try:
+        raw = _read(bundle / "holdout.json")
+        signature = _read(bundle / "holdout.sig", 64)
+        Ed25519PublicKey.from_public_bytes(trust.public_key).verify(signature, HOLDOUT_DOMAIN + raw)
+        doc = _json(raw)
+        expected = holdout_binding(approval, approval_hash, replay, trust, simulation_sha256)
+        _require(all(doc.get(key) == value for key, value in expected.items()), code,
+                 "signed holdout differs from the approved replay, model, trial closure or watchdog policy")
+        started = {key: doc[key] for key in ("schema", "genome_id", "trial_id", "plan_sha256", "freeze_sha256",
+                                             "probability_sha256", "holdout_range", "started_ns")}
+        _require(_int(doc["started_ns"], 1) and _int(doc["finished_ns"], 1)
+                 and doc["started_ns"] <= doc["finished_ns"] <= time.time_ns()
+                 and doc["started_sha256"] == _sha(_canon(started)), code, "one-shot chronology is invalid")
+        score = doc["probability"]
+        lower, upper = score["ci95"]
+        windows = [list(_window_key(row)) for row in replay["windows"] if row["eligible"]]
+        _require(doc["status"] == "MEASURED_PASS" and _num(lower) and _num(upper) and 0 < lower <= upper
+                 and _num(score["mean"]) and score["observations_sha256"] == doc["observations_sha256"]
+                 and score["windows"] == windows, code, "holdout needs strictly positive lower CI on the signed window grid")
+    except AdmissionRejected:
+        raise
+    except (OSError, ValueError, InvalidSignature, KeyError, TypeError, OverflowError) as exc:
+        raise AdmissionRejected(code, "missing, invalid or unsigned one-shot PM US holdout receipt") from exc
+    return _sha(raw), doc["watchdog_policy"]
+
+
 def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_dir: Path, *,
-                 simulation_sha256: str, require_probability: bool = True) -> dict:
+                 simulation_sha256: str, require_probability: bool = True, evaluator_v2: bool = False) -> dict:
     """Validate all proofs and issue an immutable receipt."""
-    _require("pmus_adaptation" not in genome.evidence, "REJECT_NONCANONICAL_REPLAY",
-             "PM US adaptation requires the v2 admission path")
+    adapted = "pmus_adaptation" in genome.evidence
+    binding = None
+    if evaluator_v2:
+        from ..lab.pmus_adaptation import _evaluator_v2
+
+        _require(adapted, "REJECT_NONCANONICAL_REPLAY", "the evaluator v2 admission path requires an adapted genome")
+        binding = _evaluator_v2()
+    else:
+        _require(not adapted, "REJECT_NONCANONICAL_REPLAY", "PM US adaptation requires the v2 admission path")
     approved, approval_hash, evidence, start_ns, scenarios, measured, stats = _verify_shadow(
-        genome, bundle, trust, simulation_sha256)
+        genome, bundle, trust, simulation_sha256, **({"scoring_sha256": binding["code_sha256"]} if binding else {}))
+    extra = {}
+    if binding is not None:
+        replay = evidence["replay.json"]
+        _require(protocol_matches(binding, replay["verdict"]["evaluation"]), "REJECT_NONCANONICAL_REPLAY",
+                 "replay does not match the installed evaluator v2 protocol")
+        holdout_sha, coverage_policy = _verified_holdout(bundle, trust, approved, approval_hash, replay, simulation_sha256)
+        _require(time.time_ns() < approved["valid_until_ns"], "REJECT_UNTRUSTED_APPROVAL", "approval expired during admission")
+        extra = {"evaluator_version": 2, "pmus_holdout_sha256": holdout_sha,
+                 "watchdog_policy": coverage_policy, "watchdog_policy_sha256": _sha(_canon(coverage_policy))}
     body = {"schema": "doppel.shadow-admission/v2", "state": "SHADOW_ACTIVE", "genome_id": genome.id,
             "archetype": approved["archetype"], "commit_sha": trust.commit_sha,
             "scoring_sha256": approved["scoring_sha256"], "replay_start_ns": start_ns,
@@ -630,7 +679,7 @@ def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_di
             "promotion_sha256": approved["files"]["promotion.json"],
             "genome_sha256": approved["files"]["genome.json"], "probability_sha256": approved["files"]["probability.json"],
             "n_trials": stats["trial_count"], "scenario_grid": scenarios, "gates": {**stats, **measured},
-            "gate_statuses": {k: row["status"] for k, row in evidence["gates.json"]["gates"].items()}}
+            "gate_statuses": {k: row["status"] for k, row in evidence["gates.json"]["gates"].items()}, **extra}
     if "trial_ledger_schema" in approved:
         body["trial_ledger_schema"] = approved["trial_ledger_schema"]
     receipt = {**body, "receipt_sha256": _sha(_canon(body))}

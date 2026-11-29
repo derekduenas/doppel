@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import math
 from pathlib import Path
+import sys
+import time
+from typing import TYPE_CHECKING
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 import numpy as np
 
 from ..strategy.genome import Costs, Genome, from_dict, to_dict, validate
@@ -29,10 +31,14 @@ from .markout import TIERS
 from .shadow_trial_ledger import read_plan
 from .xvenue import API_COEF, pmus_fee
 
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 NS = 10**9
 FIT_SCHEMA = "doppel.pmus-adaptation-freeze/v1"
 RESULT_SCHEMA = "doppel.pmus-adaptation-validation/v1"
 DOMAIN = b"DOPPEL-PMUS-ADAPTATION-FREEZE-v1\0"
+HOLDOUT_DOMAIN = b"DOPPEL-PMUS-ADAPTATION-HOLDOUT-v1\0"
 FEES = ("api_live_rebated", "api_base_0695", "gateway_0095")
 STREAMS = {"5m": "pmus_ws_5m", "15m": "pmus_ws_15m"}
 
@@ -259,6 +265,9 @@ def freeze_candidate(intl: Genome, terms: VenueTerms, development: Iterable[Samp
 
 
 def _read_freeze(path, public_key):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
     try:
         raw = _read(path / "fit.json", MAX_BYTES)
         Ed25519PublicKey.from_public_bytes(public_key).verify(_read(path / "fit.sig", 64), DOMAIN + raw)
@@ -320,9 +329,38 @@ def _evaluator_v2():
     return binding
 
 
+def holdout_binding(approved, approval_sha, replay, trust, simulation_sha) -> dict:
+    """Every authorization fact shared by holdout signing and admission."""
+    from ..paper.watchdog import coverage_policy
+
+    evaluation = replay["verdict"]["evaluation"]
+    files = approved["files"]
+    if (not _hex(approval_sha) or evaluation.get("pmus_action_policy") != FIT_SCHEMA
+            or not _hex(evaluation.get("pmus_adaptation_freeze_sha256"))
+            or not _hex(evaluation.get("pmus_observations_sha256"))
+            or not _hex(evaluation.get("pmus_replay_started_sha256"))
+            or evaluation.get("pmus_probability_sha256") != files["probability.json"]
+            or evaluation.get("pmus_executable_sha256") != files["genome.json"]):
+        raise ValueError("evaluator v2 did not bind the adapted genome and scorer")
+    return {"schema": RESULT_SCHEMA, "genome_id": approved["genome_id"],
+            "commit_sha": trust.commit_sha, "scoring_sha256": approved["scoring_sha256"],
+            "trial_id": approved["candidate_trial_id"], "plan_sha256": trust.plan_sha256,
+            "trial_ledger_sha256": files["trials.json"], "trial_head_sha256": approved["trial_head_sha256"],
+            "n_trials": approved["n_trials"], "registry_result_sha256": approved["registry_result_sha256"],
+            "approval_sha256": approval_sha, "replay_sha256": files["replay.json"],
+            "simulation_sha256": simulation_sha, "genome_sha256": files["genome.json"],
+            "probability_sha256": files["probability.json"],
+            "freeze_sha256": evaluation["pmus_adaptation_freeze_sha256"],
+            "observations_sha256": evaluation["pmus_observations_sha256"],
+            "input_sha256": evaluation["input_sha256"],
+            "replay_started_sha256": evaluation["pmus_replay_started_sha256"],
+            "holdout_range": evaluation["range"], "watchdog_policy": coverage_policy()}
+
+
 def validate_holdout(freeze: Path, trust: AdmissionTrust, journal: Path, *,
                      plan_file: Path, family: str, trial_id: str,
-                     read_holdout: Callable[[Genome, tuple[int, int]], HeldOutReplay]) -> dict:
+                     read_holdout: Callable[[Genome, tuple[int, int]], HeldOutReplay],
+                     signer: Ed25519PrivateKey | None = None) -> dict:
     """Validate a sealed PM US holdout once. This does not issue admission receipts."""
     genome, model, seal, seal_sha = _read_freeze(freeze, trust.public_key)
     period = tuple(seal["holdout_range"])
@@ -330,18 +368,21 @@ def validate_holdout(freeze: Path, trust: AdmissionTrust, journal: Path, *,
     if not any(row["trial_id"] == trial_id and row["genome_id"] == genome.id for row in plan["attempts"]):
         raise ValueError("attempt is missing from the independently sealed trial inventory")
     binding = _evaluator_v2()
+    if signer is not None and signer.public_key().public_bytes_raw() != trust.public_key:
+        raise ValueError("holdout signer differs from the independently pinned operator key")
     journal.mkdir(parents=True, exist_ok=True, mode=0o700)
     attempt = journal / genome.id
     attempt.mkdir(mode=0o700)
     sync_directory(journal)
     base = {"schema": RESULT_SCHEMA, "genome_id": genome.id, "trial_id": trial_id,
             "plan_sha256": trust.plan_sha256, "freeze_sha256": seal_sha,
-            "probability_sha256": model.sha256, "holdout_range": period}
-    atomic_write(attempt / "started.json", _canon(base), replace=False)
+            "probability_sha256": model.sha256, "holdout_range": period, "started_ns": time.time_ns()}
+    started = _canon(base)
+    atomic_write(attempt / "started.json", started, replace=False)
     try:
         replay = read_holdout(genome, period)
         score = score_probability(model, genome, replay.observations, period)
-        approved, _, evidence, _, _, _, stats = _verify_shadow(
+        approved, approval_sha, evidence, _, _, _, stats = _verify_shadow(
             genome, replay.bundle, trust, replay.simulation_sha256, scoring_sha256=binding["code_sha256"])
         evaluation = evidence["replay.json"]["verdict"]["evaluation"]
         if (not protocol_matches(binding, evaluation) or approved["candidate_trial_id"] != trial_id
@@ -357,9 +398,68 @@ def validate_holdout(freeze: Path, trust: AdmissionTrust, journal: Path, *,
         status = "MEASURED_PASS" if lower is not None and lower > 0 else "MEASURED_FAIL"
         result = {**base, "status": status, "probability": score, "n_trials": stats["trial_count"],
                   "trial_ledger_sha256": approved["files"]["trials.json"]}
+        if signer is not None:
+            result.update(holdout_binding(approved, approval_sha, evidence["replay.json"], trust,
+                                          replay.simulation_sha256))
+            result.update(started_sha256=_sha(started), finished_ns=time.time_ns())
     except Exception as exc:
         atomic_write(attempt / "result.json", _canon({**base, "status": "MEASURED_FAIL",
                                                      "reason": str(exc)}), replace=False)
         raise
-    atomic_write(attempt / "result.json", _canon(result), replace=False)
+    raw = _canon(result)
+    atomic_write(attempt / "result.json", raw, replace=False)
+    if signer is not None:
+        signature = signer.sign(HOLDOUT_DOMAIN + raw)
+        atomic_write(attempt / "result.sig", signature, replace=False)
+        atomic_write(replay.bundle / "holdout.json", raw, replace=False)
+        atomic_write(replay.bundle / "holdout.sig", signature, replace=False)
     return result
+
+
+def finalize_exported_holdout(freeze: Path, trust: AdmissionTrust, journal: Path, *, bundle: Path,
+                              candidate: Path, replay_claim: Path, family: str, trial_id: str,
+                              signer: Ed25519PrivateKey) -> dict:
+    """Convert verified exported observations into a signed holdout receipt without reopening tape."""
+    from ..evaluator_v2 import REPLAY_CLAIM
+    from .shadow_replay_export import load_exported_holdout
+
+    def read_holdout(genome, period):
+        replay = _json(_read(bundle / "replay.json"))
+        evaluation = replay["verdict"]["evaluation"]
+        raw_claim = _read(replay_claim, 4096)
+        claim = _json(raw_claim)
+        expected = {"schema": REPLAY_CLAIM, "genome_id": genome.id,
+                    "freeze_sha256": evaluation["pmus_adaptation_freeze_sha256"],
+                    "holdout_range": list(period), "evaluator_sha256": evaluation["code_sha256"],
+                    "run_spec_sha256": replay["run_spec_sha256"], "plan_sha256": trust.plan_sha256,
+                    "trial_id": trial_id}
+        if claim != expected or _sha(raw_claim) != evaluation["pmus_replay_started_sha256"]:
+            raise ValueError("missing or mismatched one-shot replay claim")
+        return load_exported_holdout(candidate, bundle)
+
+    return validate_holdout(freeze, trust, journal, plan_file=bundle / "plan.json", family=family,
+                            trial_id=trial_id, read_holdout=read_holdout, signer=signer)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="doppel promote holdout", description=finalize_exported_holdout.__doc__)
+    for name in ("freeze", "registry-root", "journal", "bundle", "candidate", "replay-claim", "signing-key"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("public-key-hex", "commit-sha", "plan-sha256", "family", "trial-id"):
+        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--active-genome", action="append", default=[])
+    args = parser.parse_args(argv)
+    try:
+        from .shadow_bundle import _local_signing_key
+
+        trust = AdmissionTrust(bytes.fromhex(args.public_key_hex), args.registry_root, args.commit_sha,
+                               args.plan_sha256, tuple(args.active_genome))
+        signer = _local_signing_key(args.signing_key, trust.public_key)
+        result = finalize_exported_holdout(args.freeze, trust, args.journal, bundle=args.bundle,
+                                          candidate=args.candidate, replay_claim=args.replay_claim,
+                                          family=args.family, trial_id=args.trial_id, signer=signer)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, ImportError) as exc:
+        print(f"REFUSED {exc}", file=sys.stderr)
+        return 2
+    print(_canon(result).decode())
+    return 0 if result["status"] == "MEASURED_PASS" else 2
