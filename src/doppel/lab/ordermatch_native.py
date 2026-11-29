@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 
-from .intlbook import px
+from .intlbook import LevelEvent, PackedReplay, px
 from .tradeallocation import Allocation
 
 
@@ -36,6 +36,44 @@ class _Pair(c.Structure):
                 ("physical_rank", c.c_size_t), ("source_index", c.c_size_t)]
 
 
+class _AttrSize(c.Structure):
+    _fields_ = [("wallet", c.c_size_t), ("quantity", c.c_double), ("tolerance", c.c_double)]
+
+
+class _AttrActive(c.Structure):
+    _fields_ = [("wallet", c.c_size_t), ("token", c.c_uint32)]
+
+
+class _AttrKnown(c.Structure):
+    _fields_ = [("wallet", c.c_size_t), ("price", c.c_double), ("venue", c.c_int64), ("count", c.c_uint64),
+                ("token", c.c_uint32), ("own", c.c_uint8)]
+
+
+class _AttrSpan(c.Structure):
+    _fields_ = [("start", c.c_int64), ("end", c.c_int64), ("token", c.c_uint32)]
+
+
+class _AttrConfig(c.Structure):
+    _fields_ = [("wallets", c.c_size_t), ("sizes", c.POINTER(_AttrSize)), ("size_count", c.c_size_t),
+                ("active", c.POINTER(_AttrActive)), ("active_count", c.c_size_t),
+                ("known", c.POINTER(_AttrKnown)), ("known_count", c.c_size_t),
+                ("spans", c.POINTER(_AttrSpan)), ("span_count", c.c_size_t),
+                ("abs_tol", c.c_double), ("rel_tol", c.c_double)]
+
+
+class _AttrCounts(c.Structure):
+    _fields_ = [("own", c.c_uint64), ("other_known", c.c_uint64), ("candidates", c.c_uint64),
+                ("control", c.c_uint64)]
+
+
+class _AttrCandidate(c.Structure):
+    _fields_ = [("offset", c.c_size_t), ("level_index", c.c_size_t), ("end", c.c_size_t), ("wallet", c.c_size_t),
+                ("size_index", c.c_size_t), ("reason", c.c_uint8)]
+
+
+_ATTR_COUNT_FIELDS = ("own", "other_known", "candidates", "control")
+
+
 @lru_cache(maxsize=1)
 def _library(directory: str):
     name = "libordermatch_native.dylib" if sys.platform == "darwin" else "libordermatch_native.so"
@@ -48,6 +86,18 @@ def _library(directory: str):
     dll.om_claim_placements.argtypes = [c.POINTER(_Pair), c.c_size_t, c.c_size_t, c.c_size_t,
                                          c.POINTER(c.c_size_t)]
     dll.om_claim_placements.restype = c.c_size_t
+    dll.om_attribute_new.argtypes = [c.POINTER(_AttrConfig)]
+    dll.om_attribute_new.restype = c.c_void_p
+    dll.om_attribute_feed.argtypes = [c.c_void_p, c.c_void_p, c.c_size_t, c.c_size_t]
+    dll.om_attribute_feed.restype = c.c_size_t
+    dll.om_attribute_finish.argtypes = [c.c_void_p]
+    dll.om_attribute_finish.restype = c.c_size_t
+    dll.om_attribute_candidates.argtypes = [c.c_void_p]
+    dll.om_attribute_candidates.restype = c.POINTER(_AttrCandidate)
+    dll.om_attribute_counts.argtypes = [c.c_void_p, c.c_size_t]
+    dll.om_attribute_counts.restype = c.POINTER(_AttrCounts)
+    dll.om_attribute_free.argtypes = [c.c_void_p]
+    dll.om_attribute_free.restype = None
     return dll
 
 
@@ -122,3 +172,59 @@ def greedy(native, pairs):
     chosen = (c.c_size_t * len(pairs))()
     n = native.om_claim_placements(entries, len(pairs), len(order_ranks), len(physical_ranks), chosen)
     return [pairs[chosen[i]] for i in range(n)]
+
+
+def packed_depth(packed: PackedReplay, index: int) -> LevelEvent:
+    obj = packed.unpack(packed.RECORD.unpack_from(packed.blob, index * packed.RECORD.size))
+    if not isinstance(obj, LevelEvent):
+        raise ValueError("native attribution did not identify a depth record")
+    return obj
+
+
+def attribute(native, packed: PackedReplay, wallets, spans, p, consume) -> None:
+    """Feed packed records in bounded blocks and hand each ordered result to Python."""
+    ids = packed.label_ids
+
+    def filled_array(structure, rows):
+        rows = list(rows)
+        return (structure * len(rows))(*rows)
+
+    sizes = filled_array(_AttrSize, (_AttrSize(wi, qty, p.tol(qty)) for wi, state in enumerate(wallets)
+                                     for qty in state[1]))
+    active = filled_array(_AttrActive, (_AttrActive(wi, ids[token]) for wi, state in enumerate(wallets)
+                                         for token in state[2] if token in ids))
+    known = filled_array(_AttrKnown, (_AttrKnown(wi, price, ms, n, ids[token], own)
+                                       for wi, state in enumerate(wallets) for own, placements in state[3].items()
+                                       for (token, price, ms), n in placements.items() if token in ids))
+    clock_spans = filled_array(_AttrSpan, (_AttrSpan(a, b, ids[token]) for token, intervals in spans.items()
+                                           if token in ids for a, b in intervals))
+    config = _AttrConfig(len(wallets), sizes, len(sizes), active, len(active), known, len(known),
+                         clock_spans, len(clock_spans), p.size_tol, p.size_tol_rel)
+    bytes_per_record = packed.RECORD.size
+    if packed.row_bytes % bytes_per_record:
+        raise ValueError("incomplete native CLOB event record")
+    pointer = c.cast(c.c_char_p(packed.blob), c.c_void_p).value
+    assert pointer is not None
+    state = native.om_attribute_new(c.byref(config))
+
+    def drain(count):
+        output = native.om_attribute_candidates(state)
+        for i in range(count):
+            row = output[i]
+            consume(row.offset, row.level_index, row.end, row.wallet, row.size_index, row.reason)
+
+    try:
+        records = packed.row_bytes // bytes_per_record
+        block = 65_536
+        for offset in range(0, records, block):
+            count = native.om_attribute_feed(state, pointer + offset * bytes_per_record,
+                                             min(block, records - offset), offset)
+            drain(count)
+        drain(native.om_attribute_finish(state))
+        for wi, (_, sizes, _, _, per, _) in enumerate(wallets):
+            counts = native.om_attribute_counts(state, wi)
+            for i, size in enumerate(sizes):
+                for label in _ATTR_COUNT_FIELDS:
+                    per[size][label] = getattr(counts[i], label)
+    finally:
+        native.om_attribute_free(state)

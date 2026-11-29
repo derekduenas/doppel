@@ -35,6 +35,8 @@ from dataclasses import dataclass
 import math
 import os
 import subprocess
+import struct
+import tempfile
 from pathlib import Path
 
 import orjson
@@ -393,6 +395,84 @@ def _native_replay(binary: Path, root: Path, stream: str, t_from: int, t_to: int
         book.levels = {asset: {(price, side): size for price, side, size in rows}
                        for asset, rows in levels.items()}
         book.clock_counts.update(counts)
+
+
+class PackedReplay:
+    """One strict native tape scan, with compact retained events for dependent passes."""
+
+    RECORD = struct.Struct("<BBBBIIIqqddd")
+
+    def __init__(self, binary: Path, root: Path, stream: str, start: int, end: int,
+                 tokens: set[str], sizes: list[float], abs_tol: float, rel_tol: float) -> None:
+        import numpy as np
+
+        # Give communicate only one pipe so it can read stdout directly rather
+        # than accumulating and joining a second copy of the event stream.
+        with tempfile.TemporaryFile() as config:
+            config.write(orjson.dumps({"tokens": sorted(tokens), "sizes": sizes,
+                                       "abs_tol": abs_tol, "rel_tol": rel_tol}))
+            config.seek(0)
+            raw = subprocess.run([str(binary), str(root), stream, str(start), str(end), "--packed"],
+                                 stdin=config, stdout=subprocess.PIPE, check=True).stdout
+        if not raw.endswith(b"DPL2BOOK") or len(raw) < 16:
+            raise ValueError("native packed replay has no valid footer")
+        size = int.from_bytes(raw[-16:-8], "little")
+        end_of_rows = len(raw) - size - 16
+        if end_of_rows < 0 or end_of_rows % self.RECORD.size:
+            raise ValueError("native packed replay returned invalid record boundaries")
+        self.dropped, self.clock_counts, self.spans, self.market_of, self.labels = orjson.loads(raw[end_of_rows:-16])
+        self.blob = raw
+        self._row_bytes = end_of_rows
+        self.rows = np.frombuffer(self.blob, count=self.row_bytes // self.RECORD.size, dtype=[
+            ("kind", "u1"), ("side", "u1"), ("src", "u1"), ("pad", "u1"),
+            ("asset", "<u4"), ("market", "<u4"), ("aux", "<u4"),
+            ("venue", "<i8"), ("receipt", "<i8"), ("price", "<f8"), ("old", "<f8"), ("new", "<f8"),
+        ])
+        self.label_ids = {label: number for number, label in enumerate(self.labels)}
+
+    @property
+    def row_bytes(self) -> int:
+        return getattr(self, "_row_bytes", len(self.blob))
+
+    def unpack(self, fields) -> Item:
+        kind, side, source, _, asset, market, aux, venue, tw, price, old, new = fields
+        if kind == 2:
+            return Reset(tw, self.labels[aux])
+        direction = ("BUY", "SELL")[side]
+        if kind == 1:
+            return Print(venue, tw, self.labels[asset], price, new, direction, self.labels[aux], self.labels[market])
+        return LevelEvent(venue, tw, self.labels[asset], price, direction, old, new,
+                          ("price_change", "book")[source], self.labels[market])
+
+    def events(self) -> Iterator[LevelEvent | Print]:
+        for fields in self.RECORD.iter_unpack(memoryview(self.blob)[:self.row_bytes]):
+            if fields[0] != 2:
+                yield self.unpack(fields)  # type: ignore[misc]
+
+    def slices(self, start: int, seconds: int):
+        import numpy as np
+
+        rows = self.rows
+        receive = np.where(rows["kind"] != 2, rows["receipt"], start * NS)
+        high = np.maximum.accumulate(receive)
+        return (high // NS - start) // seconds
+
+    def level_keys(self):
+        import numpy as np
+
+        rows = self.rows
+        ticks = np.rint(rows["price"] * 10_000).astype("uint64")
+        return (rows["asset"].astype("uint64") << 16) | (ticks << 1) | rows["side"]
+
+    def match_events(self, wanted: set[tuple[str, float, str]], start: int, seconds: int):
+        import numpy as np
+
+        keys = [(self.label_ids[asset] << 16) | (round(price * 10_000) << 1) | int(side == "SELL")
+                for asset, price, side in wanted if asset in self.label_ids]
+        selected = np.flatnonzero((self.rows["kind"] == 0) & np.isin(self.level_keys(), keys))
+        slices = self.slices(start, seconds)
+        for offset in selected:
+            yield int(slices[offset]), self.unpack(self.RECORD.unpack_from(self.blob, int(offset) * self.RECORD.size))
 
 
 def replay(root: Path, stream: str, t_from: int, t_to: int, book: IntlBook, *, strict: bool = False,

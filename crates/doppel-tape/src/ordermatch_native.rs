@@ -3,6 +3,8 @@
 //! Build standalone with rustc --edition=2021 --crate-type=cdylib -O. The Python
 //! orchestration owns book slice lifetimes, canonical mirror keys and result serialization.
 
+mod ordermatch_attribution;
+
 #[repr(C)]
 pub struct Level {
     venue_ms: i64,
