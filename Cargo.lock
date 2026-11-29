@@ -369,6 +369,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "doppel-core"
+version = "0.1.0"
+dependencies = [
+ "doppel-fair",
+ "libm",
+]
+
+[[package]]
 name = "doppel-fair"
 version = "0.1.0"
 dependencies = [

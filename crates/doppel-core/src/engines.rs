@@ -1,0 +1,250 @@
+//! Orthogonal DOPPEL v4 Revenue Engines (zero-allocation, sub-microsecond evaluation).
+//!
+//! - **Engine B (`eval_taker_snipe`)**: Sub-80 ms Lead-Lag & Final-60s BRTI IOC Taker Sniper.
+//!   Exploits the 70% PM US taker rebate through Dec 31 and automatically tightens to the
+//!   `0.0695` base fee at `REBATE_CUTOFF_NS`.
+//! - **Engine A (`eval_maker_quote`)**: Selective `>= 2.0c` Passive Maker (E24 sweet spot)
+//!   with PM US Liquidity-Reward tick optimization (`discount^ticks * size`), inventory skew,
+//!   Donor Radar spread tightening, and instant `ToxicityShield` veto.
+//! - **Engine C (`eval_s6_arb`)**: Inverted Cross-Venue Locked-Pair Arb (`S6`: rest 0%-fee
+//!   passive leg on lagging PM US, complete `$1.00` riskless pair instantly on Kalshi WS).
+
+use crate::fair_spine::{kalshi_taker_fee_usd, pmus_taker_fee_cents};
+use crate::toxicity::FlowRegime;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    BuyUp,
+    SellUp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BookTop {
+    pub best_bid_c: f64,
+    pub best_ask_c: f64,
+    pub bid_size: f64,
+    pub ask_size: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TakerConfig {
+    /// Minimum net edge (cents) AFTER exact venue taker fee to fire an IOC snipe.
+    pub adverse_buffer_c: f64,
+    pub max_qty: f64,
+    pub max_inventory: f64,
+}
+
+impl Default for TakerConfig {
+    fn default() -> Self {
+        Self { adverse_buffer_c: 0.75, max_qty: 50.0, max_inventory: 200.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TakerOrderIntent {
+    pub side: Side,
+    pub limit_c: f64,
+    pub qty: f64,
+    pub net_edge_c: f64,
+}
+
+/// Engine B: evaluate whether to fire an urgent IOC taker order on PM US.
+#[inline]
+pub fn eval_taker_snipe(cfg: &TakerConfig, p_star_up: f64, book: &BookTop, inv_up: f64, now_ns: i64) -> Option<TakerOrderIntent> {
+    if !p_star_up.is_finite()
+        || !book.best_bid_c.is_finite()
+        || !book.best_ask_c.is_finite()
+        || book.best_bid_c <= 0.0
+        || book.best_ask_c >= 100.0
+    {
+        return None;
+    }
+    let fair_c = 100.0 * p_star_up;
+
+    // Check BuyUp (cross ask).
+    let room_buy = (cfg.max_inventory - inv_up).max(0.0);
+    let buy_qty = cfg.max_qty.min(book.ask_size).min(room_buy);
+    if buy_qty >= 1.0 {
+        let gross_edge_c = fair_c - book.best_ask_c;
+        let fee_c = pmus_taker_fee_cents(book.best_ask_c / 100.0, buy_qty, now_ns);
+        let net_edge_c = gross_edge_c - fee_c;
+        if net_edge_c >= cfg.adverse_buffer_c {
+            return Some(TakerOrderIntent { side: Side::BuyUp, limit_c: book.best_ask_c, qty: buy_qty, net_edge_c });
+        }
+    }
+
+    // Check SellUp (cross bid).
+    let room_sell = (cfg.max_inventory + inv_up).max(0.0);
+    let sell_qty = cfg.max_qty.min(book.bid_size).min(room_sell);
+    if sell_qty >= 1.0 {
+        let gross_edge_c = book.best_bid_c - fair_c;
+        let fee_c = pmus_taker_fee_cents(book.best_bid_c / 100.0, sell_qty, now_ns);
+        let net_edge_c = gross_edge_c - fee_c;
+        if net_edge_c >= cfg.adverse_buffer_c {
+            return Some(TakerOrderIntent { side: Side::SellUp, limit_c: book.best_bid_c, qty: sell_qty, net_edge_c });
+        }
+    }
+
+    None
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MakerConfig {
+    /// Minimum fair-value edge in cents required to post passive quotes (E24 >= 2.0c sweet spot).
+    pub min_edge_c: f64,
+    /// Spread tightening (cents) when `FlowRegime::DonorSurplus` is active.
+    pub donor_tighten_c: f64,
+    /// Inventory skew in cents per contract of net Up inventory.
+    pub inv_skew_c_per_qty: f64,
+    /// PM US Liquidity-Reward geometric discount per tick away from mid (`score = discount^ticks * size`).
+    pub lr_discount: f64,
+    /// Maximum ticks from touch to still earn meaningful Liquidity Rewards.
+    pub lr_max_ticks: u32,
+    pub quote_size: f64,
+    pub max_inventory: f64,
+}
+
+impl Default for MakerConfig {
+    fn default() -> Self {
+        Self {
+            min_edge_c: 2.0,
+            donor_tighten_c: 0.5,
+            inv_skew_c_per_qty: 0.01,
+            lr_discount: 0.85,
+            lr_max_ticks: 3,
+            quote_size: 25.0,
+            max_inventory: 100.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MakerQuoteIntent {
+    pub bid_c: Option<f64>,
+    pub ask_c: Option<f64>,
+    pub bid_size: f64,
+    pub ask_size: f64,
+    pub lr_score_bid: f64,
+    pub lr_score_ask: f64,
+}
+
+/// PM US Liquidity-Reward score (`discount^ticks * size`, E25).
+#[inline]
+pub fn liquidity_reward_score(discount: f64, ticks_from_mid: f64, size: f64) -> f64 {
+    if ticks_from_mid < 0.0 || size <= 0.0 {
+        return 0.0;
+    }
+    libm::pow(discount.clamp(0.0, 1.0), ticks_from_mid) * size
+}
+
+/// Engine A: Selective `>= 2c` Passive Maker + Liquidity Rewards + Donor Radar + Toxicity Veto.
+/// Returns `None` when `FlowRegime::ToxicVeto` is active (caller must cancel all resting quotes).
+#[inline]
+pub fn eval_maker_quote(cfg: &MakerConfig, p_star_up: f64, book: &BookTop, inv_up: f64, regime: FlowRegime) -> Option<MakerQuoteIntent> {
+    if regime == FlowRegime::ToxicVeto || !p_star_up.is_finite() {
+        return None;
+    }
+    let fair_c = 100.0 * p_star_up;
+    let mid_c = 0.5 * (book.best_bid_c + book.best_ask_c);
+    let min_edge = if regime == FlowRegime::DonorSurplus { (cfg.min_edge_c - cfg.donor_tighten_c).max(1.0) } else { cfg.min_edge_c };
+    let skew_c = cfg.inv_skew_c_per_qty * inv_up;
+
+    // Passive bid must sit strictly below best_ask_c (post-only, 0% maker fee) and maintain >= min_edge.
+    let raw_bid_c = libm::floor((fair_c - min_edge - skew_c).min(book.best_ask_c - 1.0));
+    let bid_room = (cfg.max_inventory - inv_up).max(0.0);
+    let bid_size = cfg.quote_size.min(bid_room);
+    let (bid_c, lr_bid) = if bid_size >= 1.0 && (1.0..=98.0).contains(&raw_bid_c) {
+        let ticks = (mid_c - raw_bid_c).max(0.0);
+        let lr = if ticks <= cfg.lr_max_ticks as f64 { liquidity_reward_score(cfg.lr_discount, ticks, bid_size) } else { 0.0 };
+        (Some(raw_bid_c), lr)
+    } else {
+        (None, 0.0)
+    };
+
+    // Passive ask must sit strictly above best_bid_c (post-only, 0% maker fee) and maintain >= min_edge.
+    let raw_ask_c = libm::ceil((fair_c + min_edge - skew_c).max(book.best_bid_c + 1.0));
+    let ask_room = (cfg.max_inventory + inv_up).max(0.0);
+    let ask_size = cfg.quote_size.min(ask_room);
+    let (ask_c, lr_ask) = if ask_size >= 1.0 && (2.0..=99.0).contains(&raw_ask_c) {
+        let ticks = (raw_ask_c - mid_c).max(0.0);
+        let lr = if ticks <= cfg.lr_max_ticks as f64 { liquidity_reward_score(cfg.lr_discount, ticks, ask_size) } else { 0.0 };
+        (Some(raw_ask_c), lr)
+    } else {
+        (None, 0.0)
+    };
+
+    if bid_c.is_none() && ask_c.is_none() {
+        return None;
+    }
+    Some(MakerQuoteIntent {
+        bid_c,
+        ask_c,
+        bid_size: if bid_c.is_some() { bid_size } else { 0.0 },
+        ask_size: if ask_c.is_some() { ask_size } else { 0.0 },
+        lr_score_bid: lr_bid,
+        lr_score_ask: lr_ask,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct S6ArbIntent {
+    /// Passive 0%-fee maker leg on lagging PM US.
+    pub pmus_maker_side: Side,
+    pub pmus_limit_c: f64,
+    /// Immediate Kalshi WS hedge limit (opposite leg to lock `$1.00` payout).
+    pub kalshi_hedge_ask_c: f64,
+    pub qty: f64,
+    /// Guaranteed riskless locked profit in cents/contract after Kalshi taker fee.
+    pub locked_profit_c: f64,
+}
+
+/// Engine C (`S6`): Inverted Cross-Venue Locked-Pair Arb.
+/// Rests passive 0%-fee maker quote on lagging PM US; the millisecond filled, buys the opposite
+/// leg on Kalshi WS to lock a `$1.00` settlement payout (`E23`).
+#[inline]
+pub fn eval_s6_arb(
+    pmus_book: &BookTop,
+    kalshi_up_ask_c: f64,
+    kalshi_down_ask_c: f64,
+    qty: f64,
+    min_locked_profit_c: f64,
+) -> Option<S6ArbIntent> {
+    if qty < 1.0 || !kalshi_up_ask_c.is_finite() || !kalshi_down_ask_c.is_finite() {
+        return None;
+    }
+
+    // Leg 1: Post passive BuyUp on PM US at best_bid_c (0% fee), hedge by buying Down on Kalshi at kalshi_down_ask_c.
+    let pmus_bid = pmus_book.best_bid_c;
+    if (1.0..=98.0).contains(&pmus_bid) && (1.0..=99.0).contains(&kalshi_down_ask_c) {
+        let k_fee_c = 100.0 * kalshi_taker_fee_usd(kalshi_down_ask_c / 100.0, qty) / qty;
+        let locked_c = 100.0 - pmus_bid - kalshi_down_ask_c - k_fee_c;
+        if locked_c >= min_locked_profit_c {
+            return Some(S6ArbIntent {
+                pmus_maker_side: Side::BuyUp,
+                pmus_limit_c: pmus_bid,
+                kalshi_hedge_ask_c: kalshi_down_ask_c,
+                qty,
+                locked_profit_c: locked_c,
+            });
+        }
+    }
+
+    // Leg 2: Post passive SellUp (= BuyDown at 100 - best_ask_c) on PM US, hedge by buying Up on Kalshi at kalshi_up_ask_c.
+    let pmus_ask = pmus_book.best_ask_c;
+    if (2.0..=99.0).contains(&pmus_ask) && (1.0..=99.0).contains(&kalshi_up_ask_c) {
+        let pmus_down_cost_c = 100.0 - pmus_ask;
+        let k_fee_c = 100.0 * kalshi_taker_fee_usd(kalshi_up_ask_c / 100.0, qty) / qty;
+        let locked_c = 100.0 - pmus_down_cost_c - kalshi_up_ask_c - k_fee_c;
+        if locked_c >= min_locked_profit_c {
+            return Some(S6ArbIntent {
+                pmus_maker_side: Side::SellUp,
+                pmus_limit_c: pmus_ask,
+                kalshi_hedge_ask_c: kalshi_up_ask_c,
+                qty,
+                locked_profit_c: locked_c,
+            });
+        }
+    }
+
+    None
+}
