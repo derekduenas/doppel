@@ -113,7 +113,7 @@ def _json(raw):
     return doc
 
 
-def _approval(bundle, trust, genome):
+def _approval(bundle, trust, genome, *, scoring_sha256=None):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -125,11 +125,11 @@ def _approval(bundle, trust, genome):
         Ed25519PublicKey.from_public_bytes(trust.public_key).verify(signature, SIGNATURE_DOMAIN + raw)
     except (OSError, ValueError, InvalidSignature) as exc:
         raise AdmissionRejected(code, "missing or invalid lead approval") from exc
-    _verify_approval_metadata(approval, trust, genome)
+    _verify_approval_metadata(approval, trust, genome, scoring_sha256=scoring_sha256)
     return approval, _sha(raw)
 
 
-def _verify_approval_metadata(approval, trust, genome, *, require_current=True):
+def _verify_approval_metadata(approval, trust, genome, *, require_current=True, scoring_sha256=None):
     code = "REJECT_UNTRUSTED_APPROVAL"
     try:
         kind = archetype(genome)
@@ -137,7 +137,7 @@ def _verify_approval_metadata(approval, trust, genome, *, require_current=True):
     except ValueError as exc:
         raise AdmissionRejected(code, str(exc)) from exc
     now = time.time_ns()
-    scoring = code_sha256()
+    scoring = code_sha256() if scoring_sha256 is None else scoring_sha256
     _require(approval.get("schema") == "doppel.shadow-approval/v2" and approval.get("genome_id") == genome.id
              and approval.get("archetype") == kind
              and _hex(trust.commit_sha, 40) and approval.get("commit_sha") == trust.commit_sha
@@ -602,16 +602,24 @@ def _statistics_match(stated, stats):
                     for k, v in stats.items()))
 
 
-def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_dir: Path, *,
-                 simulation_sha256: str, require_probability: bool = True) -> dict:
-    """Validate all proofs and issue an immutable receipt."""
-    approved, approval_hash = _approval(bundle, trust, genome)
+def _verify_shadow(genome, bundle, trust, simulation_sha256, *, scoring_sha256=None):
+    approved, approval_hash = _approval(bundle, trust, genome, scoring_sha256=scoring_sha256)
     evidence = {name: _artifact(bundle, approved, name, REJECT_FOR.get(name, "REJECT_UNMEASURED_GATE"))
                 for name in approved["files"]}
     start_ns, scenarios, measured, stats = _verified_evidence(genome, trust, approved, evidence, simulation_sha256)
     _require(_statistics_match(approved.get("statistics"), stats), "REJECT_INCOMPLETE_LEDGER",
              "signed statistics differ from the independently recomputed trial evidence")
     _require(time.time_ns() < approved["valid_until_ns"], "REJECT_UNTRUSTED_APPROVAL", "approval expired during admission")
+    return approved, approval_hash, evidence, start_ns, scenarios, measured, stats
+
+
+def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_dir: Path, *,
+                 simulation_sha256: str, require_probability: bool = True) -> dict:
+    """Validate all proofs and issue an immutable receipt."""
+    _require("pmus_adaptation" not in genome.evidence, "REJECT_NONCANONICAL_REPLAY",
+             "PM US adaptation requires the v2 admission path")
+    approved, approval_hash, evidence, start_ns, scenarios, measured, stats = _verify_shadow(
+        genome, bundle, trust, simulation_sha256)
     body = {"schema": "doppel.shadow-admission/v2", "state": "SHADOW_ACTIVE", "genome_id": genome.id,
             "archetype": approved["archetype"], "commit_sha": trust.commit_sha,
             "scoring_sha256": approved["scoring_sha256"], "replay_start_ns": start_ns,

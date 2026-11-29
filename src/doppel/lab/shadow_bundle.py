@@ -10,7 +10,7 @@ import stat
 import sys
 
 from ..strategy.genome import Genome, from_dict, to_dict
-from ..strategy.registry import Registry
+from ..strategy.registry import Registry, protocol_matches
 from ..strategy.shadow_admission import (
     OFFSHORE_ROLES, SIGNATURE_DOMAIN, AdmissionRejected, AdmissionTrust, _canon,
     _decode_evidence, _read, _sha, _verify_approval_metadata, _verified_evidence,
@@ -113,7 +113,8 @@ def _fill_gates(genome, raw_gates, files, evidence):
 
 
 def build_shadow_bundle(promotion_dir: Path, replay_artifact: Path, trial_ledger: Path, gate_results: Path, *,
-                        genome: Genome, trust: AdmissionTrust, validity_ns: tuple[int, int]) -> ShadowBundle:
+                        genome: Genome, trust: AdmissionTrust, validity_ns: tuple[int, int],
+                        evaluator_v2: bool = False) -> ShadowBundle:
     """Verify a promotion report and its measured proofs, then assemble deterministic approval bytes.
 
     The promotion directory contains promotion.json and the separately pinned plan.json.
@@ -134,6 +135,16 @@ def build_shadow_bundle(promotion_dir: Path, replay_artifact: Path, trial_ledger
     gates = _fill_gates(genome, _decode_evidence("gates.json", _read(gate_results)), files, evidence)
     evidence["gates.json"], files["gates.json"] = gates, _canon(gates)
     replay = evidence["replay.json"]
+    scoring = code_sha256()
+    if evaluator_v2:
+        from .pmus_adaptation import _evaluator_v2
+
+        binding = _evaluator_v2()
+        if not protocol_matches(binding, replay.get("verdict", {}).get("evaluation")):
+            raise ValueError("replay differs from the installed evaluator v2")
+        scoring = binding["code_sha256"]
+    elif "pmus_adaptation" in genome.evidence:
+        raise ValueError("PM US adaptation requires an evaluator v2 bundle")
     ledger = evidence["trials.json"]
     trials = ledger.get("trials")
     if not isinstance(trials, list) or len(trials) < 2 or not all(isinstance(row, dict) for row in trials):
@@ -148,13 +159,13 @@ def build_shadow_bundle(promotion_dir: Path, replay_artifact: Path, trial_ledger
         raise AdmissionRejected("REJECT_NONCANONICAL_REPLAY", "missing canonical registry result")
     start, end = validity_ns
     approval = {"schema": "doppel.shadow-approval/v2", "genome_id": genome.id, "archetype": archetype(genome),
-                "commit_sha": trust.commit_sha, "scoring_sha256": code_sha256(), "registry_result_sha256": result["hash"],
+                "commit_sha": trust.commit_sha, "scoring_sha256": scoring, "registry_result_sha256": result["hash"],
                 "valid_from_ns": start, "valid_until_ns": end, "n_trials": len(trials),
                 "candidate_trial_id": matches[0]["trial_id"], "trial_head_sha256": trials[-1]["sha256"],
                 "files": {name: _sha(raw) for name, raw in files.items()}}
     if ledger.get("schema") == ABSTENTION_LEDGER_SCHEMA:
         approval["trial_ledger_schema"] = ABSTENTION_LEDGER_SCHEMA
-    _verify_approval_metadata(approval, trust, genome, require_current=False)
+    _verify_approval_metadata(approval, trust, genome, require_current=False, scoring_sha256=scoring)
     simulation = replay["verdict"]["evaluation"]["simulation"]
     _, _, _, stats = _verified_evidence(genome, trust, approval, evidence, _sha(_canon(simulation)))
     approval["statistics"] = stats
@@ -184,6 +195,7 @@ def main(argv=None) -> int:
     for name in ("valid-from-ns", "valid-until-ns"):
         parser.add_argument("--" + name, type=int, required=True)
     parser.add_argument("--active-genome", action="append", default=[])
+    parser.add_argument("--evaluator-v2", action="store_true", help="build v2 validation evidence")
     signing = parser.add_mutually_exclusive_group()
     signing.add_argument("--signing-key", type=Path, help="root-owned raw Ed25519 seed in an owner-only file")
     signing.add_argument("--signature", type=Path, help="offline binary signature for the deterministically rebuilt approval")
@@ -196,7 +208,8 @@ def main(argv=None) -> int:
         genome = from_dict(orjson.loads(_read(args.genome)))
         trust = AdmissionTrust(key, args.registry_root, args.commit_sha, args.plan_sha256, tuple(args.active_genome))
         bundle = build_shadow_bundle(args.promotion_dir, args.replay_artifact, args.trial_ledger, args.gate_results,
-                                     genome=genome, trust=trust, validity_ns=(args.valid_from_ns, args.valid_until_ns))
+                                     genome=genome, trust=trust, validity_ns=(args.valid_from_ns, args.valid_until_ns),
+                                     evaluator_v2=args.evaluator_v2)
         signature = None
         if args.signing_key:
             signature = _local_signature(bundle, args.signing_key)
