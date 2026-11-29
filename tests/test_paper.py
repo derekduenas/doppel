@@ -6,6 +6,7 @@ import ast
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -16,15 +17,20 @@ from doppel.lab.ordermatch import load_orders
 from doppel.paper import footprint, journal
 from doppel.paper.agree import agree
 from doppel.paper.cli import main as paper_main
+from doppel.paper.epoch import ShadowEpochs
 from doppel.paper.journal import Journal, JournalError, strip
 from doppel.paper.runtime import PaperRuntime, RecoveryError, Settings, open_orders
 from doppel.paper.sim import PaperSim, record_windows
-from doppel.strategy.genome import Genome, KillRule, MakerRule, Risk, Source, Universe, to_dict
+from doppel.paper.watchdog import ShadowWatchdog
+from doppel.strategy.genome import Condition, Genome, KillRule, MakerRule, Risk, Source, Universe, to_dict
+from doppel.strategy.shadow_probability import ShadowProbability
 from doppel.tape.segment import SegmentWriter
 from doppel.tape.universe import pmus_slug
-from doppel.twin.engine import SimConfig, run_windows
+from doppel.twin.engine import P_BOOK, P_LAND, Quote, SimConfig, TakerOrder, run_windows
 from doppel.twin.features import RefStore
-from doppel.twin.tape import NS, iter_windows
+from doppel.twin.tape import NS, Book, iter_windows
+
+from test_twin import _taker
 
 REPO = Path(__file__).resolve().parents[1]
 T0 = 1795046400
@@ -322,21 +328,24 @@ def _inv_at(recs, t):
     return inv
 
 
-def test_kill_switch_halts_within_one_cycle(tmp_path):
+@pytest.mark.parametrize("switch", ["local", "local_with_custom", "custom"])
+def test_kill_switch_halts_within_one_cycle(tmp_path, switch):
     g = maker()
     data = tmp_path / "data"
     tape = Tape(data, market(2))
     clock = Clock((S - 700) * NS)
     tape.until(clock.t)
     jdir = tmp_path / "j"
-    rt = PaperRuntime(g, data, jdir, SimConfig(), SET, clock=clock)
+    custom = tmp_path / "custom-stop"
+    settings = SET if switch == "local" else replace(SET, kill_files=(str(custom),))
+    rt = PaperRuntime(g, data, jdir, SimConfig(), settings, clock=clock)
     rt.start(S)
     for t in range(S - 690, S + 120, 5):
         clock.t = t * NS
         tape.until(clock.t)
         rt.cycle()
     assert kinds(journal.load(rt.journal.dir), "intent")
-    (jdir / "KILL").touch()
+    (custom if switch == "custom" else jdir / "KILL").touch()
     kill_cursor = rt.st.cursor
     for t in range(S + 125, S + 700, 5):
         clock.t = t * NS
@@ -364,6 +373,81 @@ def test_max_loss_stop_halts_everything(tmp_path):
     first_live = min(r["t"] for r in kinds(recs, "ack") if r["status"] == "live")
     assert t < first_live + 10 * NS and not [r for r in kinds(recs, "fill") if r["t"] < t]
     assert not [r for r in kinds(recs, "intent") if r["t"] > t and r["kind"] != "cancel"]
+
+
+def test_max_loss_halts_at_fill_before_the_next_decision_in_the_same_cycle(tmp_path):
+    g = _taker(when=(Condition("tau_s", "between", 99, 100),), max_entries=2, cooldown=0)
+    _, jdir = run_paper(tmp_path, g, market(1), settings=replace(SET, max_loss_usd=6.1))
+    recs = journal.load(jdir)
+    takes = [r for r in kinds(recs, "intent") if r["kind"] == "take"]
+    risk = next(r for r in kinds(recs, "risk") if r["event"] == "max_loss")
+    assert len(takes) == 1
+    assert risk["t"] == takes[0]["land"] == kinds(recs, "fill")[0]["t"]
+    assert risk["day_worst_case_net_usd"] == pytest.approx(-6.23)
+    cycle = next(r for r in kinds(recs, "cycle") if r["W"] >= risk["t"])
+    assert cycle["W"] >= takes[0]["t"] + NS
+
+
+def test_max_loss_checks_each_fill_when_one_book_event_fills_both_sides(tmp_path, monkeypatch):
+    rt = PaperRuntime(maker(), tmp_path / "data", tmp_path / "journal")
+    rt.start(S)
+    t = S * NS
+    rt._ensure_windows(t)
+    w = rt.st.windows[pmus_slug("btc", "5m", S)]
+    for side, price in (("bid", .49), ("ask", .51)):
+        w.sim.live[side] = Quote(side, price, 1., t - 1, 50., 0., remaining=1., live_ns=t - 1)
+    w.sim._push(t, P_BOOK, "book", Book(t, ((.6, 1.),), ((.4, 1.),)))
+    inventories = []
+    monkeypatch.setattr(rt, "_max_loss_check", lambda ts: inventories.append((ts, w.sim.inv)))
+    rt._advance(t)
+    assert inventories == [(t, 1.), (t, 0.)]
+
+
+@pytest.mark.parametrize("side,limit,expected", [("buy", .62, -6.44), ("sell", .38, -6.44),
+                                                  ("buy", .40, -4.23), ("sell", .60, -4.23)])
+def test_worst_prices_unfilled_ioc_at_its_limit_with_a_fee_bound(tmp_path, side, limit, expected):
+    rt = PaperRuntime(_taker(), tmp_path / "data", tmp_path / "journal")
+    rt.start(S)
+    t = S * NS
+    rt._ensure_windows(t)
+    w = rt.st.windows[pmus_slug("btc", "5m", S)]
+    w.sim._push(t + w.sim.L, P_LAND, "ioc", TakerOrder(0, side, 10., limit, t))
+    assert rt._worst(w, t) == pytest.approx(expected)
+    assert rt._worst(w, w.end * NS) == 0
+
+
+def test_worst_maker_fee_accounts_for_multiple_rounded_partial_fills(tmp_path):
+    g = maker()
+    g = replace(g, costs=replace(g.costs, maker_fee_coef=.095))
+    rt = PaperRuntime(g, tmp_path / "data", tmp_path / "journal")
+    rt.start(S)
+    t = S * NS
+    rt._ensure_windows(t)
+    w = rt.st.windows[pmus_slug("btc", "5m", S)]
+    w.sim.pending["bid"] = (1, Quote("bid", .50, 1., t, 50., 0.))
+    # Four partial fills of 0.25 each incur $0.04 of fees versus $0.02 for a single fill.
+    assert rt._worst(w, t) <= -.54
+
+
+def test_halted_window_can_settle_before_its_forecast_cutoff(tmp_path, monkeypatch):
+    g = _taker()
+    rt = PaperRuntime(g, tmp_path / "data", tmp_path / "journal")
+    rt.start(S)
+    rt.st.shadow_epochs = ShadowEpochs.start(g, S, 30.)
+    rt.st.shadow_watchdog = ShadowWatchdog(ShadowProbability("a" * 64, 30, 0., ()), g.id)
+    rt._ensure_windows(S * NS)
+    w = rt.st.windows[pmus_slug("btc", "5m", S)]
+    w.hi = w.start * NS + 20 * NS
+    monkeypatch.setattr(w, "settle_time", lambda _: w.hi)
+    monkeypatch.setattr(w, "refresh_bounds", lambda _: None)
+    w.ref.ptb, w.ref.settle = 100., 101.
+    rt._halt(S * NS, "kill_switch")
+    rt._settle(w.hi)
+    assert rt.finished
+    settle = kinds(rt._batch, "settle")[0]
+    assert settle["outcome"] == 1
+    assert settle["shadow_monitor"]["epoch_observation"]["reason"] == "shadow_inactive"
+    assert not kinds(rt._batch, "shadow_probability")
 
 
 @pytest.mark.parametrize("ckpt", [60, 10**6])   # from a checkpoint, and full replay with none

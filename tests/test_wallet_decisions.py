@@ -23,7 +23,8 @@ def write(root, stream, rows):
 
 
 def inputs(root, *, late_price=.55, delay_ms=1000, stale=False, gap=False,
-           no_opening=False, extra_movement=False, bounded_to=170):
+           no_opening=False, extra_movement=False, bounded_to=170,
+           fill_ms=23_000, venue_skew_ms=0):
     root.mkdir()
     data = root / "tape"
     for i, token in enumerate(("U", "D")):
@@ -32,15 +33,19 @@ def inputs(root, *, late_price=.55, delay_ms=1000, stale=False, gap=False,
                            "transactionHash": f"identity-{token}"}}
         write(data, ("rtds_a", "rtds_b")[i], [(1000, obj, None)])
     quotes = []
-    for ms in ([16_000] if stale else [19_000]) + [29_000, 31_000, 39_000, 41_000]:
+    for ms in [9_000, 16_000 if stale else 19_000, 29_000, 31_000, 39_000, 41_000]:
         quotes.extend([(*book(ms, "U", [(.40, 80)], [(.42, 100)], MARKET), None),
                        (*book(ms + 1, "D", [(.56, 70)], [(.59, 120)], MARKET), None)])
-    label = trade(20_000, "U", .42, 10, "tx", MARKET)[1] | {"side": "BUY"}
-    quotes.append((20_000 + delay_ms, label, None))
-    # These quotes arrive before the print, but after exchange execution. They cannot be features.
-    quotes.append((*book(20_500, "U", [(.40, 80)], [(late_price, 100)], MARKET), None))
+    label = trade(fill_ms, "U", .42, 10, "tx", MARKET)[1] | {"side": "BUY"}
+    quotes.append((fill_ms + delay_ms, label, None))
+    # Arrives after the receipt-clock cutoff, inside the execution uncertainty interval.
+    quotes.append((*book(21_500, "U", [(.40, 80)], [(late_price, 100)], MARKET), None))
     if gap:
         quotes.append((19_999, {}, {"ctl": "disconnect"}))
+    if venue_skew_ms:
+        for _, msg, _ in quotes:
+            if "timestamp" in msg:
+                msg["timestamp"] = str(int(msg["timestamp"]) + venue_skew_ms)
     write(data, STREAM, sorted(quotes, key=lambda r: r[0]))
 
     # Fair v1 will read actual source files and use only published data observable before each cut.
@@ -83,12 +88,14 @@ def test_export_uses_pre_execution_state_and_prior_verified_positions(tmp_path):
     changed, _ = run(tmp_path / "b", late_price=.81)
     assert rows == changed
     assert report["status"] == "OBSERVED_DECISIONS"
-    assert report["counts"] == {"take": 1, "none": 1}
-    take, no_take = rows
-    assert take["cutoff_tw_ns"] == (T0 + 20) * NS
-    assert take["receipt_tw_ns"] == (T0 + 21) * NS
+    assert report["counts"] == {"take": 1, "none": 2}
+    before, take, no_take = rows
+    assert (before["action"], before["cutoff_tw_ns"], before["inv"]) == ("none", (T0 + 10) * NS, 1)
+    assert take["cutoff_tw_ns"] == (T0 + 21) * NS
+    assert take["venue_fill_ns"] == (T0 + 23) * NS
+    assert take["receipt_tw_ns"] == (T0 + 24) * NS
     assert take["up_ask_tw_ns"] == (T0 + 19) * NS
-    assert take["tte_s"] == 280
+    assert take["tte_s"] == 279
     assert (take["bb_c"], take["ba_c"], take["depth_bid"], take["depth_ask"]) == (41, 42, 120, 100)
     assert (take["up_side"], take["size"], take["inv"]) == ("bid", 10, 1)
     assert take["px_c"] == pytest.approx(42)
@@ -96,6 +103,18 @@ def test_export_uses_pre_execution_state_and_prior_verified_positions(tmp_path):
     assert no_take["cutoff_tw_ns"] == (T0 + 30) * NS and no_take["inv"] == 11
     assert no_take["label_source"] == "no_reconciled_wallet_execution_in_fixed_cell"
     assert not {"px_c", "size", "receipt_tw_ns"} & no_take.keys()
+
+
+def test_venue_clock_skew_preserves_receipt_time_features(tmp_path):
+    rows, _ = run(tmp_path / "original")
+    skewed, _ = run(tmp_path / "skewed", venue_skew_ms=750)
+    assert skewed == [rows[0], rows[1] | {"venue_fill_ns": rows[1]["venue_fill_ns"] + 750_000_000}, rows[2]]
+
+
+def test_none_grid_cell_requires_clear_execution_interval(tmp_path):
+    rows, report = run(tmp_path / "overlap", fill_ms=21_500)
+    assert [(r["action"], r["inv"]) for r in rows] == [("take", 1), ("none", 11)]
+    assert report["excluded_cuts"]["wallet_execution_in_grid_cell"] == 2
 
 
 @pytest.mark.parametrize(("options", "reason"), [

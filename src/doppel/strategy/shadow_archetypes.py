@@ -33,17 +33,16 @@ def archetype(genome: Genome) -> str:
 
 
 def requires_offshore(genome: Genome) -> bool:
-    if archetype(genome) not in _MAKERS:
-        return True
+    kind = archetype(genome)
     sources = genome.evidence.get("cancel_guard_sources", ())
     if not isinstance(sources, (list, tuple)) or not all(
         type(source) is str and (source in _NON_LEAD_SOURCES or _OFFSHORE.fullmatch(source))
         for source in sources
     ) or len(set(sources)) != len(sources):
         raise ValueError("cancel_guard_sources must list distinct canonical source names")
-    assert genome.maker is not None  # required by archetype()
-    return any(_OFFSHORE.fullmatch(source) for source in sources) or any(
-        _OFFSHORE.fullmatch(condition.feature) for condition in genome.maker.pause_when
+    guards = genome.maker.pause_when if genome.maker is not None else ()
+    return kind == "taker_lead" or any(_OFFSHORE.fullmatch(source) for source in sources) or any(
+        _OFFSHORE.fullmatch(condition.feature) for condition in guards
     )
 
 

@@ -10,13 +10,14 @@ import pytest
 from doppel import cli
 from doppel.lab import promotion
 from doppel.lab.shadow_bundle import _local_signature, build_shadow_bundle
+from doppel.lab.xvenue import pmus_fee
 from doppel.strategy.genome import Condition, Genome, MakerRule, Source, TakerRule, Universe, to_dict
 from doppel.strategy.registry import Registry
 from doppel.strategy.shadow_admission import (
     COMMON_GATES, MAKER_GATES, AdmissionRejected, AdmissionTrust, FEE_GRID, SIGNATURE_DOMAIN, SIZES,
-    _statistics, admit_shadow, simulation_digest,
+    _statistics, admit_shadow, scenario_fee_usd, simulation_digest,
 )
-from doppel.twin.engine import SimConfig
+from doppel.twin.engine import SimConfig, fee_usd
 from doppel.twin.evaluate import RECEIVED_RAW_OPENING, VERDICT_OPTIONS, protocol, protocol_binding
 from doppel.twin.verdict import block_bootstrap_p
 
@@ -40,7 +41,7 @@ def write(path, doc):
 
 
 class Bundle:
-    def __init__(self, root, taker=False, maker_kind="maker", offshore_guard=False):
+    def __init__(self, root, taker=False, maker_kind="maker", offshore_guard=False, trigger="fair"):
         self.root = root
         self.bundle = root / "bundle"
         self.bundle.mkdir()
@@ -52,7 +53,7 @@ class Bundle:
         clock = [self.start - 60]
         reg = Registry(root / "registry-root", now=lambda: clock[0], code={"sha": self.commit, "dirty": False})
         kwargs = {"taker": (TakerRule(side="up", when=(Condition("edge_buy_up_c", ">", 1),), size=25),),
-                  "evidence": {"taker_trigger_source": "fair"}} if taker else {
+                  "evidence": {"taker_trigger_source": trigger}} if taker else {
                       "maker": MakerRule(half_spread_c=1),
                       "evidence": {"archetype": maker_kind, **({"cancel_guard_sources": ["binance"]} if offshore_guard else {})}}
         self.genome = Genome(name="fixture candidate", universe=Universe(venue="pmus"), source=Source(kind="manual"),
@@ -91,7 +92,7 @@ class Bundle:
             row = {**identity, "seq": seq, "previous_sha256": prev, "returns_c": values}
             row["sha256"] = prev = digest(encode(row))
             self.trials["trials"].append(row)
-        self.kind = "taker_fair" if taker else maker_kind
+        self.kind = f"taker_{trigger}" if taker else maker_kind
         self.gates = {"schema": "doppel.shadow-gates/v2", "genome_id": self.genome.id, "archetype": self.kind,
                       "gates": {name: {"status": "MEASURED_PASS"} for name in COMMON_GATES}}
         self.maker = {"schema": "doppel.shadow-maker/v1", "genome_id": self.genome.id, "archetype": self.kind,
@@ -120,7 +121,7 @@ class Bundle:
             src[name].update(value=0.1, observations=48, source_sha256=label(name))
         src["residual_correlation"].update(values={}, observations=0, source_sha256=label("verified empty roster"))
         na = {"status": "NOT_APPLICABLE_ARCHETYPE"}
-        src["taker_timing"] = {"status": "MEASURED_PASS", "trigger_source": "fair"} if taker else dict(na)
+        src["taker_timing"] = {"status": "MEASURED_PASS", "trigger_source": trigger} if taker else dict(na)
         src["offshore_receipts"] = {"status": "MEASURED_PASS"} if taker else dict(na)
         for name in MAKER_GATES:
             src[name] = dict(na) if taker else {"status": "MEASURED_PASS"}
@@ -170,7 +171,8 @@ class Bundle:
             hashes = {role: digest(encode(doc)) for name, doc in self.offshore.items()
                       for role in [name.removesuffix(".json")]}
             self.timing["source_receipts_sha256"].update(hashes)
-            src["offshore_receipts"]["sources_sha256"] = hashes
+            if hashes:
+                src["offshore_receipts"]["sources_sha256"] = hashes
             src["taker_timing"]["source_sha256"] = digest(encode(self.timing))
             files["layer5b.json"] = self.timing
             names = ("markout_2s", "markout_10s", "paper_replay_slippage", "residual_correlation")
@@ -321,7 +323,7 @@ def test_active_set_expiry_and_no_short_horizon_edge(tmp_path):
 
 
 def test_taker_requires_actual_offshore_receipt_and_exact_benchmark_links(tmp_path):
-    b = Bundle(tmp_path, taker=True)
+    b = Bundle(tmp_path, taker=True, trigger="lead")
     (b.bundle / "binance.json").unlink()
     b.reject("REJECT_UNMEASURED_GATE")
     b.seal()
@@ -332,6 +334,67 @@ def test_taker_requires_actual_offshore_receipt_and_exact_benchmark_links(tmp_pa
     b.approval["files"]["gates.json"] = write(b.bundle / "gates.json", b.gates)
     b.sign()
     b.reject("REJECT_UNMEASURED_GATE")
+
+
+def test_fair_taker_admits_with_only_books_and_brti_receipts(tmp_path):
+    b = Bundle(tmp_path, taker=True)
+    for name in b.offshore:
+        (b.bundle / name).unlink()
+        b.timing["source_receipts_sha256"].pop(name.removesuffix(".json"))
+    b.offshore.clear()
+    b.gates["gates"]["offshore_receipts"] = {"status": "NOT_APPLICABLE_ARCHETYPE"}
+    b.seal()
+    book_digest = b.timing["source_receipts_sha256"].pop("books")
+    b.seal()
+    b.reject("REJECT_UNMEASURED_GATE")
+    b.timing["source_receipts_sha256"]["books"] = book_digest
+    b.seal()
+    receipt = b.admit()
+    assert receipt["gate_statuses"]["offshore_receipts"] == "NOT_APPLICABLE_ARCHETYPE"
+    assert receipt["gates"]["taker_timing"]["candidate_trigger_source"] == "fair"
+
+
+@pytest.mark.parametrize(("taker", "post_rebate_tier"), [(True, "api_base_0695"), (False, "maker_0")])
+@pytest.mark.parametrize("past_cutoff", [False, True])
+def test_approval_fee_tier_at_rebate_cutoff(tmp_path, monkeypatch, taker, post_rebate_tier, past_cutoff):
+    cutoff = 1798761599 * 10**9
+    monkeypatch.setattr(time, "time_ns", lambda: cutoff - 10**9)
+    b = Bundle(tmp_path, taker=taker)
+    b.approval["valid_until_ns"] = cutoff + int(past_cutoff)
+    for scenario in b.replay["scenarios"]:
+        if scenario["fee_tier"] == post_rebate_tier:
+            scenario["net_c"] = 0
+    b.seal()
+    if past_cutoff:
+        b.reject("REJECT_GATE_FAILED")
+        selected = next(row for row in b.replay["scenarios"] if row["fee_tier"] == post_rebate_tier)
+        selected.update(net_c=1, filled=7)
+        b.seal()
+        b.reject("REJECT_GATE_FAILED")
+        selected["filled"] = 8
+        for row in b.replay["scenarios"]:
+            if row["fee_tier"] == "api_live_rebated":
+                row["net_c"] = 0
+        b.seal()
+    assert b.admit()["state"] == "SHADOW_ACTIVE"
+
+
+def test_rebated_fee_rounds_each_fill_before_applying_rebate(tmp_path):
+    tier = "api_live_rebated"
+    fee = scenario_fee_usd(tier, .5, 1)
+    assert fee == pmus_fee(.5, 1, coef=.0695, rebate=.70) == .006
+    assert fee != fee_usd(.02085, .5, 1)
+    b = Bundle(tmp_path)
+    row = next(row for row in b.replay["scenarios"] if row["fee_tier"] == tier)
+    row.update(attempted=2, filled=2, gross_c=2, fills=[{"px": .5, "qty": 1}] * 2)
+    row["net_c"] = 0  # Net from subtracting two pre-multiplied, cent-rounded fees.
+    b.seal()
+    b.reject("REJECT_NONCANONICAL_REPLAY")
+    row["net_c"] = .8
+    b.seal()
+    scenarios = b.admit()["scenario_grid"]
+    actual = next(r for r in scenarios if (r["fee_tier"], r["size"]) == (tier, row["size"]))
+    assert actual["net_c"] == pytest.approx(.8)
 
 
 def test_maker_guard_requires_offshore_and_structural_twap_uses_maker_gates(tmp_path):
@@ -398,7 +461,8 @@ def test_promotion_cli_to_signed_maker_bundle_to_admission(tmp_path):
     assert not (output / "layer5b.json").exists()
 
 
-def test_watchdog_admission_requires_a_valid_bound_probability_before_receipt(tmp_path):
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_watchdog_admission_requires_a_valid_bound_probability_before_receipt(tmp_path, version):
     b = Bundle(tmp_path)
     receipt_dir = tmp_path / "active"
     receipt_path = receipt_dir / b.genome.id / "admission_receipt.json"
@@ -410,7 +474,7 @@ def test_watchdog_admission_requires_a_valid_bound_probability_before_receipt(tm
     with pytest.raises(AdmissionRejected, match="signed candidate probability"):
         live()
     assert not receipt_path.exists()
-    model = {"schema": "doppel.shadow-probability/v1", "genome_id": b.genome.id, "offset_s": 30,
+    model = {"schema": f"doppel.shadow-probability/{version}", "genome_id": b.genome.id, "offset_s": 30,
              "fit_end_ns": (b.start - 1) * 10**9, "fit_sha256": label("held development fit"),
              "intercept": 0, "weights": {"realized_y": 1}}
     b.approval["files"]["probability.json"] = write(b.bundle / "probability.json", model)
@@ -418,7 +482,15 @@ def test_watchdog_admission_requires_a_valid_bound_probability_before_receipt(tm
     with pytest.raises(AdmissionRejected, match="invalid candidate probability"):
         live()
     assert not receipt_path.exists()
-    model["weights"] = {"spread_c": 1}
+    model["weights"] = {"spread_c": 1} if version == "v1" else {"spread_c": 1, "tte_s": -.05}
+    if version == "v2":
+        del model["offset_s"]
+        b.approval["files"]["probability.json"] = write(b.bundle / "probability.json", model)
+        b.sign()
+        with pytest.raises(AdmissionRejected, match="requires a probability model offset_s"):
+            live()
+        assert not receipt_path.exists()
+        model["offset_s"] = 30
     digest = write(b.bundle / "probability.json", model)
     b.approval["files"]["probability.json"] = digest
     b.sign()

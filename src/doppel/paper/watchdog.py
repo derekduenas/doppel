@@ -18,6 +18,7 @@ from ..twin.features import Features
 from ..twin.tape import Book, NS
 from .inputs import LiveWindow
 
+UNARMED = "UNARMED"
 HEALTHY = "HEALTHY"
 WARN = "WARN_THROTTLE_50"
 KILL = "KILL_DEMOTE_SHADOW"
@@ -77,7 +78,7 @@ def paper_marks(w: LiveWindow) -> dict[str, float | None]:
 
 def _realized_net(w: LiveWindow, y: int) -> float:
     costs = w.sim.g.costs
-    fees = math.fsum(fee_usd(PROMO_FEE if f["role"] == "taker" else costs.maker_fee_coef,
+    fees = math.fsum(fee_usd(costs.taker_fee_coef if f["role"] == "taker" else costs.maker_fee_coef,
                              f["px"], f["qty"], costs.fee_rounding) for f in w.sim.fills)
     return round(w.sim.cash + w.sim.inv * y - fees, 6)
 
@@ -109,8 +110,6 @@ class DecayBlocks:
 
     def observe(self, value: float | None) -> tuple[bool, bool]:
         if value is None:
-            self.recent.clear()
-            self.sensor = None
             return False, False
         self.completed += 1
         if self.sigma is None:
@@ -137,7 +136,7 @@ class DecayBlocks:
 class ShadowWatchdog:
     model: ShadowProbability
     genome_id: str
-    state: str = HEALTHY
+    state: str = UNARMED
     pending: dict[str, dict] = field(default_factory=dict)
     ready: dict[str, dict] = field(default_factory=dict)
     detectors: dict[str, DecayBlocks] = field(default_factory=lambda: {
@@ -146,7 +145,8 @@ class ShadowWatchdog:
     block_values: dict[str, list[float]] = field(default_factory=lambda: {name: [] for name in OBSERVABLE})
 
     def forecast(self, w: LiveWindow, t: int, now: int, *, active: bool) -> dict:
-        if w.slug in self.pending or t != (w.start + self.model.offset_s) * NS:
+        offset_s = self.model.offset_s
+        if offset_s is None or w.slug in self.pending or t != (w.start + offset_s) * NS:
             raise ValueError("unexpected or duplicate probability cutoff")
         book = _book_at(sorted(w.wt.books, key=lambda b: b.tw), sorted(w.wt.gaps), t,
                         strict=True) if active and t <= now < w.end * NS and not w.late else None
@@ -156,9 +156,12 @@ class ShadowWatchdog:
             # Whole-second reference observations use the prior second. The L2 snapshot
             # has its own strictly prior receipt clock. Never mutate the trading features.
             x = Features(w.sim.g, w.ref, w.cfg.feature_config()).at(t // NS - 1, book, 0.0)
-            probability = self.model.predict(x)
+            tau_s = float(offset_s)
+            tte_s = float(w.end - w.start - offset_s)
+            probability = self.model.predict_at(x, tau_s, tte_s)
             if probability is not None:
-                inputs = {name: x[name] for name, _ in self.model.weights}
+                clock_features = {**x, "tau_s": tau_s, "tte_s": tte_s}
+                inputs = {name: clock_features[name] for name, _ in self.model.weights}
         row = _row({
             "stage": "forecast", "window_id": w.slug, "ts_ns": t, "genome_id": self.genome_id,
             "window_end_ns": w.end * NS, "observation_ns": now,
@@ -209,11 +212,13 @@ class ShadowWatchdog:
         self.block_rows = 0
         self.block_values = {name: [] for name in OBSERVABLE}
         decisions = {name: self.detectors[name].observe(value) for name, value in means.items()}
+        if self.state == UNARMED and all(d.armed for d in self.detectors.values()):
+            self.state = HEALTHY
         warns = [name for name, (warn, _) in decisions.items() if warn]
         kills = [name for name, (_, kill) in decisions.items() if kill]
         events = []
         for phase, reasons in ((WARN, warns), (KILL, kills)):
-            if reasons and (phase == KILL or self.state == HEALTHY):
+            if reasons and (phase == KILL or self.state in (UNARMED, HEALTHY)):
                 self.state = phase
                 events.append({"state": phase, "window_id": row["window_id"], "metrics": reasons,
                                "delta_log_loss": means["delta_log_loss"], "markets_per_block": MARKETS_PER_BLOCK})

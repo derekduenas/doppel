@@ -128,7 +128,13 @@ def _market_path(ledger, fills, tokens, observed, allocations, slugs, gaps):
     return paths
 
 
-def _quote(observed: dict, key: tuple, cutoff: int) -> tuple[float, float, int] | None:
+def _earliest_fill_receipt_clock(receipt_tw_ns: int) -> int:
+    # With no measured clock offset, use the earliest execution allowed by the delay bound.
+    return receipt_tw_ns - MAX_PRINT_DELAY_NS
+
+
+def _quote(observed: dict, key: tuple, cutoff: int,
+           venue_fill_ns: int | None) -> tuple[float, float, int] | None:
     if observed["state_integrity"].get(key) != "covered":
         return None
     detail = observed["detail"][key]
@@ -136,7 +142,7 @@ def _quote(observed: dict, key: tuple, cutoff: int) -> tuple[float, float, int] 
     bid, ask, qty = detail["best_bid"], detail["best_ask"], detail["ask_size"]
     if (not detail["known"] or not 0 < age <= DEPTH_AGE_NS or bid is None or ask is None
             or qty is None or not 0 < bid <= ask < 1 or not 0 < qty < math.inf
-            or detail["last_depth_venue_ms"] * MS_NS >= cutoff):
+            or (venue_fill_ns is not None and detail["last_depth_venue_ms"] * MS_NS >= venue_fill_ns)):
         return None
     return ask, qty, detail["last_depth_tw_ns"]
 
@@ -147,40 +153,37 @@ def _rows(paths, slugs, tokens, observed, fair, start, end, covered_end, gaps, r
         up, down = slugs[slug][0], slugs[slug][1]
         info = tokens[up]
         lo, hi = max(start, info["start"]), min(end, info["end"])
-        takes = [e for e in events if e["role"] == "taker" and lo * NS <= e["venue_fill_ns"] <=
-                 e["receipt_tw_ns"] < hi * NS]
+        takes = [(_earliest_fill_receipt_clock(e["receipt_tw_ns"]), e)
+                 for e in events if e["role"] == "taker" and lo * NS <= e["receipt_tw_ns"] < hi * NS]
         if not takes:
             gaps[slug] = "no_in_window_taker_anchor"
             continue
-        opportunities = [(e["venue_fill_ns"], e) for e in takes]
-        first = min(e["receipt_tw_ns"] for e in takes)
+        opportunities = [(cut, e) for cut, e in takes if cut >= lo * NS]
         grid_start = lo + (-lo) % GRID_S
         opportunities.extend(
-            (s * NS, None) for s in range(grid_start, hi - GRID_S + 1, GRID_S) if first < s * NS
+            (s * NS, None) for s in range(grid_start, hi - GRID_S + 1, GRID_S)
         )
-        qualified_take_receipt = None
         for cut, take in sorted(opportunities, key=lambda item: item[0]):
-            if take is None and (qualified_take_receipt is None or qualified_take_receipt >= cut):
-                rejected["prior_eligible_take_unobserved"] += 1
-                continue
             # The absorption window is bounded by chain timestamps. Preserve a right
             # margin for settlement of executions within the allocator's join tolerance.
-            label_end = cut + GRID_S * NS if take is None else cut + 1
+            label_end = cut + GRID_S * NS if take is None else take["venue_fill_ns"] + 1
             if label_end + PRINT_BLOCK_TOL_MS * MS_NS >= covered_end * NS:
                 rejected["insufficient_chain_right_margin"] += 1
                 continue
-            if take is None and any(e["venue_fill_ns"] < cut + GRID_S * NS
+            if take is None and any(_earliest_fill_receipt_clock(e["receipt_tw_ns"]) < label_end
                                     and e["receipt_tw_ns"] >= cut for e in events):
                 rejected["wallet_execution_in_grid_cell"] += 1
                 continue
-            if any(e is not take and e["venue_fill_ns"] <= cut <= e["receipt_tw_ns"] for e in events):
+            if any(e is not take and _earliest_fill_receipt_clock(e["receipt_tw_ns"]) <= cut <= e["receipt_tw_ns"]
+                   for e in events):
                 rejected["position_order_ambiguous"] += 1
                 continue
             if not all(observable_identity(tokens[t], cut) for t in (up, down)):
                 rejected["unobserved_token_identity"] += 1
                 continue
-            a = _quote(observed, ("cut", cut, up), cut)
-            b = _quote(observed, ("cut", cut, down), cut)
+            venue_fill_ns = take["venue_fill_ns"] if take is not None else None
+            a = _quote(observed, ("cut", cut, up), cut, venue_fill_ns)
+            b = _quote(observed, ("cut", cut, down), cut, venue_fill_ns)
             if a is None or b is None or a[0] + b[0] < 1 - 1e-9:
                 rejected["missing_stale_or_crossed_book"] += 1
                 continue
@@ -189,7 +192,8 @@ def _rows(paths, slugs, tokens, observed, fair, start, end, covered_end, gaps, r
             if fair_c is None or not 0 <= fair_c <= 100 or type(opening_tw) is not int or opening_tw >= cut:
                 rejected["missing_causal_fair"] += 1
                 continue
-            inv = opening + sum(e["delta_up_micro"] for e in events if e["receipt_tw_ns"] < cut)
+            inv = opening + sum(e["delta_up_micro"] for e in events
+                                if e is not take and e["receipt_tw_ns"] < cut)
             bb, ba = round(100 * (1 - b[0]), 8), round(100 * a[0], 8)
             row = {"action": "none" if take is None else "take", "window": slug,
                    "window_start_ns": info["start"] * NS, "cutoff_tw_ns": cut,
@@ -198,8 +202,6 @@ def _rows(paths, slugs, tokens, observed, fair, start, end, covered_end, gaps, r
                    "mid_c": (bb + ba) / 2, "spread_c": ba - bb,
                    "up_ask_tw_ns": a[2], "down_ask_tw_ns": b[2], "fair_opening_tw_ns": opening_tw}
             if take is not None:
-                if qualified_take_receipt is None:
-                    qualified_take_receipt = take["receipt_tw_ns"]
                 row.update({k: take[k] for k in ("tx", "up_side", "px_c", "size", "receipt_tw_ns", "venue_fill_ns")})
                 row["label_source"] = "verified_signed_call_and_compatible_clob_print"
             else:
@@ -296,15 +298,14 @@ def _assemble(data, orders, ledger, brti, wallet, start, end, horizon, fills, re
     bind_fill_receipts(fills, initial["fill_prints"], initial["mates"], alloc, initial["mate_known_tw"])
     queries = set()
     for fill in fills:
-        tx, token, tw = fill["tx"], fill["token"], fill.get("receipt_tw")
+        token, tw = fill["token"], fill.get("receipt_tw")
         if tw is None or token not in tokens or tokens[token]["slug"] not in slugs:
             continue
         queries.add((tw, token, ("print", tw, token)))
-        for p in initial["fill_prints"].get(tx, ()):
-            cut = p.venue_ms * MS_NS
-            if p.tw_ns == tw and start * NS <= cut <= tw < end * NS:
-                for t in slugs[tokens[token]["slug"]].values():
-                    queries.add((cut, t, ("cut", cut, t)))
+        cut = _earliest_fill_receipt_clock(tw)
+        if fill["role"] == "taker" and start * NS <= cut <= tw < end * NS:
+            for t in slugs[tokens[token]["slug"]].values():
+                queries.add((cut, t, ("cut", cut, t)))
     for pair in slugs.values():
         info = tokens[next(iter(pair.values()))]
         lo, hi = max(start, info["start"]), min(end, info["end"])

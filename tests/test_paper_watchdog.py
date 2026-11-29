@@ -15,7 +15,7 @@ from doppel.paper.inputs import LiveWindow, RefLive
 from doppel.paper.journal import Journal, JournalError, iter_records
 from doppel.paper.probability_log import ProbabilityLog
 from doppel.paper.shadow import ShadowSession
-from doppel.paper.watchdog import MARKETS_PER_BLOCK, HEALTHY, KILL, WARN, DecayBlocks, ShadowWatchdog, paper_marks
+from doppel.paper.watchdog import MARKETS_PER_BLOCK, HEALTHY, KILL, UNARMED, WARN, DecayBlocks, ShadowWatchdog, paper_marks
 from doppel.strategy.genome import Condition, Risk
 from doppel.strategy.shadow_probability import ShadowProbability, load_probability
 from doppel.tape.universe import pmus_slug
@@ -150,7 +150,7 @@ def test_sixty_market_shadow_stream_seals_resumes_and_stays_in_warmup(tmp_path, 
     assert len(settlements) == 60
     assert not any(row["stage"] == "watchdog" for row in scores)
     settled_journal = [r for r in iter_records(folder) if r["k"] == "settle"]
-    assert all(r["shadow_monitor"]["decay_watchdog"]["status"] == HEALTHY for r in settled_journal)
+    assert all(r["shadow_monitor"]["decay_watchdog"]["status"] == UNARMED for r in settled_journal)
     assert not settled_journal[-1]["shadow_monitor"]["decay_watchdog"]["log_loss_measured"]
 
 
