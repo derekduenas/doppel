@@ -164,7 +164,9 @@ def test_policy_is_deterministic_and_books_itself(tape, tmp_path, key):
             assert abs(filled - o["size"]) <= ak.TOL
         if o["status"].startswith("rejected") or o["status"] == "unfilled":
             assert not o["fills"]
-        assert o["created_ms"] < (o["land_ms"] or o["created_ms"] + 1)
+        assert o["land_tw"] > o["decided_tw"]
+        if o["land_ms"] is not None:
+            assert o["created_ms"] <= o["land_ms"]
     # inventory = Up bought - Down bought, per window
     inv: dict = {}
     for o in orders:
@@ -270,9 +272,7 @@ def test_injected_book_equals_real_book_plus_resting_size(tape, tmp_path):
 
 
 def test_a_book_cross_fill_is_published_once(tape, tmp_path):
-    """The opposite side reaching a resting quote is already in the public book. Its print carries
-    the tx and the time with size 0, so a replay that fills on the crossed book does not fill again
-    on the print. And the wallet's own quotes never cross each other in the public book."""
+    """Publish every book-cross and native-trade fill once with its execution size."""
     r = sim_only(tape, tmp_path, "b")
     d = tmp_path / r["policy"]
     truth = [orjson.loads(x) for x in (d / "truth" / "orders.jsonl").read_bytes().splitlines()]
@@ -286,7 +286,7 @@ def test_a_book_cross_fill_is_published_once(tape, tmp_path):
                 if m["event_type"] == "last_trade_price" and m["transaction_hash"] in cross | trade:
                     assert m["transaction_hash"] not in seen  # one print per fill
                     seen[m["transaction_hash"]] = float(m["size"])
-    assert seen == {tx: 0.0 for tx in cross} | trade
+    assert seen == cross | trade
     # the order tape still holds the cross fill with its real quantity: it is on chain
     pub = [orjson.loads(x) for x in (d / "public" / "orders.jsonl").read_bytes().splitlines()]
     assert {x["tx"] for x in pub if x["maker"] == r["wallet"]} == set(cross) | set(trade)
@@ -477,3 +477,194 @@ def test_selected_parameter_uses_the_matching_interval():
     args = ({"bid": -1, "ask": 1}, ["bid", "ask"], {"bid": 0}, [True])
     assert ak.price_parameter_cell(*args, [False])["category"] == "wrongly_confident"
     assert ak.price_parameter_cell(*args, [True])["category"] == "missed"
+
+
+@pytest.mark.parametrize("book_cross", [False, True])
+def test_maker_placement_survives_native_depth_delays(tmp_path, book_cross):
+    from doppel.lab.ordermatch import run_sliced
+
+    class PostOnce(ak.Policy):
+        posted = False
+
+        def decide(self, c):
+            if self.posted or c.tw < (T0 * 1000 + 1000) * ak.MS_NS:
+                return []
+            self.posted = True
+            return [ak.place(c.win.up, 45, 13)]
+
+    up, down = tok(0, True), tok(0, False)
+    stream = "clob_btc_5m"
+    start_ms = T0 * 1000
+    path = tmp_path / "original"
+    writer = SegmentWriter(path, stream)
+
+    def write(receive_ms, venue_ms, payload):
+        messages = [m | {"market": market(0), "timestamp": str(start_ms + venue_ms)} for m in payload]
+        writer.append(orjson.dumps(messages).decode(), tw=(start_ms + receive_ms) * ak.MS_NS)
+
+    write(0, 0, [{"event_type": "book", "asset_id": a, "bids": [{"price": ".4", "size": "50"}],
+                  "asks": [{"price": ".6", "size": "50"}]} for a in (up, down)])
+
+    def depth(size):
+        return [{"event_type": "price_change", "price_changes": [
+            {"asset_id": up, "price": ".4", "side": "BUY", "size": size},
+            {"asset_id": down, "price": ".6", "side": "SELL", "size": size}]}]
+
+    write(1000, 700, depth("49"))
+    # The mirror already has a newer depth observation when the bid lands.
+    write(1030, 710, [{"event_type": "book", "asset_id": down,
+                       "bids": [{"price": ".4", "size": "50"}],
+                       "asks": [{"price": ".6", "size": "49"}]}])
+    write(1500, 740, depth("48"))
+    if book_cross:
+        write(2000, 1400, [{"event_type": "price_change", "price_changes": [
+            {"asset_id": up, "price": ".45", "side": "SELL", "size": "13"},
+            {"asset_id": down, "price": ".55", "side": "BUY", "size": "13"}]}])
+    else:
+        write(2000, 1400, [{"event_type": "last_trade_price", "asset_id": up, "price": ".45",
+                           "side": "SELL", "size": "13", "transaction_hash": "0x" + "a" * 64}])
+    write(4500, 4000, depth("47"))
+    writer.close()
+
+    wallet = ak.addr("delayed-maker")
+    sim = ak.Sim(PostOnce(1), wallet, [ak.IntlWindow("btc", "5m", T0, up, down, 1)], None, 1)
+    output = tmp_path / "rewritten"
+    sim.run(path, stream, output, T0, T0 + L)
+    assert len(sim.orders) == 1 and sim.orders[0].filled == 13
+    signed = tmp_path / "orders.jsonl"
+    signed.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in ak.ordertape_rows(sim, {up: market(0)})))
+
+    report, rows, _ = run_sliced(output, signed, T0, T0 + L, [wallet], slice_s=1)
+    assert report["tape"].get("reset:asset_venue_time_reversal", 0) == 0
+    assert report["wallets"][wallet]["matched_all"] == 1
+    assert rows[0]["placed_tw_ns"] == sim.orders[0].land_tw
+
+
+def crossing_fixture(quantity):
+    up, down = tok(0, True), tok(0, False)
+    ms = T0 * 1000
+    sim = ak.Sim(ak.MidMaker(1), ak.addr("book-cross"), [ak.IntlWindow("btc", "5m", T0, up, down, 1)], None, 1)
+    reader = IntlBook(strict_clocks=True)
+
+    def read(messages):
+        for m in messages:
+            reader.apply(m, int(m["timestamp"]) * ak.MS_NS)
+
+    for asset in (up, down):
+        read(sim.message({"event_type": "book", "asset_id": asset, "market": market(0),
+                          "timestamp": str(ms), "bids": [{"price": ".40", "size": "50"}],
+                          "asks": [{"price": ".60", "size": "50"}]}, ms * ak.MS_NS))
+    o = ak.Order("test", "maker", up, True, sim.slug_of[up], .45, quantity, "", ms * ak.MS_NS,
+                 ms, (ms + 1) * ak.MS_NS, {}, 0)
+    sim.orders.append(o)
+    sim.open[o.oid] = o
+    sim.pending.append((o.land_tw, 0, ak.place(up, 45, 4), o))
+    read(sim.land(o.land_tw))
+
+    def update(t, levels):
+        changes = [{"asset_id": asset, "price": str(price), "side": side, "size": str(q)}
+                   for p, q in levels
+                   for asset, price, side in ((up, p, "SELL"), (down, ak.px(1 - p), "BUY"))]
+        return sim.message({"event_type": "price_change", "market": market(0), "timestamp": str(t),
+                            "price_changes": changes}, t * ak.MS_NS)
+
+    return sim, o, reader, read, update, ms, up, down
+
+
+@pytest.mark.parametrize("crossing,expected", [
+    ([(.45, 4)], {(.45, "SELL"): 0}),
+    ([(.44, 2), (.45, 8)], {(.44, "SELL"): 0, (.45, "SELL"): 6}),
+])
+def test_book_cross_publishes_execution_and_residual(crossing, expected):
+    sim, o, reader, read, update, ms, up, down = crossing_fixture(4)
+    batch = update(ms + 2, crossing)
+    fill_ms, _, size, tx, via = o.fills[0]
+    fill, book = batch
+    assert fill == sim.print_msg(up, .45, 4, "SELL", ms + 2, tx)
+    assert (fill_ms, size, via) == (ms + 2, 4, "book_cross")
+    assert book["event_type"] == "price_change"
+    read(batch)
+    for (p, side), qty in expected.items():
+        assert reader.size(up, p, side) == qty
+        assert reader.size(down, ak.px(1 - p), "BUY") == qty
+    assert reader.size(up, .45, "BUY") == 0
+    signed = next(row for row in ak.ordertape_rows(sim, {up: market(0)}) if row["maker"] == sim.wallet)
+    assert (signed["tx"], signed["limit"], signed["fill_amount"], signed["block_ts"]) == (
+        tx, .45, 1_800_000, (fill_ms + 999) // 1000 + 1)
+
+    read(update(ms + 3, [(p, q + 1) for p, q in crossing]))
+    assert not sim.consumed
+    for p, q in crossing:
+        assert reader.size(up, p, "SELL") == q + 1
+
+
+def test_partial_cross_suppresses_depth_until_cancel():
+    sim, o, reader, read, update, ms, up, down = crossing_fixture(20)
+    for offset, native, sent, leaves in ((2, 12, [12], 8), (3, 10, [], 8), (4, 15, [5], 3)):
+        messages = update(ms + offset, [(.45, native)])
+        assert [float(m["size"]) for m in messages if m["event_type"] == "last_trade_price"] == sent
+        read(messages)
+        assert reader.size(up, .45, "BUY") == leaves == o.remaining
+        assert reader.size(up, .45, "SELL") == 0
+        assert reader.size(down, .55, "BUY") == 0
+    cancel = (ms + 5) * ak.MS_NS
+    sim.pending.append((cancel, 0, ("cancel", o.oid), None))
+    read(sim.land(cancel))
+    assert [fill[2] for fill in o.fills] == [12, 5]
+    assert o.status == "cancelled"
+    assert reader.size(up, .45, "BUY") == 0
+    assert reader.size(up, .45, "SELL") == reader.size(down, .55, "BUY") == 15
+
+
+def test_cross_suppression_counts_unfilled_increase_once_across_mirrors():
+    sim, _, reader, read, update, ms, up, down = crossing_fixture(20)
+    read(update(ms + 2, [(.45, 12)]))
+    messages = update(ms + 3, [(.45, 12.004)])
+    assert all(m["event_type"] != "last_trade_price" for m in messages)
+    read(messages)
+    assert reader.size(up, .45, "SELL") == reader.size(down, .55, "BUY") == 0
+    pipeline = ak.pipeline_checks(sim, {})
+    assert pipeline["cross_suppressed_unfilled_qty"] == pytest.approx(.004)
+    assert pipeline["cross_suppressed_unfilled_events"] == 1
+
+
+def test_full_hour_public_execution_and_depth_invariants(tmp_path):
+    from doppel.lab.ordermatch import filled_shares
+
+    source = synth(tmp_path / "native", minutes=60)
+    output = tmp_path / "hour"
+    result = sim_only(source, output, "b", seed=23, minutes=60)
+    directory = output / result["policy"]
+    truth = [orjson.loads(line) for line in (directory / "truth/orders.jsonl").read_bytes().splitlines()]
+    fills = {tx: (o["token"], o["price"], q, t)
+             for o in truth for t, _, q, tx, _ in o["fills"]}
+    assert fills and result["truth"]["fill_via"]["book_cross"] > 0
+    assert all(t >= o["land_ms"] for o in truth for t, *_ in o["fills"])
+    receipt = orjson.loads((directory / "truth/truth.json").read_bytes())
+    assert receipt["sim_stats"].get("book_cross_before_land", 0) == 0
+
+    signed = {}
+    for line in (directory / "public/orders.jsonl").read_bytes().splitlines():
+        row = orjson.loads(line)
+        if row["maker"] == result["wallet"]:
+            assert row["tx"] not in signed
+            signed[row["tx"]] = (row["token_id"], row["limit"], filled_shares(row), row["block_ts"])
+    assert set(signed) == set(fills)
+    for tx, (token, price, qty, ms) in fills.items():
+        assert signed[tx][:2] == (token, price)
+        assert signed[tx][2] == pytest.approx(qty, abs=2e-6)
+        assert signed[tx][3] == (ms + 999) // 1000 + 1
+
+    reader = IntlBook(strict_clocks=True)
+    seen = {}
+    segments = (directory / "public/tape/clob_btc_5m").glob("*/*.dtape.zst")
+    for path in sorted(segments):
+        for record in read_segment(path, strict=True):
+            for m, items in reader.feed_messages(record):
+                if m.get("event_type") == "last_trade_price" and (tx := m["transaction_hash"]) in fills:
+                    assert tx not in seen and items and float(m["size"]) > 0
+                    seen[tx] = (m["asset_id"], float(m["price"]), float(m["size"]), int(m["timestamp"]))
+            for levels in reader.levels.values():
+                bid, ask = ak._tops(levels)
+                assert bid is None or ask is None or bid < ask
+    assert seen == fills

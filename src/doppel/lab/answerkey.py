@@ -41,7 +41,8 @@ THE PUBLIC EVIDENCE (``public/``), in the formats the tools read, and nothing mo
   tape/      the stream rewritten: every original frame that touches a level where the subject
              rests carries the subject's remaining size added (price_change sizes and book
              snapshot levels are absolute totals, so this is an overlay, not an append), on the
-             token and its mirror. Placement = one injected price_change (both views) at landing;
+             token and its mirror. Placement adds both views at landing on the receipt clock.
+             Each injected depth update uses that token's last observed venue depth time;
              fill = the real print it came from shrunk by the filled shares (and its mirror
              copy), plus an injected last_trade_price with the subject's tx hash and a level
              decrease; cancel = one injected decrease of the remainder; taker = injected print +
@@ -50,7 +51,8 @@ THE PUBLIC EVIDENCE (``public/``), in the formats the tools read, and nothing mo
              omitted (the subject's RTDS rows are NOT injected).
   orders.jsonl  ordertape rows (``ordertape.SCHEMA`` keys) for orders that filled at least once:
              one row per fill tx, ``verified`` true for the subject, signed ``created_ms`` (the
-             decision time on the venue clock estimate), integer ``block_ts`` 1-2 s after the fill.
+             last received depth timestamp for the token at the decision), integer
+             ``block_ts`` 1-2 s after the fill.
              Every tx is a complete call: maker fills carry the anonymous taker row, taker fills the
              anonymous maker row (``verified`` false, as a cohort tape has them).
   fills/     the fill store (``fillstore.compact`` of goldsky_activity frames of the subject's fills).
@@ -60,8 +62,7 @@ THE PUBLIC EVIDENCE (``public/``), in the formats the tools read, and nothing mo
 
 KNOWN LIMITS: injected quotes and trades do not change any other participant's behaviour; a
 book-cross fill (the opposite side reached a resting quote with no print) is published as the
-crossed book itself plus a ZERO-SIZE print that carries its tx and time (so the fill can be
-located, and is not counted a second time); frames' own best_bid/best_ask and hash fields are not
+trade at the maker's price with its executed size, followed by the remaining depth; frames' own best_bid/best_ask and hash fields are not
 recomputed; while an asset's state is unknown nothing is injected for it (the next snapshot
 carries the overlay); RTDS activity is absent.
 
@@ -373,41 +374,72 @@ class Sim:
         self.pending: list[tuple[int, int, tuple, Order | None]] = []  # (land_tw, n, action, order)
         self.rest: dict[tuple, float] = defaultdict(float)      # (asset, price, side) -> own resting size
         self.consumed: dict[tuple, float] = {}                  # taker depth taken, until the level's next update
+        self.cross_debits: dict[tuple, float] = {}
+        self.cross_batch_ns: int | None = None
+        self.cross_filled_keys: set[tuple] = set()
         self.inv: dict[str, float] = defaultdict(float)         # window slug -> net Up shares
-        self.clock_off: float | None = None                     # EMA of venue ms - receive ms
+        self.clock_off: float | None = None                     # EMA used only by policy timers
+        self.depth_ms: dict[str, int] = {}                       # latest native depth clock by token
         self.open: dict[str, Order] = {}                        # oid -> order still pending or live
         self.dirty = False                                      # the current record was rewritten
         self.t_stop = 0
         self.seen_prints: dict[tuple, float] = {}               # print view key -> shares taken from it
-        self.markers: set[str] = set()                          # txs of book-cross fills (zero-size prints)
         self.next_decide = 0
         self.n = 0
-        self.stats: Counter = Counter()
+        self.stats: dict[str, int | float] = defaultdict(int)
         self.pre_tw = 0
 
     # --- helpers
     def vms(self, tw: int) -> int:
+        """Policy timer estimate, independent of the timestamps published on the tape."""
         return int(tw // MS_NS + (self.clock_off or 0.0))
 
     def keys(self, token: str, price: float) -> list[tuple]:
         """The two book entries of a BUY order on ``token`` at ``price``: its bid and the mirror ask."""
         return [(token, px(price), "BUY"), (self.mate[token], px(1 - price), "SELL")]
 
-    def level_msg(self, keys: list[tuple], ms: int, deltas: dict[tuple, float] | None = None) -> dict | None:
-        """price_change with the overlaid totals of ``keys``; None when the real size is unknown."""
-        chs = []
+    def suppressed(self, key: tuple) -> bool:
+        asset, price, side = key
+        token = asset if side == "SELL" else self.mate.get(asset, "")
+        ask = price if side == "SELL" else px(1 - price)
+        return any(ask <= order.price for order in self.live.get(token, ()) if order.remaining > 0)
+
+    def display_size(self, key: tuple, native: float) -> float:
+        if self.suppressed(key):
+            return 0.0
+        return max(0.0, native + self.rest.get(key, 0.0) + self.consumed.get(key, 0.0)
+                   - self.cross_debits.get(key, 0.0))
+
+    def begin_cross_batch(self, tw: int) -> None:
+        if tw != self.cross_batch_ns:
+            # Fills hidden by a still-resting order cannot affect a later release.
+            self.cross_debits = {k: q for k, q in self.cross_debits.items() if not self.suppressed(k)}
+            self.cross_filled_keys.clear()
+            self.cross_batch_ns = tw
+
+    def crossing_keys(self, order: Order) -> set[tuple]:
+        return {(asset, price, side)
+                for asset in (order.token, self.mate[order.token])
+                for price, side in self.book.levels.get(asset, {})
+                if (asset == order.token and side == "SELL" and price <= order.price)
+                or (asset != order.token and side == "BUY" and px(1 - price) <= order.price)}
+
+    def level_messages(self, keys: list[tuple]) -> list[dict]:
+        """Anchor synthetic depth to the last native depth observation of each token."""
+        # Extrapolating through a receive gap can overtake the next native delta.
+        # Preserve receive order through ties on the venue clock.
+        changes: dict[tuple[str, int], list[dict]] = defaultdict(list)
         for k in keys:
             real = self.book.size(k[0], k[1], k[2])
             if real is None:
                 continue
-            new = max(0.0, real + self.rest.get(k, 0.0) + self.consumed.get(k, 0.0) + (deltas or {}).get(k, 0.0))
-            chs.append({"asset_id": k[0], "price": fpx(k[1]), "size": fmt(new), "side": k[2],
-                        "hash": _h("lvl", self.n, k)[:40]})
+            new = self.display_size(k, real)
+            changes[(self.book.market_of[k[0]], self.depth_ms[k[0]])].append(
+                {"asset_id": k[0], "price": fpx(k[1]), "size": fmt(new), "side": k[2],
+                 "hash": _h("lvl", self.n, k)[:40]})
         self.n += 1
-        if not chs:
-            return None
-        return {"market": self.book.market_of.get(keys[0][0], ""), "price_changes": chs,
-                "timestamp": str(ms), "event_type": "price_change"}
+        return [{"market": market, "price_changes": chs, "timestamp": str(ms), "event_type": "price_change"}
+                for (market, ms), chs in changes.items()]
 
     def print_msg(self, token: str, price: float, size: float, side: str, ms: int, tx: str) -> dict:
         return {"market": self.book.market_of.get(token, ""), "asset_id": token, "price": fpx(price),
@@ -416,24 +448,45 @@ class Sim:
 
     def fill(self, o: Order, ms: int, tw: int, q: float, via: str) -> list[dict]:
         """Book one fill of a maker order: truth, inventory, overlay; returns the frames to inject."""
+        if via == "book_cross" and (o.land_ms is None or ms < o.land_ms):
+            self.stats["book_cross_before_land"] += 1
+            raise ValueError("book_cross_before_land: simulated execution precedes its order")
         tx = "0x" + _h("tx", self.wallet, o.oid, len(o.fills))
         self.dirty = True
         o.fills.append([ms, tw, round(q, 6), tx, via])
         self.inv[o.slug] += q if o.up else -q
         for k in self.keys(o.token, o.price):
             self.rest[k] -= q
-        # A book-cross fill is already in the public book (the opposite side is shown at the quote's
-        # price), so its print carries the tx and the time but NO size: the execution is published once.
-        if via == "book_cross":
-            self.markers.add(tx)
-        out = [self.print_msg(o.token, o.price, 0.0 if via == "book_cross" else q, "SELL", ms, tx)]
-        lv = self.level_msg(self.keys(o.token, o.price), ms)
-        if lv:
-            out.append(lv)
+        out = [self.print_msg(o.token, o.price, q, "SELL", ms, tx)]
         if o.remaining <= TOL:
             o.status, o.end_ms = "filled", ms
             self._drop(o)
+            if via != "book_cross":
+                out.extend(self.level_messages(sorted(set(self.keys(o.token, o.price)) | self.crossing_keys(o))))
+        elif via != "book_cross":
+            out.extend(self.level_messages(self.keys(o.token, o.price)))
         return out
+
+    def consume_cross(self, o: Order, quantity: float, touched: set[tuple], filled: dict[tuple, float]) -> None:
+        """Publish the residual of native crossing asks, including their mirrored bids."""
+        levels = self.book.levels[o.token]
+        for price, side in sorted(levels):
+            if price > o.price:
+                break
+            if side != "SELL":
+                continue
+            ask = o.token, price, side
+            taken = min(quantity, max(0.0, levels[(price, side)] - self.cross_debits.get(ask, 0.0)))
+            if taken <= 0:
+                continue
+            for key in (ask, (self.mate[o.token], px(1 - price), "BUY")):
+                self.cross_debits[key] = self.cross_debits.get(key, 0.0) + taken
+                self.cross_filled_keys.add(key)
+                touched.add(key)
+            filled[ask] += taken
+            quantity -= taken
+            if quantity <= 1e-9:
+                break
 
     def _drop(self, o: Order) -> None:
         for k in self.keys(o.token, o.price):
@@ -452,7 +505,7 @@ class Sim:
         self.pending = [p for p in self.pending if p[0] > tw]
         out: list[dict] = []
         for t, _, act, o in due:
-            ms = self.vms(t)
+            self.begin_cross_batch(t)
             if act[0] == "cancel":
                 o = self.open.get(act[1])
                 if o is None:
@@ -461,16 +514,15 @@ class Sim:
                     o.status = "rejected:cancelled_in_flight"
                     self.open.pop(o.oid, None)
                     continue
-                o.status, o.end_ms = "cancelled", ms
-                lv_keys = self.keys(o.token, o.price)
+                o.status, o.end_ms = "cancelled", self.depth_ms[o.token]
+                lv_keys = set(self.keys(o.token, o.price)) | self.crossing_keys(o)
                 self._drop(o)
-                lv = self.level_msg(lv_keys, ms)
-                if lv:
-                    out.append(lv)
+                out.extend(self.level_messages(sorted(lv_keys)))
                 continue
             assert o is not None
             if o.status != "pending":   # its cancel landed first (cancelled in flight)
                 continue
+            ms = self.depth_ms[o.token]
             o.land_ms = ms
             bb, ba = _tops(self.book.levels.get(o.token))
             if not self.book.known(o.token) or not self.book.known(self.mate[o.token]):
@@ -495,9 +547,7 @@ class Sim:
                     self.live[o.token].append(o)
                     for k in self.keys(o.token, o.price):
                         self.rest[k] += o.size
-                    lv = self.level_msg(self.keys(o.token, o.price), ms)
-                    if lv:
-                        out.append(lv)
+                    out.extend(self.level_messages(sorted(set(self.keys(o.token, o.price)) | self.crossing_keys(o))))
             else:  # FAK at the decision's best ask, up to the displayed size at that level
                 self.open.pop(o.oid, None)
                 key = (o.token, px(o.price), "SELL")
@@ -514,9 +564,7 @@ class Sim:
                 ks = [key, (self.mate[o.token], px(1 - o.price), "BUY")]
                 for k in ks:
                     self.consumed[k] = self.consumed.get(k, 0.0) - q
-                lv = self.level_msg(ks, ms)
-                if lv:
-                    out.append(lv)
+                out.extend(self.level_messages(ks))
         return out
 
     # --- one real message
@@ -526,25 +574,30 @@ class Sim:
             chs = []
             for ch in m.get("price_changes") or []:
                 k = (ch.get("asset_id"), px(ch["price"]), str(ch["side"]))
-                off = self.rest.get(k, 0.0)
-                if off:
+                native = float(ch["size"])
+                shown = self.display_size(k, native)
+                if shown != native:
                     self.dirty = True
-                chs.append(ch | {"size": fmt(float(ch["size"]) + off)} if off else ch)
+                    ch = ch | {"size": fmt(shown)}
+                chs.append(ch)
             return m | {"price_changes": chs}
         if et == "book":
             a = m["asset_id"]
-            mine = {(k[1], k[2]): v for k, v in self.rest.items() if k[0] == a and v > TOL}
-            if not mine:
-                return m
-            self.dirty = True
+            extra = {(p, side) for token, p, side in self.rest if token == a}
             out = dict(m)
             for side, key, rev in (("BUY", "bids", False), ("SELL", "asks", True)):
                 lv = {px(x["price"]): x for x in m.get(key) or []}
-                for (p, s), v in mine.items():
-                    if s == side:
-                        old = float(lv[p]["size"]) if p in lv else 0.0
-                        lv[p] = {"price": lv[p]["price"] if p in lv else fpx(p), "size": fmt(old + v)}
-                out[key] = [lv[p] for p in sorted(lv, reverse=rev)]
+                rows = []
+                for price in sorted(lv.keys() | {p for p, s in extra if s == side}, reverse=rev):
+                    row = lv.get(price)
+                    native = float(row["size"]) if row else 0.0
+                    shown = self.display_size((a, price, side), native)
+                    if shown != native:
+                        self.dirty = True
+                        row = {"price": row["price"] if row else fpx(price), "size": fmt(shown)}
+                    if shown > 0:
+                        rows.append(row)
+                out[key] = rows
             return out
         return m
 
@@ -554,11 +607,25 @@ class Sim:
         if ts not in (None, ""):
             d = int(ts) - tw / MS_NS
             self.clock_off = d if self.clock_off is None else self.clock_off + 0.05 * (d - self.clock_off)
+        self.begin_cross_batch(tw)
         items = self.book.apply(m, tw)
+        kind = m.get("event_type")
+        if kind == "book" or kind == "price_change":
+            ms = int(ts) if ts not in (None, "") else tw // MS_NS
+            assets = ([m["asset_id"]] if kind == "book"
+                      else [c.get("asset_id") for c in m.get("price_changes") or []])
+            for asset in assets:
+                if asset and self.book.known(asset):
+                    self.depth_ms[asset] = ms
         for it in items:
             if isinstance(it, LevelEvent):
-                self.consumed.pop((it.asset, it.price, it.side), None)
-        out = [self.overlay(m)]
+                key = (it.asset, it.price, it.side)
+                self.consumed.pop(key, None)
+                if key not in self.cross_filled_keys:
+                    self.cross_debits.pop(key, None)
+        out: list[dict] = []
+        touched: set[tuple] = set()
+        filled: dict[tuple, float] = defaultdict(float)
         changed = {it.asset for it in items if isinstance(it, LevelEvent)}
         for a in changed:
             orders = [o for o in self.live.get(a, ()) if o.sim is not None]
@@ -573,10 +640,49 @@ class Sim:
                 sim._on_book(b)
                 for _, q, via in sim.got[k:]:
                     out += self.fill(o, ms, tw, q, via)
+                    self.consume_cross(o, q, touched, filled)
+                    touched.update(self.keys(o.token, o.price))
+                    if o.sim is None:
+                        touched.update(self.crossing_keys(o))
                     self.stats["book_cross_fills"] += 1
+        suppressed_changes = {}
+        for it in items:
+            if not isinstance(it, LevelEvent):
+                continue
+            key = (it.asset, it.price, it.side)
+            if self.suppressed(key):
+                mate = self.mate[it.asset]
+                mirror = (mate, px(1 - it.price), "BUY" if it.side == "SELL" else "SELL")
+                touched.add(mirror)
+                if it.side == "SELL":
+                    suppressed_changes[key] = it.delta
+                else:
+                    suppressed_changes.setdefault(mirror, it.delta)
+        unfilled: dict[tuple, float] = defaultdict(float)
+        for key, delta in suppressed_changes.items():
+            unfilled[key[0]] += delta
+        for key, quantity in filled.items():
+            if self.suppressed(key):
+                unfilled[key[0]] -= quantity
+        passed_over = sum(max(0.0, quantity) for quantity in unfilled.values())
+        if passed_over > 1e-9:
+            self.stats["cross_suppressed_unfilled_qty"] += passed_over
+            self.stats["cross_suppressed_unfilled_events"] += 1
+        book = self.overlay(m)
+        if touched and kind == "price_change":
+            existing = {(c["asset_id"], px(c["price"]), c["side"]) for c in book["price_changes"]}
+            missing = self.level_messages(sorted(touched - existing))
+            for update in missing:
+                if update["timestamp"] == book["timestamp"] and update["market"] == book["market"]:
+                    book["price_changes"].extend(update["price_changes"])
+                else:
+                    out.append(update)
+        elif touched and kind == "book":
+            out.extend(self.level_messages(sorted(k for k in touched if k[0] != m["asset_id"])))
+        out.append(book)
         for it in items:
             if isinstance(it, Print):
-                out += self.trade(it, out[0])
+                out += self.trade(it, book)
         return out
 
     def trade(self, e: Print, msg: dict) -> list[dict]:
@@ -647,16 +753,16 @@ class Sim:
                     continue
                 tok, price, size, tag = a[1], a[2], a[3], a[4]
                 o = Order(_h("order", self.wallet, len(self.orders)), "taker" if a[0] == "take" else "maker",
-                          tok, tok == w.up, slug, price, size, tag, tw, self.vms(tw), tw + lat, refs,
+                          tok, tok == w.up, slug, price, size, tag, tw, self.depth_ms[tok], tw + lat, refs,
                           self.inv[slug])
                 self.orders.append(o)
                 self.open[o.oid] = o
                 self.pending.append((tw + lat, len(self.pending), a, o))
 
     # --- the pass
-    def run(self, root: Path, stream: str, out_root: Path, t_from: int, t_to: int) -> None:
+    def run(self, root: Path, stream: str, out_root: Path | None, t_from: int, t_to: int) -> None:
         self.t_stop = t_to
-        w = SegmentWriter(out_root, stream)
+        writer = SegmentWriter(out_root, stream) if out_root is not None else None
         try:
             for rec in _stream_records(root, stream, t_from, t_to):
                 tw = int(rec["tw"])
@@ -665,14 +771,16 @@ class Sim:
                     inj = self.land(t)
                     if inj:
                         self.pre_tw = max(self.pre_tw + 1, t)
-                        w.append(orjson.dumps(inj).decode(), tw=self.pre_tw)
+                        if writer is not None:
+                            writer.append(orjson.dumps(inj).decode(), tw=self.pre_tw)
                         self.stats["injected_records"] += 1
                 if "seq" not in rec:            # a missing hour inside the range: not written
                     self.book.reset()
                     self.stats["missing_segment"] += 1
                     continue
                 if not t_from * NS <= tw < t_to * NS:
-                    w.append(rec["raw"], tw=tw, tm=rec.get("tm"), meta=rec.get("meta"))
+                    if writer is not None:
+                        writer.append(rec["raw"], tw=tw, tm=rec.get("tm"), meta=rec.get("meta"))
                     self.pre_tw = max(self.pre_tw, tw)
                     continue
                 raw = rec.get("raw") or ""
@@ -684,23 +792,37 @@ class Sim:
                         obj = None
                 if obj is None:
                     for _, items in self.book.feed_messages(rec):
-                        self.stats.update(f"reset:{it.why}" for it in items if isinstance(it, Reset))
-                    w.append(raw, tw=tw, tm=rec.get("tm"), meta=rec.get("meta"))
+                        for item in items:
+                            if isinstance(item, Reset):
+                                self.stats[f"reset:{item.why}"] += 1
+                    if writer is not None:
+                        writer.append(raw, tw=tw, tm=rec.get("tm"), meta=rec.get("meta"))
                 else:
                     self.dirty = False
                     new: list = []
+                    cross_prints = []
                     for m in obj if isinstance(obj, list) else [obj]:
-                        new += self.message(m, tw) if isinstance(m, dict) else [m]
-                    if self.dirty:
+                        frames = self.message(m, tw) if isinstance(m, dict) else [m]
+                        if isinstance(m, dict) and m.get("event_type") in ("book", "price_change"):
+                            for frame in frames:
+                                if frame.get("event_type") == "last_trade_price":
+                                    cross_prints.append(frame)
+                                else:
+                                    new.append(frame)
+                        else:
+                            new.extend(frames)
+                    if writer is not None and self.dirty:
+                        new = cross_prints + new
                         new = [x for x in new if not (isinstance(x, dict) and x.get("event_type") == "last_trade_price"
-                                                     and float(x.get("size") or 0) <= 1e-9
-                                                     and x.get("transaction_hash") not in self.markers)]
+                                                     and float(x.get("size") or 0) <= 1e-9)]
                         raw = orjson.dumps(new if isinstance(obj, list) or len(new) != 1 else new[0]).decode()
-                    w.append(raw, tw=tw, tm=rec.get("tm"), meta=rec.get("meta"))
+                    if writer is not None:
+                        writer.append(raw, tw=tw, tm=rec.get("tm"), meta=rec.get("meta"))
                 self.pre_tw = max(self.pre_tw, tw)
                 self.decide(tw)
         finally:
-            w.close()
+            if writer is not None:
+                writer.close()
         self.stats["resting_size_left_at_end"] = round(sum(v for v in self.rest.values() if v > 0))
         for o in self.orders:
             if o.status == "live":   # still resting at the end of the pass (STOP_S should prevent it)
@@ -1168,12 +1290,13 @@ def documented_no_draft(report: dict) -> bool:
 
 
 def run_tools(pub: Path, out: Path, wallet: str, t_from: int, split: int, t_to: int, *,
-              slice_s: int | None = None) -> dict:
+              slice_s: int | None = None, book_cache: Path | None = None) -> dict:
     """The five tools on ``pub`` only. Returns their parsed outputs, exit codes and peak RSS.
     ``slice_s`` is passed to both ordermatch runs as ``--slice-s`` (None: ordermatch's default)."""
     tape, orders = str(pub / "tape"), str(pub / "orders.jsonl")
     span = ["--from", str(t_from), "--to", str(t_to)]
     sl = [] if slice_s is None else ["--slice-s", str(slice_s)]
+    cache = [] if book_cache is None else ["--book-cache", str(book_cache)]
     om = out / "ordermatch"
     info: dict = {"exit": {}, "rss_mb": {}}
 
@@ -1185,15 +1308,15 @@ def run_tools(pub: Path, out: Path, wallet: str, t_from: int, split: int, t_to: 
         if rc and not (mod == "rulefit" and rc == 1):
             raise ValueError(f"{step} exited {rc}, see {out / (step + '.log')}")
 
-    go("ordermatch", ["--data", tape, "--orders", orders, "--wallet", wallet, *span, *sl, "--out", str(om)])
-    go("orderreplay", ["--data", tape, "--ordermatch-dir", str(om), *span, "--orders", orders,
+    go("ordermatch", ["--data", tape, "--orders", orders, "--wallet", wallet, *span, *sl, *cache, "--out", str(om)])
+    go("orderreplay", ["--data", tape, "--ordermatch-dir", str(om), *span, "--orders", orders, *cache,
                        "--out", str(out / "orderreplay")])
     go("profile", ["--orders", orders, "--ordermatch", str(om / "ordermatch.json"), "--wallet", wallet,
                    "--out", str(out / "profile")])
     train_om = out / "ordermatch-train"
     train_orders = str(pub / "train-orders.jsonl")
     go("ordermatch", ["--data", tape, "--orders", train_orders, "--wallet", wallet, "--from", str(t_from),
-                      "--to", str(split), *sl, "--out", str(train_om)], name="ordermatch-train")
+                      "--to", str(split), *sl, *cache, "--out", str(train_om)], name="ordermatch-train")
     brti = ["--brti-lab", tape] if (pub / "tape" / "ref_brti_raw").exists() else []
     go("rulefit", ["--data", tape, "--ordermatch-dir", str(train_om), "--orders", train_orders, "--wallet", wallet,
                    "--from", str(t_from), "--to", str(split), "--tokens", str(pub / "lab" / "tokens.jsonl"),
@@ -1250,7 +1373,9 @@ def pipeline_checks(sim: Sim, tools: dict, tdir: Path | None = None) -> dict:
     vis = [o for o in sim.orders if o.fills and o.kind == "maker"]
     truth_out = Counter("filled" if o.status == "filled" else "cancelled" if o.status == "cancelled" else o.status
                         for o in vis)
-    return {"visible_maker_orders": len(vis), "truth_outcomes_of_visible": dict(truth_out),
+    return {"cross_suppressed_unfilled_qty": sim.stats["cross_suppressed_unfilled_qty"],
+            "cross_suppressed_unfilled_events": sim.stats["cross_suppressed_unfilled_events"],
+            "visible_maker_orders": len(vis), "truth_outcomes_of_visible": dict(truth_out),
             "ordermatch_observable": om.get("observable"), "ordermatch_matched": om.get("matched"),
             "ordermatch_match_rate": om.get("match_rate"), "ordermatch_placebo_rate": om.get("placebo_rate"),
             "ordermatch_outcomes": om.get("outcomes"),
@@ -1260,9 +1385,8 @@ def pipeline_checks(sim: Sim, tools: dict, tdir: Path | None = None) -> dict:
 
 
 # ---------------------------------------------------------------- driver
-def run_strategy(key: str, root: Path, tokens: Path, stream: str, t_from: int, split: int, t_to: int,
-                 out: Path, seed: int, params: dict | None = None, tools: bool = True, *,
-                 slice_s: int | None = None) -> dict:
+def _make_sim(key: str, root: Path, tokens: Path, stream: str, t_from: int, t_to: int,
+              seed: int, params: dict | None) -> Sim:
     cls = POLICIES[key]
     pol = cls(seed)
     pol.params = dict(cls.params) | (params or {})
@@ -1273,7 +1397,34 @@ def run_strategy(key: str, root: Path, tokens: Path, stream: str, t_from: int, s
     if pol.name == "fair_maker":
         from .rulefit import Fair
         fair = Fair(root, t_from, t_to)
-    sim = Sim(pol, wallet, wins, fair, seed)
+    return Sim(pol, wallet, wins, fair, seed)
+
+
+def _training_maker_orders(sim: Sim, split: int) -> int:
+    return sum(o.kind == "maker" and any(math.ceil(fill[0] / 1000) + 1 < split for fill in o.fills)
+               for o in sim.orders)
+
+
+def midpoint_training_orders(root: Path, tokens: Path, stream: str, t_from: int, split: int, t_to: int,
+                             seed: int, params: dict | None = None) -> int:
+    """Reproduce the serial decoy input while omitting the midpoint maker's tape writes and tools."""
+    sim = _make_sim("a", root, tokens, stream, t_from, t_to, seed, params)
+    sim.run(root, stream, None, t_from, t_to)
+    return _training_maker_orders(sim, split)
+
+
+def _materialize_public(tape: Path, stream: str, cache: Path, materializer: Path) -> None:
+    for segment in sorted((tape / stream).glob("*/*.dtape.zst")):
+        target = cache / stream / segment.parent.name / (segment.name.removesuffix(".dtape.zst") + ".parquet")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(materializer), "materialize", str(segment), str(target)], check=True)
+
+
+def run_strategy(key: str, root: Path, tokens: Path, stream: str, t_from: int, split: int, t_to: int,
+                 out: Path, seed: int, params: dict | None = None, tools: bool = True, *,
+                 slice_s: int | None = None, materializer: Path | None = None) -> dict:
+    sim = _make_sim(key, root, tokens, stream, t_from, t_to, seed, params)
+    pol, wallet = sim.pol, sim.wallet
     d = out / pol.name
     d.mkdir(parents=True, exist_ok=False)
     pub = d / "public"
@@ -1294,13 +1445,15 @@ def run_strategy(key: str, root: Path, tokens: Path, stream: str, t_from: int, s
         {"policy": pol.name, "params": pol.params, "wallet": wallet, "summary": truth, "sim_stats": dict(sim.stats),
          "hidden_signal_by_up_token": signal}, option=orjson.OPT_INDENT_2))
     res: dict = {"policy": pol.name, "params": pol.params, "wallet": wallet, "truth": truth, "sim_s": sim_s,
-                 "train_visible_maker_orders": sum(o.kind == "maker" and any(math.ceil(f[0] / 1000) + 1 < split
-                                                      for f in o.fills) for o in sim.orders),
+                 "train_visible_maker_orders": _training_maker_orders(sim, split),
                  "sim_cpu_s": round(time.process_time() - c0, 1), "rss_mb_after_sim": rss_sim}
     if tools:
         if not truth["fills"]:
             raise ValueError(f"{pol.name} produced zero fills; the trial cannot score this subject")
-        tl = run_tools(pub, d / "tools", wallet, t_from, split, t_to, slice_s=slice_s)
+        cache = d / "book-cache" if materializer is not None else None
+        if materializer is not None and cache is not None:
+            _materialize_public(pub / "tape", stream, cache, materializer)
+        tl = run_tools(pub, d / "tools", wallet, t_from, split, t_to, slice_s=slice_s, book_cache=cache)
         res["tools"] = {k: tl[k] for k in ("exit", "rss_mb")}
         res["cells"] = score(pol.name, truth, tl)
         res["pipeline"] = pipeline_checks(sim, tl, d / "tools")
@@ -1356,6 +1509,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--policy-params", type=Path, help="frozen JSON object of parameter overrides by subject")
     ap.add_argument("--no-tools", action="store_true", help="simulate and write evidence only")
+    ap.add_argument("--materializer", type=Path,
+                    help="native doppel-tape binary; the tools then read its verified book cache of the public tape")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     split = a.split if a.split is not None else (a.t_from + (a.t_to - a.t_from) // 2) // 60 * 60
@@ -1384,7 +1539,7 @@ def main(argv=None) -> int:
         if k == "e" and "a" in res and "rate_per_s" not in subject_params:
             subject_params["rate_per_s"] = max(res["a"]["train_visible_maker_orders"], 1) / (split - a.t_from)
         res[k] = run_strategy(k, a.data, a.tokens, a.stream, a.t_from, split, a.t_to, a.out, a.seed, subject_params,
-                              not a.no_tools, slice_s=a.slice_s)
+                              not a.no_tools, slice_s=a.slice_s, materializer=a.materializer)
         print(f"{k} {res[k]['policy']}: {res[k]['truth']['status']} sim {res[k]['sim_s']} s", file=sys.stderr)
     card = {"range": [a.t_from, split, a.t_to], "stream": a.stream, "seed": a.seed, "input_preflight": preflight,
             "policy_params_sha256": hashlib.sha256(raw_params).hexdigest(), "scorecard_schema": 2,
