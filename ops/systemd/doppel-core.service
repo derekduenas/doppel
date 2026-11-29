@@ -1,0 +1,25 @@
+[Unit]
+Description=DOPPEL v4 Sub-Millisecond Rust Execution Plane (AWS us-east-1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=doppel-core
+RuntimeDirectory=doppel-core
+LoadCredential=kalshi-profile.json:/etc/doppel/creds/kalshi-profile.json
+LoadCredential=pmus-signer.sock:/run/pmus-riskd-market-signer/markets.sock
+ExecStart=/usr/local/bin/doppel-taped --config /etc/doppel/core.toml
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=2G
+CPUWeight=100
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

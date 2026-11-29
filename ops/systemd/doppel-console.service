@@ -1,0 +1,21 @@
+[Unit]
+Description=DOPPEL v4 Unified Control Plane & Live Ops Console
+After=network-online.target doppel-core.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=doppel-console
+LoadCredential=arm-secret:/etc/doppel/creds/arm-secret
+LoadCredential=alerts-config.json:/etc/doppel/creds/alerts-config.json
+ExecStart=/opt/doppel/.venv/bin/python -m doppel.desk.console
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
