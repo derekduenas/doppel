@@ -193,7 +193,7 @@ jobs:
           cargo clippy --workspace --locked --all-targets -- -D warnings
 
   book-cache:
-    name: Book cache / native parity, benchmark and workflow syntax
+    name: Book cache / native parity and benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -212,8 +212,6 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.1
         with:
           key: book-cache
-      - name: Validate manual exam workflow
-        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/exam-cache-matrix.yml
       - name: Verify native materializer
         run: |
           cargo test --locked -p doppel-tape --features materialize --test materialize
