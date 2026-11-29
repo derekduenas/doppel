@@ -59,6 +59,11 @@ def test_live_tape_feed_parses_real_apex_formats_and_evaluates_edges(tmp_path: P
     )
 
     state = ControlPlaneState(kill_file=tmp_path / "KILL", arm_secret=b"sec", demo_mode=False)
+    # Fresh non-demo console must never fabricate latency or ARMED reconcile status.
+    init_snap = state.snapshot()
+    assert init_snap["reconcile_status"] == "UNVERIFIED"
+    assert init_snap["telemetry"]["latency_hist"]["p99_ns"] is None
+
     feed = LiveTapeFeed(state=state, tape_dir=tape)
     feed.poll()
 
@@ -67,10 +72,19 @@ def test_live_tape_feed_parses_real_apex_formats_and_evaluates_edges(tmp_path: P
     assert snap["telemetry"]["market"]["brti_usd"] == 95000.0
     assert snap["telemetry"]["market"]["pmus_bid_c"] == 45.0
     assert snap["telemetry"]["market"]["pmus_ask_c"] == 47.0
-    # Kalshi mid is 57c vs PM US ask 47c -> P* > 50c -> predatory taker & world-class maker both active!
     assert len(snap["telemetry"]["open_orders"]) >= 1
-    assert snap["telemetry"]["pnl_summary"]["total_fills"] >= 1
-    names = {r["name"] for r in snap["ladder"]}
+    fills_after_1 = snap["telemetry"]["pnl_summary"]["total_fills"]
+    assert fills_after_1 >= 1
+    # S6 arb must never credit phantom realized P&L without a crossing fill & settlement.
+    assert snap["telemetry"]["pnl_summary"]["realized_usd"] == 0.0
+
+    # Three repeated polls of unchanged files must be strict no-ops (zero fabricated fills or P&L).
+    for _ in range(3):
+        feed.poll()
+    snap_repeat = state.snapshot()
+    assert snap_repeat["telemetry"]["pnl_summary"]["total_fills"] == fills_after_1
+    assert snap_repeat["telemetry"]["pnl_summary"]["realized_usd"] == 0.0
+    names = {r["name"] for r in snap_repeat["ladder"]}
     assert "v4-worldclass-maker" in names
     assert "v4-predator-sweep-reload" in names
     assert "v4-endgame-brti-3x" in names

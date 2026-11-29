@@ -401,14 +401,22 @@ class LiveTapeFeed:
         self.state.ladder.sort(key=lambda r: (0 if r["name"] in ordered_names else 1, -float(r.get("realized_pnl_usd", 0.0))))
 
     def poll(self) -> None:
-        """Poll real APEX tape files and advance live telemetry + Shadow edge evaluators."""
+        """Poll real APEX tape files and advance live telemetry + Shadow edge evaluators.
+
+        Strictly no-ops on unchanged / disconnected tape files so repeated polls of
+        static files can never fabricate fills, spreads, or P&L.
+        """
         now_s = time.time()
+        prev_sizes = dict(self._file_sizes)
         brti_usd = self._poll_brti()
         self._poll_pmus_books()
         self._poll_kalshi_books()
+        any_new_data = self._file_sizes != prev_sizes
 
         with self.state._lock:
             self._poll_status_unlocked()
+            if not any_new_data:
+                return
 
             win_start = (int(now_s) // 300) * 300
             tte_s = max(0.0, float(win_start + 300) - now_s)
@@ -557,23 +565,40 @@ class LiveTapeFeed:
                         elif (bid_c - p_star_c) >= 1.5 and dr.inv > -150.0:
                             self._record_fill_unlocked(dr, "SELL UP", bid_c, 35.0, _pmus_taker_fee_usd(bid_c / 100.0, 35.0), bid_c - p_star_c)
 
-                # 5. S6 Inverted Cross-Venue Locked-Pair Arb (Engine C).
+                # 5. S6 Inverted Cross-Venue Locked-Pair Arb (Engine C):
+                # Never credit phantom profit on an observed spread alone — rest a passive 0% PM US quote
+                # and ONLY record an arb fill if a subsequent PM US book update actually crosses our quote
+                # while the Kalshi opposite leg remains profitable.
                 s6 = self._strategies["v4-s6-kalshi-arb"]
-                if self.state.engines.get("engine_c") and s6_lock_c >= 1.0 and (now_s - s6.last_trade_s) >= 5.0:
-                    side = "BUY UP" if s6_buy_up >= s6_sell_up else "SELL UP"
-                    px = bid_c if side == "BUY UP" else ask_c
-                    k_fee = _kalshi_taker_fee_usd((k_down_ask_c if side == "BUY UP" else k_ask_c) / 100.0, 25.0)
-                    locked_usd = round((s6_lock_c / 100.0) * 25.0, 2)
-                    s6.realized_pnl_usd = round(s6.realized_pnl_usd + locked_usd, 2)
-                    s6.wins += 1
-                    s6.settled_windows += 1
-                    s6.gross_win_usd += locked_usd
-                    self.state.telemetry["pnl_summary"]["by_engine"]["engine_c"] = round(
-                        float(self.state.telemetry["pnl_summary"]["by_engine"].get("engine_c", 0.0)) + locked_usd, 2
-                    )
-                    self._record_fill_unlocked(s6, side, px, 25.0, k_fee, s6_lock_c, venue="PMUS+KALSHI")
-                    s6.inv = 0.0
-                    s6.cash_usd = 0.0
+                if self.state.engines.get("engine_c"):
+                    if s6.working_bid_c is not None and ask_c <= s6.working_bid_c and s6_buy_up >= 1.0 and (now_s - s6.last_trade_s) >= 5.0:
+                        k_fee = _kalshi_taker_fee_usd(k_down_ask_c / 100.0, 25.0)
+                        self._record_fill_unlocked(s6, "BUY UP", s6.working_bid_c, 25.0, k_fee, s6_buy_up, venue="PMUS+KALSHI")
+                        s6.working_bid_c = None
+                    elif s6.working_ask_c is not None and bid_c >= s6.working_ask_c and s6_sell_up >= 1.0 and (now_s - s6.last_trade_s) >= 5.0:
+                        k_fee = _kalshi_taker_fee_usd(k_ask_c / 100.0, 25.0)
+                        self._record_fill_unlocked(s6, "SELL UP", s6.working_ask_c, 25.0, k_fee, s6_sell_up, venue="PMUS+KALSHI")
+                        s6.working_ask_c = None
+
+                    if s6_buy_up >= 1.0:
+                        s6.working_bid_c = bid_c
+                        open_orders.append({
+                            "order_id": "dpl-s6-bid", "strategy": s6.name, "engine": "Engine C", "venue": "PMUS",
+                            "side": "BUY UP", "price_c": bid_c, "qty": 25.0, "post_only": True, "edge_c": s6_buy_up,
+                        })
+                    else:
+                        s6.working_bid_c = None
+                    if s6_sell_up >= 1.0:
+                        s6.working_ask_c = ask_c
+                        open_orders.append({
+                            "order_id": "dpl-s6-ask", "strategy": s6.name, "engine": "Engine C", "venue": "PMUS",
+                            "side": "SELL UP", "price_c": ask_c, "qty": 25.0, "post_only": True, "edge_c": s6_sell_up,
+                        })
+                    else:
+                        s6.working_ask_c = None
+                else:
+                    s6.working_bid_c = None
+                    s6.working_ask_c = None
 
             self.state.telemetry["open_orders"] = open_orders
             self._sync_ladder_unlocked(p_star_c)

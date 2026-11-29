@@ -663,8 +663,8 @@ function renderFrame() {
   document.getElementById('kpi-donors-sub').textContent = `${inc.donor_qualifying_count||0} qual donors · ${inc.operator_clusters||0} clusters`;
 
   const lh = tel.latency_hist || {};
-  document.getElementById('kpi-lat').textContent = lh.p99_ns ? `${lh.p99_ns} ns` : '~200 ns';
-  document.getElementById('lat-stats').textContent = `p50: ${lh.p50_ns||210}ns · p95: ${lh.p95_ns||340}ns · p99: ${lh.p99_ns||480}ns`;
+  document.getElementById('kpi-lat').textContent = lh.p99_ns != null ? `${lh.p99_ns} ns` : 'UNMEASURED';
+  document.getElementById('lat-stats').textContent = lh.p99_ns != null ? `p50: ${lh.p50_ns}ns · p95: ${lh.p95_ns}ns · p99: ${lh.p99_ns}ns` : 'p50: -- · p95: -- · p99: --';
 
   const cutoff = Date.UTC(2026, 11, 31, 23, 59, 59);
   const diff = Math.max(0, cutoff - Date.now());
