@@ -3,6 +3,9 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
+const RECORD_BYTES: usize = 56;
+const BLOCK_BYTES: usize = 65_536 * RECORD_BYTES;
+
 #[derive(Deserialize)]
 pub(super) struct Filter {
     tokens: HashSet<String>,
@@ -17,11 +20,34 @@ pub(super) struct Packed<W> {
     markets: HashSet<String>,
     labels: HashMap<String, u32>,
     names: Vec<String>,
+    block: Vec<u8>,
+    compressor: zstd::bulk::Compressor<'static>,
+    records: u64,
 }
 
 impl<W: Write> Packed<W> {
-    pub(super) fn new(writer: W, filter: Filter) -> Self {
-        Self { writer, filter, markets: HashSet::new(), labels: HashMap::new(), names: Vec::new() }
+    pub(super) fn new(writer: W, filter: Filter) -> io::Result<Self> {
+        Ok(Self {
+            writer,
+            filter,
+            markets: HashSet::new(),
+            labels: HashMap::new(),
+            names: Vec::new(),
+            block: Vec::with_capacity(BLOCK_BYTES),
+            compressor: zstd::bulk::Compressor::new(1)?,
+            records: 0,
+        })
+    }
+
+    fn flush_block(&mut self) -> io::Result<()> {
+        if !self.block.is_empty() {
+            let compressed = self.compressor.compress(&self.block)?;
+            let length = u32::try_from(compressed.len()).expect("compressed block fits u32");
+            self.writer.write_all(&length.to_le_bytes())?;
+            self.writer.write_all(&compressed)?;
+            self.block.clear();
+        }
+        Ok(())
     }
 
     fn label(&mut self, name: &str) -> u32 {
@@ -85,7 +111,7 @@ impl<W: Write> Packed<W> {
                 ),
                 Event::Reset((_, receipt, reason)) => ([2, 0, 0, 0], 0, 0, self.label(reason), 0, receipt, 0.0, 0.0, 0.0),
             };
-            let mut row = [0_u8; 56];
+            let mut row = [0_u8; RECORD_BYTES];
             row[..4].copy_from_slice(&flags);
             row[4..8].copy_from_slice(&asset.to_le_bytes());
             row[8..12].copy_from_slice(&market.to_le_bytes());
@@ -95,16 +121,21 @@ impl<W: Write> Packed<W> {
             row[32..40].copy_from_slice(&price.to_le_bytes());
             row[40..48].copy_from_slice(&old.to_le_bytes());
             row[48..56].copy_from_slice(&new.to_le_bytes());
-            self.writer.write_all(&row)?;
+            self.block.extend_from_slice(&row);
+            self.records += 1;
+            if self.block.len() == BLOCK_BYTES {
+                self.flush_block()?;
+            }
         }
         Ok(())
     }
 
     pub(super) fn finish(&mut self, book: Book) -> io::Result<()> {
-        let metadata = serde_json::to_vec(&(book.dropped, book.counts, book.spans, book.market_of, &self.names))?;
+        self.flush_block()?;
+        let metadata = serde_json::to_vec(&(book.dropped, book.counts, book.spans, book.market_of, &self.names, self.records))?;
         self.writer.write_all(&metadata)?;
         self.writer.write_all(&(metadata.len() as u64).to_le_bytes())?;
-        self.writer.write_all(b"DPL2BOOK")?;
+        self.writer.write_all(b"DPL3BOOK")?;
         self.writer.flush()
     }
 }

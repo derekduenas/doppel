@@ -2,7 +2,7 @@
 
 Worktree base `0f35c54`. Use `doppel-ordermatch --engine rust` or `DOPPEL_ENGINE=rust` for `ordermatch` and the `ordermatch-train` subprocess. Set `DOPPEL_RUST_BOOKMATCH_DIR` to the absolute directory containing both built artifacts. `--engine python` selects the Python reference path. The default remains Python when no engine or legacy native directory is configured.
 
-The packed path reads and validates raw tape once per command. Rust decodes the venue messages, applies the order book, filters retained events by capture batch, and runs fingerprint attribution over the packed buffer. Python schedules placements, verifies signed allocations, and serializes the existing reports. The full and training commands each run their own scan. Packed replay requires one raw stream and positive `--slice-s`. Its retained-event buffer grows with the requested range, so record peak RSS during the six-hour check.
+The packed path reads and validates raw tape once per command. Rust decodes the venue messages, applies the order book, filters retained events by capture batch, and writes compressed blocks of 65,536 events. Fingerprint attribution and placement use the same event offsets with at most 12 decoded blocks cached in Python (42 MiB of payload). The spool and block index use temporary files under `TMPDIR` and close when the command exits. Reserve scratch space for the selected replay length. Python schedules placements, verifies signed allocations, and serializes the existing reports. The full and training commands each run their own scan. Packed replay requires one raw stream and positive `--slice-s`. The event buffer is independent of replay length. Order, market, and survey state still depend on the inputs, so record peak process RSS during the six-hour check.
 
 ```sh
 cargo build --release --locked -p doppel-tape --bin intlbook_native
@@ -21,7 +21,10 @@ The instrumented previous implementation read the tape three times for the full 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Python reference | 518.11 s | 256.73 s | 774.84 s | 763.05 s | 203.5 MiB |
 | Earlier Rust adapter | 369.62 s | 205.14 s | 574.76 s | 588.90 s | 196.4 MiB |
-| Packed Rust path | 38.57 s | 24.21 s | 62.78 s | 62.02 s | 735.1 MiB |
+| Original packed Rust path | 38.57 s | 24.21 s | 62.78 s | 62.02 s | 735.1 MiB |
+| Bounded packed Rust path | 43.71 s | 23.86 s | 67.57 s | 65.28 s | 188.2 MiB |
+
+The bounded path retains an 11.47× wall-time speedup over Python. It trades the retained in-memory event stream for compressed scratch space that grows with replay duration. Build `intlbook_native` from the same revision as the Python matcher for the six-hour gate.
 
 All six files matched byte-for-byte, including the training inputs to `rulefit`. The ordered raw replay matched 5,861,182 events with SHA-256 `db2d75d0c110ae1fba4b8f0003c16152f824a5e21995a5b0c94600fc48697006`.
 

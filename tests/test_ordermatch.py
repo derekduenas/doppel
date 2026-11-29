@@ -511,7 +511,10 @@ def test_native_packed_attribution_preserves_follow_completion_and_eof_order(tmp
     import subprocess
     import sys
     from array import array
+    from io import BytesIO
     from pathlib import Path
+
+    import zstandard
 
     from doppel.lab import ordermatch_native
     from doppel.lab.intlbook import PackedReplay
@@ -529,9 +532,10 @@ def test_native_packed_attribution_preserves_follow_completion_and_eof_order(tmp
                    check=True)
     native = ordermatch_native._library(str(tmp_path))
 
-    packed = PackedReplay.__new__(PackedReplay)
-    packed.labels = ["A", "B", "C", "market"]
-    packed.label_ids = {label: i for i, label in enumerate(packed.labels)}
+    class SmallBlocks(PackedReplay):
+        BLOCK_ROWS = 3
+        CACHE_BLOCKS = 2
+
     depth = [
         (0, 0.40, 10, 0.0, 10.0),  # known own/other
         (0, 0.50, 20, 0.0, 10.0),  # resolves first
@@ -544,9 +548,17 @@ def test_native_packed_attribution_preserves_follow_completion_and_eof_order(tmp
         (1, 0.38, 45, 0.0, 10.0),  # two spans contain the placement
         (2, 0.43, 46, 0.0, 10.0),  # control
     ]
-    packed.blob = b"".join(packed.RECORD.pack(0, 0, 0, 0, token, 3, 0, MS + ms,
-                                               (MS + i) * 1_000_000, price, old, new)
-                           for i, (token, price, ms, old, new) in enumerate(depth))
+    records = [PackedReplay.RECORD.pack(0, 0, 0, 0, token, 3, 0, MS + ms,
+                                        (MS + (3000 if i == 2 else i)) * 1_000_000, price, old, new)
+               for i, (token, price, ms, old, new) in enumerate(depth)]
+    spool = BytesIO()
+    for start in range(0, len(records), SmallBlocks.BLOCK_ROWS):
+        data = zstandard.compress(b"".join(records[start:start + SmallBlocks.BLOCK_ROWS]))
+        spool.write(len(data).to_bytes(4, "little") + data)
+    footer = orjson.dumps([0, {}, {}, {}, ["A", "B", "C", "market"], len(records)])
+    spool.write(footer + len(footer).to_bytes(8, "little") + PackedReplay.MAGIC)
+    packed = SmallBlocks(spool, BytesIO())
+    assert [i for _, _, slices in packed.sliced_blocks(T0, 1) for i in slices] == [0, 0] + [3] * 8
     tape = _SlicedTape(1)
     tape.spans = {"A": [[MS, MS + 100]], "B": [[MS, MS + 80], [MS + 37, MS + 86]],
                   "C": [[MS, MS + 98]]}
@@ -564,3 +576,4 @@ def test_native_packed_attribution_preserves_follow_completion_and_eof_order(tmp
         assert [row["price"] for wi, _, row in rows if wi == 1] == [0.50, 0.42, 0.38, 0.41, 0.50]
         assert rows[0][2]["prints_near"] == 1
     assert output[0] == output[1]
+    assert len(packed.cache) == SmallBlocks.CACHE_BLOCKS < packed.nblocks

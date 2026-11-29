@@ -29,8 +29,9 @@ already applied, so a twin adapter can drive ``IntlBook.feed`` live without look
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 import os
@@ -398,41 +399,86 @@ def _native_replay(binary: Path, root: Path, stream: str, t_from: int, t_to: int
 
 
 class PackedReplay:
-    """One strict native tape scan, with compact retained events for dependent passes."""
+    """A single native replay with a bounded cache over a compressed disk spool."""
 
     RECORD = struct.Struct("<BBBBIIIqqddd")
+    BLOCK_ROWS = 65_536
+    CACHE_BLOCKS = 12
+    MAGIC = b"DPL3BOOK"
+    DTYPE = [
+        ("kind", "u1"), ("side", "u1"), ("src", "u1"), ("pad", "u1"),
+        ("asset", "<u4"), ("market", "<u4"), ("aux", "<u4"),
+        ("venue", "<i8"), ("receipt", "<i8"), ("price", "<f8"), ("old", "<f8"), ("new", "<f8"),
+    ]
 
-    def __init__(self, binary: Path, root: Path, stream: str, start: int, end: int,
-                 tokens: set[str], sizes: list[float], abs_tol: float, rel_tol: float) -> None:
-        import numpy as np
+    @classmethod
+    @contextmanager
+    def open(cls, binary: Path, root: Path, stream: str, start: int, end: int,
+             tokens: set[str], sizes: list[float], abs_tol: float, rel_tol: float):
+        with tempfile.TemporaryFile() as spool, tempfile.TemporaryFile() as offsets:
+            subprocess.run([str(binary), str(root), stream, str(start), str(end), "--packed"],
+                           input=orjson.dumps({"tokens": sorted(tokens), "sizes": sizes,
+                                               "abs_tol": abs_tol, "rel_tol": rel_tol}),
+                           stdout=spool, check=True)
+            yield cls(spool, offsets)
 
-        # Give communicate only one pipe so it can read stdout directly rather
-        # than accumulating and joining a second copy of the event stream.
-        with tempfile.TemporaryFile() as config:
-            config.write(orjson.dumps({"tokens": sorted(tokens), "sizes": sizes,
-                                       "abs_tol": abs_tol, "rel_tol": rel_tol}))
-            config.seek(0)
-            raw = subprocess.run([str(binary), str(root), stream, str(start), str(end), "--packed"],
-                                 stdin=config, stdout=subprocess.PIPE, check=True).stdout
-        if not raw.endswith(b"DPL2BOOK") or len(raw) < 16:
+    def __init__(self, spool, offsets) -> None:
+        import zstandard
+
+        self.spool = spool
+        self.offsets = offsets
+        self.cache: OrderedDict[int, bytes] = OrderedDict()
+        self.decompressor = zstandard.ZstdDecompressor()
+        end = spool.seek(0, 2)
+        if end < 16:
             raise ValueError("native packed replay has no valid footer")
-        size = int.from_bytes(raw[-16:-8], "little")
-        end_of_rows = len(raw) - size - 16
-        if end_of_rows < 0 or end_of_rows % self.RECORD.size:
-            raise ValueError("native packed replay returned invalid record boundaries")
-        self.dropped, self.clock_counts, self.spans, self.market_of, self.labels = orjson.loads(raw[end_of_rows:-16])
-        self.blob = raw
-        self._row_bytes = end_of_rows
-        self.rows = np.frombuffer(self.blob, count=self.row_bytes // self.RECORD.size, dtype=[
-            ("kind", "u1"), ("side", "u1"), ("src", "u1"), ("pad", "u1"),
-            ("asset", "<u4"), ("market", "<u4"), ("aux", "<u4"),
-            ("venue", "<i8"), ("receipt", "<i8"), ("price", "<f8"), ("old", "<f8"), ("new", "<f8"),
-        ])
+        spool.seek(end - 16)
+        size = int.from_bytes(spool.read(8), "little")
+        if spool.read(8) != self.MAGIC or size > end - 16:
+            raise ValueError("native packed replay has no valid footer")
+        block_end = end - 16 - size
+        spool.seek(block_end)
+        self.dropped, self.clock_counts, self.spans, self.market_of, self.labels, self.records = orjson.loads(spool.read(size))
         self.label_ids = {label: number for number, label in enumerate(self.labels)}
+        self.nblocks = -(-self.records // self.BLOCK_ROWS)
+        pos = 0
+        for _ in range(self.nblocks):
+            if pos + 4 > block_end:
+                raise ValueError("incomplete native packed block header")
+            spool.seek(pos)
+            length = self._block_length()
+            offsets.write(struct.pack("<Q", pos))
+            pos += 4 + length
+        if pos != block_end:
+            raise ValueError("native packed block count or length mismatch")
 
-    @property
-    def row_bytes(self) -> int:
-        return getattr(self, "_row_bytes", len(self.blob))
+    def _block_length(self) -> int:
+        length = int.from_bytes(self.spool.read(4), "little")
+        if not 0 < length <= 2 * self.BLOCK_ROWS * self.RECORD.size:
+            raise ValueError("invalid native packed block length")
+        return length
+
+    def block(self, index: int) -> bytes:
+        if index in self.cache:
+            self.cache.move_to_end(index)
+            return self.cache[index]
+        if not 0 <= index < self.nblocks:
+            raise IndexError(index)
+        self.offsets.seek(index * 8)
+        self.spool.seek(int.from_bytes(self.offsets.read(8), "little"))
+        size = self._block_length()
+        expected = min(self.BLOCK_ROWS, self.records - index * self.BLOCK_ROWS) * self.RECORD.size
+        data = self.decompressor.decompress(self.spool.read(size), max_output_size=expected)
+        if len(data) != expected:
+            raise ValueError("native packed block row count mismatch")
+        if len(self.cache) == self.CACHE_BLOCKS:
+            self.cache.popitem(last=False)
+        self.cache[index] = data
+        return data
+
+    def blocks(self) -> Iterator[bytes]:
+        for index in range(self.nblocks):
+            yield self.block(index)
 
     def unpack(self, fields) -> Item:
         kind, side, source, _, asset, market, aux, venue, tw, price, old, new = fields
@@ -444,23 +490,32 @@ class PackedReplay:
         return LevelEvent(venue, tw, self.labels[asset], price, direction, old, new,
                           ("price_change", "book")[source], self.labels[market])
 
+    def event(self, index: int) -> Item:
+        block, offset = divmod(index, self.BLOCK_ROWS)
+        return self.unpack(self.RECORD.unpack_from(self.block(block), offset * self.RECORD.size))
+
     def events(self) -> Iterator[LevelEvent | Print]:
-        for fields in self.RECORD.iter_unpack(memoryview(self.blob)[:self.row_bytes]):
-            if fields[0] != 2:
-                yield self.unpack(fields)  # type: ignore[misc]
+        for block in self.blocks():
+            for fields in self.RECORD.iter_unpack(block):
+                if fields[0] != 2:
+                    yield self.unpack(fields)  # type: ignore[misc]
 
-    def slices(self, start: int, seconds: int):
+    def sliced_blocks(self, start: int, seconds: int):
         import numpy as np
 
-        rows = self.rows
-        receive = np.where(rows["kind"] != 2, rows["receipt"], start * NS)
-        high = np.maximum.accumulate(receive)
-        return (high // NS - start) // seconds
+        high = start * NS
+        for block in self.blocks():
+            rows = np.frombuffer(block, dtype=self.DTYPE)
+            receive = np.where(rows["kind"] != 2, rows["receipt"], high)
+            receive[0] = max(receive[0], high)
+            np.maximum.accumulate(receive, out=receive)
+            high = int(receive[-1])
+            yield block, rows, (receive // NS - start) // seconds
 
-    def level_keys(self):
+    @staticmethod
+    def level_keys(rows):
         import numpy as np
 
-        rows = self.rows
         ticks = np.rint(rows["price"] * 10_000).astype("uint64")
         return (rows["asset"].astype("uint64") << 16) | (ticks << 1) | rows["side"]
 
@@ -469,10 +524,10 @@ class PackedReplay:
 
         keys = [(self.label_ids[asset] << 16) | (round(price * 10_000) << 1) | int(side == "SELL")
                 for asset, price, side in wanted if asset in self.label_ids]
-        selected = np.flatnonzero((self.rows["kind"] == 0) & np.isin(self.level_keys(), keys))
-        slices = self.slices(start, seconds)
-        for offset in selected:
-            yield int(slices[offset]), self.unpack(self.RECORD.unpack_from(self.blob, int(offset) * self.RECORD.size))
+        for block, rows, slices in self.sliced_blocks(start, seconds):
+            selected = np.flatnonzero((rows["kind"] == 0) & np.isin(self.level_keys(rows), keys))
+            for offset in selected:
+                yield int(slices[offset]), self.unpack(self.RECORD.unpack_from(block, int(offset) * self.RECORD.size))
 
 
 def replay(root: Path, stream: str, t_from: int, t_to: int, book: IntlBook, *, strict: bool = False,

@@ -690,7 +690,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         [mode] if mode == "--packed" => {
             let filter = serde_json::from_reader(io::stdin().lock())?;
-            let mut out = intlbook_packed::Packed::new(writer, filter);
+            let mut out = intlbook_packed::Packed::new(writer, filter)?;
             run(Path::new(root), stream, from, to, &mut out)?;
         }
         _ => return Err("unknown intlbook_native option".into()),

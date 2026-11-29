@@ -175,7 +175,7 @@ def greedy(native, pairs):
 
 
 def packed_depth(packed: PackedReplay, index: int) -> LevelEvent:
-    obj = packed.unpack(packed.RECORD.unpack_from(packed.blob, index * packed.RECORD.size))
+    obj = packed.event(index)
     if not isinstance(obj, LevelEvent):
         raise ValueError("native attribution did not identify a depth record")
     return obj
@@ -201,10 +201,6 @@ def attribute(native, packed: PackedReplay, wallets, spans, p, consume) -> None:
     config = _AttrConfig(len(wallets), sizes, len(sizes), active, len(active), known, len(known),
                          clock_spans, len(clock_spans), p.size_tol, p.size_tol_rel)
     bytes_per_record = packed.RECORD.size
-    if packed.row_bytes % bytes_per_record:
-        raise ValueError("incomplete native CLOB event record")
-    pointer = c.cast(c.c_char_p(packed.blob), c.c_void_p).value
-    assert pointer is not None
     state = native.om_attribute_new(c.byref(config))
 
     def drain(count):
@@ -214,12 +210,11 @@ def attribute(native, packed: PackedReplay, wallets, spans, p, consume) -> None:
             consume(row.offset, row.level_index, row.end, row.wallet, row.size_index, row.reason)
 
     try:
-        records = packed.row_bytes // bytes_per_record
-        block = 65_536
-        for offset in range(0, records, block):
-            count = native.om_attribute_feed(state, pointer + offset * bytes_per_record,
-                                             min(block, records - offset), offset)
-            drain(count)
+        offset = 0
+        for block in packed.blocks():
+            size = len(block) // bytes_per_record
+            drain(native.om_attribute_feed(state, c.c_char_p(block), size, offset))
+            offset += size
         drain(native.om_attribute_finish(state))
         for wi, (_, sizes, _, _, per, _) in enumerate(wallets):
             counts = native.om_attribute_counts(state, wi)

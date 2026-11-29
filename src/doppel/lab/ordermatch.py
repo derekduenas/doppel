@@ -74,6 +74,7 @@ import os
 import sys
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1037,36 +1038,40 @@ def _packed_survey(packed: PackedReplay, t_from: int, t_to: int, slice_s: int,
                    txs: set[str]) -> _SlicedTape:
     """Summarize the compact native scan without rebuilding its depth event objects."""
     tape = _SlicedTape(-(-(t_to - t_from) // slice_s))
-    rows = packed.rows
-    depth = rows["kind"] == 0
-    tape.level_keys = len(np.unique(packed.level_keys()[depth]))
+    keys: set[int] = set()
     labels = packed.labels
-    slices = packed.slices(t_from, slice_s)
-    boundaries = slices.searchsorted(np.arange(len(tape.vmin) + 1))
-    for minimum, maximum, start, end in zip(tape.vmin, tape.vmax, boundaries[:-1], boundaries[1:], strict=True):
-        levels = rows[start:end]
-        selected = depth[start:end]
-        assets, indices = np.unique(levels["asset"][selected], return_inverse=True)
-        stamps = levels["venue"][selected]
-        lo = np.full(len(assets), np.iinfo("int64").max, dtype="int64")
-        hi = np.full(len(assets), np.iinfo("int64").min, dtype="int64")
-        np.minimum.at(lo, indices, stamps)
-        np.maximum.at(hi, indices, stamps)
-        for asset, first, last in zip(assets, lo, hi, strict=True):
-            name = labels[int(asset)]
-            minimum[name] = int(first)
-            maximum[name] = int(last)
-    for off in np.flatnonzero(rows["kind"] != 0):
-        ev = packed.unpack(packed.RECORD.unpack_from(packed.blob, int(off) * packed.RECORD.size))
-        if isinstance(ev, Print):
-            tape.n_prints += 1
-            vs, ss = tape.level_prints.setdefault((ev.asset, ev.price), (array("q"), array("d")))
-            vs.append(ev.venue_ms)
-            ss.append(ev.size)
-            if ev.tx and ev.tx in txs:
-                tape.prints_tx[ev.tx].append(ev)
-        elif isinstance(ev, Reset):
-            tape.counts[f"reset:{ev.why}"] += 1
+    for block, rows, slices in packed.sliced_blocks(t_from, slice_s):
+        depth = rows["kind"] == 0
+        keys.update(np.unique(packed.level_keys(rows)[depth]).tolist())
+        first, stop = int(slices[0]), min(len(tape.vmin), int(slices[-1]) + 1)
+        boundaries = slices.searchsorted(np.arange(first, stop + 1))
+        for index, start, end in zip(range(first, stop), boundaries[:-1], boundaries[1:], strict=True):
+            levels = rows[start:end]
+            selected = depth[start:end]
+            assets, indices = np.unique(levels["asset"][selected], return_inverse=True)
+            stamps = levels["venue"][selected]
+            lo = np.full(len(assets), np.iinfo("int64").max, dtype="int64")
+            hi = np.full(len(assets), np.iinfo("int64").min, dtype="int64")
+            np.minimum.at(lo, indices, stamps)
+            np.maximum.at(hi, indices, stamps)
+            minimum, maximum = tape.vmin[index], tape.vmax[index]
+            for asset, first_ms, last_ms in zip(assets, lo, hi, strict=True):
+                name = labels[int(asset)]
+                first_ms, last_ms = int(first_ms), int(last_ms)
+                minimum[name] = min(minimum.get(name, first_ms), first_ms)
+                maximum[name] = max(maximum.get(name, last_ms), last_ms)
+        for off in np.flatnonzero(~depth):
+            ev = packed.unpack(packed.RECORD.unpack_from(block, int(off) * packed.RECORD.size))
+            if isinstance(ev, Print):
+                tape.n_prints += 1
+                vs, ss = tape.level_prints.setdefault((ev.asset, ev.price), (array("q"), array("d")))
+                vs.append(ev.venue_ms)
+                ss.append(ev.size)
+                if ev.tx and ev.tx in txs:
+                    tape.prints_tx[ev.tx].append(ev)
+            elif isinstance(ev, Reset):
+                tape.counts[f"reset:{ev.why}"] += 1
+    tape.level_keys = len(keys)
     tape.counts["price_change_unknown_state"] += packed.dropped
     tape.counts.update(packed.clock_counts)
     tape.spans.update(packed.spans)
@@ -1419,37 +1424,38 @@ def run_sliced(root: Path, orders_path: Path, t_from: int, t_to: int, wallets: l
         return _kept(batches, tokens, fp_sizes, p, set(), Counter())
 
     txs = {tx for o in orders for tx in o.fills}
-    packed = None
-    engine = os.environ.get("DOPPEL_ENGINE", "legacy")
-    if engine == "rust":
+    source = nullcontext(None)
+    if os.environ.get("DOPPEL_ENGINE") == "rust":
         directory = os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR")
         if not directory or book_cache is not None:
             raise ValueError("packed Rust matching requires DOPPEL_RUST_BOOKMATCH_DIR and raw tape")
-        packed = PackedReplay(Path(directory).resolve() / "intlbook_native", root, streams[0],
-                              t_from, t_to, tokens, fp_sizes, p.size_tol, p.size_tol_rel)
-        tape = _packed_survey(packed, t_from, t_to, slice_s, txs)
-    else:
-        tape = _survey(root, streams[0], t_from, t_to, tokens, fp_sizes, p, txs, slice_s, book_cache=book_cache)
-    if not orders_path.is_dir() or (orders_path / STATE_DIR).is_dir():
-        tape.allocations = load_allocations(orders_path, {tx for o in orders for tx in o.fills})
-    prints = {o.order_id: _fill_prints(o, tape) for o in orders}
-    positioned = packed.match_events({o.key for o in orders}, t_from, slice_s) if packed is not None else None
-    rows, candidates, placebo = _match_sliced(orders, tape, p, prints, events(), _slicer(t_from, slice_s),
-                                             positioned=positioned)
-    placed = {r["order_id"]: ((r["token_id"], r["price"], r["side"]), r["placed_venue_ms"])
-              for r in rows if qualified_placement(r)}
-    fp_wallets = [w for w in chosen if fps[w]]
-    quotes: list[tuple[int, tuple, dict]] = []
-    fp_docs = {}
-    if fp_wallets:
-        emit = ((lambda wi, pos, row: quote_sink(row)) if quote_sink else
-                (lambda wi, pos, row: quotes.append((wi, pos, row))))
-        docs = _attribute_sliced([(w, fps[w], active.get(w, set())) for w in fp_wallets], orders, placed, tape, p,
-                                 packed.events() if packed is not None else events(), emit, packed=packed)
-        fp_docs = dict(zip(fp_wallets, docs))
-    doc = _report(orders, by_maker, chosen, stats, tape, p, t_from, t_to, streams, prints, rows, candidates,
-                  placebo, fp_docs, tape.level_keys, tape.n_prints)
-    return doc, rows, [row for _, _, row in sorted(quotes, key=lambda q: (q[0], q[1]))]
+        source = PackedReplay.open(Path(directory).resolve() / "intlbook_native", root, streams[0],
+                                   t_from, t_to, tokens, fp_sizes, p.size_tol, p.size_tol_rel)
+    with source as packed:
+        if packed is not None:
+            tape = _packed_survey(packed, t_from, t_to, slice_s, txs)
+        else:
+            tape = _survey(root, streams[0], t_from, t_to, tokens, fp_sizes, p, txs, slice_s, book_cache=book_cache)
+        if not orders_path.is_dir() or (orders_path / STATE_DIR).is_dir():
+            tape.allocations = load_allocations(orders_path, {tx for o in orders for tx in o.fills})
+        prints = {o.order_id: _fill_prints(o, tape) for o in orders}
+        positioned = packed.match_events({o.key for o in orders}, t_from, slice_s) if packed is not None else None
+        rows, candidates, placebo = _match_sliced(orders, tape, p, prints, events(), _slicer(t_from, slice_s),
+                                                 positioned=positioned)
+        placed = {r["order_id"]: ((r["token_id"], r["price"], r["side"]), r["placed_venue_ms"])
+                  for r in rows if qualified_placement(r)}
+        fp_wallets = [w for w in chosen if fps[w]]
+        quotes: list[tuple[int, tuple, dict]] = []
+        fp_docs = {}
+        if fp_wallets:
+            emit = ((lambda wi, pos, row: quote_sink(row)) if quote_sink else
+                    (lambda wi, pos, row: quotes.append((wi, pos, row))))
+            docs = _attribute_sliced([(w, fps[w], active.get(w, set())) for w in fp_wallets], orders, placed, tape, p,
+                                     packed.events() if packed is not None else events(), emit, packed=packed)
+            fp_docs = dict(zip(fp_wallets, docs))
+        doc = _report(orders, by_maker, chosen, stats, tape, p, t_from, t_to, streams, prints, rows, candidates,
+                      placebo, fp_docs, tape.level_keys, tape.n_prints)
+        return doc, rows, [row for _, _, row in sorted(quotes, key=lambda q: (q[0], q[1]))]
 
 
 def card(doc: dict) -> str:
