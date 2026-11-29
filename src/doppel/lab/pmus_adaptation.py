@@ -28,7 +28,7 @@ from ..twin.features import Features, WindowRef
 from ..twin.tape import WindowTape
 from ..twin.verdict import block_bootstrap_ci
 from .markout import TIERS
-from .shadow_trial_ledger import read_plan
+from .shadow_trial_ledger import LEDGER_SCHEMA, read_plan
 from .xvenue import API_COEF, pmus_fee
 
 if TYPE_CHECKING:
@@ -335,7 +335,8 @@ def holdout_binding(approved, approval_sha, replay, trust, simulation_sha) -> di
 
     evaluation = replay["verdict"]["evaluation"]
     files = approved["files"]
-    if (not _hex(approval_sha) or evaluation.get("pmus_action_policy") != FIT_SCHEMA
+    if (not _hex(approval_sha) or approved.get("trial_ledger_schema") != LEDGER_SCHEMA
+            or evaluation.get("pmus_action_policy") != FIT_SCHEMA
             or not _hex(evaluation.get("pmus_adaptation_freeze_sha256"))
             or not _hex(evaluation.get("pmus_observations_sha256"))
             or not _hex(evaluation.get("pmus_replay_started_sha256"))

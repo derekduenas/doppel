@@ -655,7 +655,10 @@ def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_di
         from ..lab.pmus_adaptation import _evaluator_v2
 
         _require(adapted, "REJECT_NONCANONICAL_REPLAY", "the evaluator v2 admission path requires an adapted genome")
-        binding = _evaluator_v2()
+        try:
+            binding = _evaluator_v2()
+        except (OSError, ValueError) as exc:
+            raise AdmissionRejected("REJECT_NONCANONICAL_REPLAY", "the installed evaluator v2 is unavailable") from exc
     else:
         _require(not adapted, "REJECT_NONCANONICAL_REPLAY", "PM US adaptation requires the v2 admission path")
     approved, approval_hash, evidence, start_ns, scenarios, measured, stats = _verify_shadow(
