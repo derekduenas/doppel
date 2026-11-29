@@ -17,10 +17,13 @@ from ..strategy.registry import protocol_matches
 from ..strategy.shadow_admission import (
     AdmissionTrust, _canon, _hex, _json, _read, _sha, _verify_shadow, _window_key,
 )
-from ..strategy.shadow_probability import FEATURES, MAX_BYTES, SCHEMA, load_probability
+from ..strategy.shadow_probability import FEATURES, MAX_BYTES, SCHEMA, parse_probability
 from ..tape.segment import atomic_write, sync_directory
 from ..tape.universe import HORIZONS, pmus_slug
+from ..twin.engine import SimConfig
 from ..twin.evaluate import VERDICT_OPTIONS
+from ..twin.features import Features, WindowRef
+from ..twin.tape import WindowTape
 from ..twin.verdict import block_bootstrap_ci
 from .markout import TIERS
 from .shadow_trial_ledger import read_plan
@@ -149,6 +152,29 @@ class Sample:
         return self.start_s + HORIZONS[self.horizon]
 
 
+def observe_pmus_window(genome: Genome, tape: WindowTape, ref: WindowRef, cfg: SimConfig, *,
+                        offset_s: int, settlement_received_ns: int, outcome: int) -> Sample | None:
+    """Use the same strictly prior book and reference cutoff as live Shadow probability."""
+    from ..paper.watchdog import _book_at
+
+    stream = STREAMS.get(tape.horizon)
+    when = (tape.start + offset_s) * NS
+    if (stream is None or tape.asset not in genome.universe.assets or tape.horizon not in genome.universe.horizons
+            or (ref.asset, ref.start, ref.end) != (tape.asset, tape.start, tape.end)
+            or offset_s <= 0 or tape.source != "ws" or tape.stream != stream
+            or tape.slug != pmus_slug(tape.asset, tape.horizon, tape.start) or when >= tape.end * NS
+            or tape.end != tape.start + HORIZONS[tape.horizon] or settlement_received_ns < tape.end * NS):
+        return None
+    book = _book_at(sorted(tape.books, key=lambda b: b.tw), sorted(tape.gaps), when, strict=True)
+    if book is None or book.mid is None:
+        return None
+    features = Features(genome, ref, cfg.feature_config()).at(when // NS - 1, book, 0.0)
+    public = {name: value for name, value in features.items() if name in FEATURES and math.isfinite(value)}
+    public["mid_up_c"] = 100 * book.mid
+    return Sample(tape.asset, tape.horizon, tape.start, when, book.tw, when - NS,
+                  settlement_received_ns, stream, public, outcome)
+
+
 def _panel(rows: Iterable[Sample], *, period, genome, offset_s, features, holdout):
     rows = sorted(rows, key=lambda row: row.start_s)
     previous = period[0]
@@ -246,10 +272,14 @@ def _read_freeze(path, public_key):
         dev_range, holdout_range = doc["dev_range"], doc["holdout_range"]
         _interval(dev_range)
         _interval(holdout_range)
-        model = load_probability(path / "probability.json", doc["probability_sha256"], genome,
-                                 before_ns=holdout_range[0] * NS)
-        if _json(_read(path / "probability.json", MAX_BYTES))["fit_end_ns"] != dev_range[1] * NS:
+        model_raw = _read(path / "probability.json", MAX_BYTES)
+        model_sha = _sha(model_raw)
+        if model_sha != doc["probability_sha256"]:
+            raise ValueError("probability model SHA-256 mismatch")
+        model_doc = _json(model_raw)
+        if model_doc["fit_end_ns"] != dev_range[1] * NS:
             raise ValueError("fitting receipt does not match the sealed development interval")
+        model = parse_probability(model_doc, model_sha, genome, before_ns=holdout_range[0] * NS)
         return genome, model, doc, _sha(raw)
     except (InvalidSignature, OSError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("missing, unsigned or hash-mismatched PM US freeze") from exc

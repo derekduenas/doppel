@@ -167,3 +167,25 @@ def test_adapted_genome_cannot_use_v1_admission(tmp_path, sealed):
     with pytest.raises(AdmissionRejected, match="requires the v2 admission path"):
         admit_shadow(genome, tmp_path / "v1-bundle", trust, tmp_path / "receipts", simulation_sha256="0" * 64)
     assert not (tmp_path / "receipts").exists()
+
+
+def test_holdout_observer_ignores_book_at_decision_and_later(sealed):
+    from doppel.twin.engine import SimConfig
+    from doppel.twin.features import WindowRef
+    from doppel.twin.tape import Book, WindowTape
+
+    start, end = HOLDOUT[0], HOLDOUT[0] + 300
+    when = (start + 5) * NS
+    tape = WindowTape(pmus_slug("btc", "5m", start), "btc", "5m", start, end,
+                      source="ws", stream="pmus_ws_5m",
+                      books=[Book(when + 1, ((0.65, 2),), ((0.75, 2),)),
+                             Book(when, ((0.55, 2),), ((0.65, 2),)),
+                             Book(when - 1, ((0.45, 2),), ((0.55, 2),))])
+    ref = WindowRef("btc", start, end, None, None)
+    def observe():
+        return pmus.observe_pmus_window(sealed[3], tape, ref, SimConfig(), offset_s=5,
+                                        settlement_received_ns=end * NS + 1, outcome=1)
+    row = observe()
+    assert (row.features["mid_up_c"], row.book_received_ns, row.reference_cutoff_ns) == (50.0, when - 1, when - NS)
+    tape.gaps = [when - 1]
+    assert observe() is None

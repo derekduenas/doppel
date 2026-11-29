@@ -5,6 +5,7 @@ This branch implements the preregistration at `ce0a3a6:evidence/prereg/2026-11-2
 - `adapt_genome` and `project_action` apply the fixed contract map, passive-direction tick, lot and minimum, received latency bound and `xvenue.pmus_fee` schedules. Obtain `VenueTerms` from operator-verified venue metadata and passing Layer 5 and Layer 5b receipts. The signed executable commits the three receipt digests and the bound. A missing contract yields no action.
 - `freeze_candidate` accepts Intl development rows only. It writes canonical `genome.json`, `probability.json`, `fit.json` and a detached Ed25519 `fit.sig`, using the shadow-bundle key. The signed manifest binds both exact artifact hashes, the intervals and the adapted genome ID.
 - `validate_holdout` verifies the freeze against the separately configured operator key, checks the preregistered trial identity and durably marks the attempt before invoking the holdout reader. Use one durable operator-owned journal for the run. A failed or interrupted attempt remains consumed. A successful result requires the exact signed window grid, the existing complete trial ledger and shadow gates, and a strictly positive lower bound on the per-window log-loss advantage. Validation issues no admission receipt. The existing v1 admission entry refuses these adapted genomes.
+- `observe_pmus_window` can build the holdout sample from a single evaluator window. It uses a strictly prior WS book, the same prior-second reference cutoff as paper Shadow, and a separate settlement receipt.
 
 ## Remaining production wiring
 
