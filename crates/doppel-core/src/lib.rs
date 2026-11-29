@@ -19,6 +19,7 @@ pub mod fair_spine;
 pub mod live_runtime;
 pub mod markout_ssm;
 pub mod oms;
+pub mod predatory;
 pub mod runner;
 pub mod toxicity;
 pub mod transport;
