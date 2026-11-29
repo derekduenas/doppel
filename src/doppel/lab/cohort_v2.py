@@ -12,7 +12,8 @@ Period A is every RTDS trade with receive time ``tw`` AND venue time strictly be
 ``frozen_tw``; the freeze is an hour boundary on closed hours (default: the end of the last complete
 hour). Period B (``tw >= frozen_tw``) is never read: RTDS and CLOB segments are opened only for
 hours before the freeze, every record and mark is re-checked against ``frozen_tw``, and a window's
-settlement is used only if ``end + 60 s <= freeze`` (flow's embargo).
+settlement is used only if ``end + 60 s <= freeze`` (flow's embargo) and its binary payout has a
+local receipt at or after close and strictly before the freeze.
 
 Fills: ``flow.iter_rtds`` (both sockets, union by multiplicity, earliest receive time). Volume rank
 is v1's metric: crypto-window notional sum(price * size) rounded to cents, among wallets with >= 5
@@ -57,6 +58,7 @@ expected number of wallets passing each floor under zero skill beside the observ
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import heapq
 import math
@@ -66,6 +68,7 @@ import statistics as st
 import sys
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -99,7 +102,7 @@ RULE = {
     "volume_metric": "crypto-window notional (price*size) on RTDS union, profit-blind (v1 metric; "
                      "flow.iter_rtds union, rounded to cents; ranked among wallets with >= 5 windows by (-usd, address))",
     "markout": "gross signed mid markout (cents/contract) at receive tw + h via lab.markout.marks; "
-               "settlement only when end + 60 s <= freeze; no fee subtraction",
+               "settlement only when end + 60 s <= freeze and end <= payout receive time < freeze; no fee subtraction",
     "horizons_s": list(HORIZONS),
     "unit": "window (event slug); c_w = sum(qty*markout), Q_w = sum(qty)",
     "winsorize": {"k": WINSOR_K, "sniper": "3 largest c_w -> 4th largest", "donor": "3 smallest c_w -> 4th smallest"},
@@ -163,20 +166,46 @@ def volume_ranks(table: dict[str, dict]) -> dict[str, int]:
     return {a: i + 1 for i, (a, _) in enumerate(ws)}
 
 
-def load_outcomes(path: Path) -> dict[str, int | None]:
-    """token -> 1/0 payout from a JSON {token: {outcome}} or the ledger's tokens.jsonl (TokenMap merge)."""
-    raw = Path(path).read_bytes()
+@dataclass(frozen=True)
+class OutcomeReceipt:
+    payout: int
+    received_ns: int
+
+
+def load_outcomes(raw: bytes, frozen_tw: int) -> dict[str, OutcomeReceipt]:
+    """Read payout receipts from token-keyed JSON or ledger-shaped JSONL.
+
+    Token-keyed entries require ``outcome`` and ``outcome_received_ns``. JSONL rows require
+    ``token``, ``status: resolved``, ``payout``, and ``outcome_received_ns``. The timestamp
+    is the local receipt of the payout in Unix nanoseconds. Untimestamped resolutions and
+    conflicting payouts are omitted. The token's listing and scheduled end do not attest
+    when the payout was first known.
+    """
     try:
         doc = orjson.loads(raw)
     except orjson.JSONDecodeError:
         doc = None
     if isinstance(doc, dict) and "token" not in doc:
-        return {str(k): (v or {}).get("outcome") for k, v in doc.items()}
-    from .ledger import TokenMap
-    out: dict[str, int | None] = {}
-    for tok, info in TokenMap(Path(path)).m.items():
-        pay = info.get("payout") if info.get("status") == "resolved" else None
-        out[str(tok)] = int(pay) if pay in (0, 1, 0.0, 1.0) else None
+        rows = ((tok, v.get("outcome"), v.get("outcome_received_ns"))
+                for tok, v in doc.items() if isinstance(v, dict))
+    else:
+        ledger = (orjson.loads(line) for line in raw.splitlines() if line.strip())
+        rows = ((v.get("token"), v.get("payout"), v.get("outcome_received_ns"))
+                for v in ledger if isinstance(v, dict) and v.get("status") == "resolved")
+    out: dict[str, OutcomeReceipt] = {}
+    conflicts: set[str] = set()
+    for tok, pay, received in rows:
+        if (not isinstance(tok, str) or not tok or type(pay) not in (int, float)
+                or pay not in (0, 1) or type(received) is not int or not 0 < received < frozen_tw):
+            continue
+        if tok in conflicts:
+            continue
+        previous = out.get(tok)
+        if previous is not None and previous.payout != pay:
+            conflicts.add(tok)
+            del out[tok]
+        elif previous is None or received > previous.received_ns:
+            out[tok] = OutcomeReceipt(int(pay), received)
     return out
 
 
@@ -227,7 +256,7 @@ class BestQuotes:
 
 
 def stream_marks(root: Path, stream: str, t_from: int, freeze_s: int, fills: dict[str, list],
-                 outcomes: dict[str, int | None], *, book_cache: Path | None = None):
+                 outcomes: dict[str, OutcomeReceipt], *, book_cache: Path | None = None):
     """Streaming ``markout.intl_paths`` over [t_from, freeze): a token's ``MarketPath`` is built from the
     same replay and closed FINALIZE_LAG_S after max(window end, last fill + 60 s), then each of its
     fills is marked with ``markout.marks``. Yields (fill row, {horizon key: gross markout | None}).
@@ -246,7 +275,9 @@ def stream_marks(root: Path, stream: str, t_from: int, freeze_s: int, fills: dic
     def close(tok: str):
         rows = fills[tok]
         end = rows[0][4]
-        out = outcomes.get(tok) if end + EMBARGO_S <= freeze_s else None
+        receipt = outcomes.get(tok)
+        out = (receipt.payout if receipt is not None and end + EMBARGO_S <= freeze_s
+               and end * NS <= receipt.received_ns < frozen else None)
         p = paths.pop(tok, None) or MarketPath(key=tok, start=rows[0][3], end=end, outcome=None)
         p.end, p.outcome = end, out
         p.valid_until = min(last_frame.pop(tok, -1), frozen - 1)
@@ -465,7 +496,10 @@ def build(root: Path, tokens: Path, freeze_s: int, *, cohort_v1: Path | None = N
         slug = sys.intern(f.slug)
         starts[slug] = f.start
         by_stream[f"clob_{f.coin}_{f.hz}"][mf.key].append((mf, sys.intern(f.wallet), slug, f.start, f.end))
-    outcomes = load_outcomes(tokens)
+    with Path(tokens).open("rb") as outcome_file:
+        fcntl.flock(outcome_file, fcntl.LOCK_SH)
+        outcome_bytes = outcome_file.read()
+    outcomes = load_outcomes(outcome_bytes, freeze_s * NS)
     cells: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(lambda: [0.0] * (2 * len(HK))))
     clob_inputs: dict[str, str] = {}
     for stream in sorted(by_stream):
@@ -506,7 +540,7 @@ def build(root: Path, tokens: Path, freeze_s: int, *, cohort_v1: Path | None = N
                       else "control" if a in sel["controls"] else None)
     stats_doc = {"schema": SCHEMA + "/stats", "frozen_tw": freeze_s * NS, "wallets": stats}
 
-    inputs: dict = {"rtds": rtds_inputs, "clob": clob_inputs, "tokens": _sha(tokens)}
+    inputs: dict = {"rtds": rtds_inputs, "clob": clob_inputs, "tokens": hashlib.sha256(outcome_bytes).hexdigest()}
     overlap = None
     if cohort_v1 is not None and Path(cohort_v1).is_file():
         v1 = orjson.loads(Path(cohort_v1).read_bytes())
@@ -554,7 +588,8 @@ def main(argv=None) -> int:
                                  description="Freeze the preregistered cohort v2 (sniper, donor, controls).")
     ap.add_argument("--data", type=Path, required=True, help="tape root")
     ap.add_argument("--book-cache", type=Path, help="verified lossless CLOB Parquet cache root")
-    ap.add_argument("--tokens", type=Path, required=True, help="token outcomes: tokens.jsonl or JSON {token: {outcome}}")
+    ap.add_argument("--tokens", type=Path, required=True,
+                    help="token JSON or JSONL, with outcome_received_ns required for settlement marks")
     ap.add_argument("--out", type=Path, required=True, help="output directory")
     ap.add_argument("--freeze-at", help="ISO hour boundary (UTC if no offset); default: end of the last complete hour")
     ap.add_argument("--cohort-v1", type=Path, help="v1 cohort for the overlap report (default DIR/cohort-v1.json)")

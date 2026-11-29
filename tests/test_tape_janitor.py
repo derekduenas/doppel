@@ -183,10 +183,16 @@ def test_policy_requires_fresh_audit_and_protects_days_and_corrupt_objects(tmp_p
     assert corrupt.exists()
 
 
-def test_archive_cutover_keeps_flat_only_hours_and_checks_immutable_manifest(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault", [None, "missing_local_receipt", "missing_receipt", "corrupt_receipt",
+                                  "corrupt_manifest", "corrupt_data"])
+def test_archive_cutover_keeps_flat_only_hours_and_checks_all_objects(tmp_path, monkeypatch, fault):
     root = tmp_path / "tape"
     flat = write_segment(root, "clob_btc_5m", "20261001", data=b"flat")
     active = write_segment(root, "clob_btc_5m", "20261002", data=b"immutable")
+    witness = root / "receipts/20261002/00.json"
+    witness.parent.mkdir(parents=True)
+    witness.write_bytes(cold.json_bytes({"day": "20261002", "hour": 0, "streams": {
+        "clob_btc_5m": {"bytes": len(b"immutable"), "sha256": cold.sha(b"immutable"), "crc_ok": True}}}))
     target, state = MemoryArchive(), tmp_path / "state"
     assert cold.offload(root, target, state, ["auto"], None, NOW)["archived"] == 2
     flat_key, active_key = [p.relative_to(root).as_posix() for p in (flat, active)]
@@ -199,12 +205,30 @@ def test_archive_cutover_keeps_flat_only_hours_and_checks_immutable_manifest(tmp
                  "remote_keys": {flat_key: flat_key, active_key: immutable}}}}
     audit_path = tmp_path / "audit.json"
     audit_path.write_text(json.dumps(audit))
+    checked = []
+    receipt_key = next(key for key in target.objects if key.startswith("receipts/"))
+    manifest_key = next(key for key in target.objects if key.startswith(f"checksums/{active_key}/"))
+    if fault == "missing_local_receipt":
+        witness.unlink()
+    elif fault == "missing_receipt":
+        del target.objects[receipt_key]
+    elif fault is not None:
+        key = {"corrupt_receipt": receipt_key, "corrupt_manifest": manifest_key, "corrupt_data": immutable}[fault]
+        target.objects[key] = b"x" * len(target.objects[key])
 
     def digest(_, cls, key, size):
+        checked.append(key)
+        if key not in target.objects:
+            raise ValueError("remote object missing")
         payload = target.objects[key]
         assert len(payload) == size
         return cold.sha(payload)
 
     monkeypatch.setattr(janitor.storage, "remote_digest", digest)
-    assert janitor.policy_prune(policy, audit_path, 0, now=NOW)["deleted"] == [f"tape/{active_key}"]
-    assert flat.exists() and not active.exists()
+    result = janitor.policy_prune(policy, audit_path, 0, now=NOW)
+    assert flat.exists()
+    if fault is None:
+        assert checked == [immutable, manifest_key, receipt_key]
+        assert result["deleted"] == [f"tape/{active_key}"] and not active.exists()
+    else:
+        assert result["issues"] and not result["deleted"] and active.exists()
