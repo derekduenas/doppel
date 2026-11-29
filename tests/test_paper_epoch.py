@@ -30,18 +30,45 @@ def test_shadow_monitor_matches_every_prefix_of_frozen_e_process():
         assert summary["e_n"] == (ref["pass"]["e"] if ref["n_blocks"] else None)
 
 
-def test_open_epoch_blocks_later_settlement_and_incomplete_epoch_never_shifts_blocks():
+def test_open_epoch_waits_for_earlier_settlements_and_skips_keep_block_boundaries():
     stat = ShadowEpochs(0, 300, 30 * NS, 100)
     stat._observe(300, 600, 90, None)
     assert stat.snapshot()["n_windows"] == 0
-    stat._observe(0, 300, 15, None)
+    stat._observe(0, 300, None, "incomplete_book_observation")
     assert stat.snapshot()["through_s"] == 600
-    stat._observe(600, 900, None, "unsettled_market")
-    stat._observe(900, 1200, 90, None)
-    assert stat.snapshot()["status"] == "UNMEASURED"
-    assert stat.snapshot()["reason"] == "unsettled_market"
-    assert stat.snapshot()["n_windows"] == 2
+    for i in range(2, 2 * BLOCK):
+        stat._observe(i * 300, (i + 1) * 300, 90, None)
+    summary = stat.snapshot()
+    assert summary["status"] == "MEASURED"
+    assert summary["n_windows"] == 2 * BLOCK - 1 and summary["n_unmeasured"] == 1
+    assert summary["e_n"] == e_processes([-100] + [90] * (2 * BLOCK - 1), 100)["pass"]["e"]
+
+
+def test_missingness_budget_suppresses_measurement_until_coverage_recovers():
+    stat = ShadowEpochs(0, 300, 30 * NS, 100)
+    for i in range(BLOCK):
+        reason = "unsettled_market" if i < 3 else None
+        stat._observe(i * 300, (i + 1) * 300, None if reason else 90, reason)
+    assert stat.snapshot()["reason"] == "missingness_budget_exceeded"
     assert stat.snapshot()["e_n"] is None
+    for i in range(BLOCK, 15):
+        stat._observe(i * 300, (i + 1) * 300, 90, None)
+    assert stat.snapshot()["unmeasured_share"] == .20
+    assert stat.snapshot()["e_n"] == 1.0
+
+
+@pytest.mark.parametrize("late,stale", [(1, 0), (0, 1)])
+def test_late_or_stale_window_is_recorded_as_unmeasured(late, stale):
+    from doppel.paper.inputs import LiveWindow, RefLive
+
+    w = LiveWindow("btc", "5m", S, _taker(), SimConfig(), RefLive())
+    w.late, w.sim.stale_book_s = late, stale
+    stat = ShadowEpochs(S, 300, 30 * NS, 100)
+    row = stat.settle(w, {"net_c": 15}, inactive=False)
+    assert row["epoch_observation"] == {"status": "UNMEASURED", "reason": "incomplete_book_observation"}
+    assert row["epoch_net_c"] is None
+    assert row["e_value"]["n_unmeasured"] == 1
+    assert stat.blocked is None
 
 
 def test_shadow_monitor_invalidates_a_loss_bound_violation():

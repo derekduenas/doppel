@@ -116,6 +116,25 @@ jobs:
           path: ${{ runner.temp }}/reports/pytest.xml
           if-no-files-found: ignore
 
+  python-full:
+    name: Python / full suite
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == 'main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install locked dependencies
+        run: uv sync --locked --python "$PYTHON_VERSION"
+      - name: Run full pytest suite in one process
+        run: uv run --no-sync pytest -q
+
   sprint-pods:
     name: Sprint pod / ${{ matrix.pod }}
     if: >-

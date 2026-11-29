@@ -149,6 +149,31 @@ def test_pbo_is_low_with_one_true_edge_among_noise():
     assert r["pbo"] < 0.05 and r["logit"]["quantiles"]["0.5"] > 2
 
 
+@pytest.mark.parametrize("jitter", [0, 1e-10])
+def test_pbo_scores_a_zero_variance_fold_at_zero_sharpe(jitter):
+    matrix = [[10 - jitter, 1], [10 + jitter, 2], [-1, 1], [-2, 2]]
+    with np.errstate(divide="raise", invalid="raise"):
+        assert P.pbo(matrix, s=2)["pbo"] == 0.0
+
+
+def test_canonical_statistics_retain_degenerate_planned_trials():
+    variance, _, stats = P.canonical_trial_statistics([STRONG, np.zeros_like(STRONG),
+                                                       np.full_like(STRONG, 2.0)])
+    sr = STRONG.mean() / STRONG.std(ddof=1)
+    assert variance == pytest.approx(np.var([sr, 0.0, 0.0], ddof=1))
+    assert stats[0]["bh_survives"] and stats[0]["trial_count"] == 3
+    sr_star = P.expected_max_sr(3, max(variance, 1 / (len(STRONG) - 1)))
+    for degenerate in stats[1:]:
+        assert degenerate["dsr"] == P.psr(0.0, sr_star, len(STRONG), 0.0, 3.0)
+        assert degenerate["bootstrap_p"] == degenerate["hac_p"] == degenerate["fdr_q"] == 1.0
+        assert degenerate["hac_t"] == 0.0 and not degenerate["bh_survives"]
+
+    invalid = STRONG.copy()
+    invalid[0] = np.nan
+    with pytest.raises(ValueError, match="lacks estimable return moments"):
+        P.canonical_trial_statistics([STRONG, invalid])
+
+
 def test_pbo_input_checks():
     with pytest.raises(ValueError, match="M >= 2"):
         P.pbo(np.zeros((100, 1)))
@@ -218,6 +243,35 @@ def test_trials_ledger_is_required_and_checked():
                     {"n_trials": 4, "trials": [{"id": "g1", "p_value": 0.001}, {"id": "w9", "p_value": 0.5}]})
     assert [m["id"] for m in rec["family"]["members"]] == ["candidate:a", "trial:w9", "led:h1"]
     assert rec["trials"]["padded_with_p1"] == 1
+
+
+def test_canonical_report_uses_same_family_for_candidate_and_adjustments(tmp_path):
+    docs = [twin_doc(STRONG, gid="edge", p=1.0), twin_doc(np.zeros_like(STRONG), gid="inactive")]
+    results = []
+    trials = []
+    for doc in docs:
+        gid = doc["genome"]["id"]
+        doc.update(schema="doppel.shadow-replay/v1", genome_id=gid)
+        doc["verdict"]["evaluation"] = {"range": doc["range"]}
+        path = tmp_path / f"{gid}.json"
+        path.write_bytes(orjson.dumps(doc))
+        results.append(str(path))
+        trials.append({"trial_id": f"trial-{gid}", "genome_id": gid, "returns_c": P.series(doc)})
+    trials_path = tmp_path / "trials.json"
+    trials_path.write_bytes(orjson.dumps({"schema": "doppel.shadow-trial-ledger/v1", "trials": trials}))
+    out = tmp_path / "out"
+    assert P.main(["--results", *results, "--trials", str(trials_path), "--out", str(out)]) == 0
+    report = orjson.loads((out / "promotion.json").read_bytes())
+    edge, inactive = report["candidates"]
+    edge_id = f"candidate:{results[0]}"
+    edge_p = edge["bootstrap"]["p_one_sided"]
+    assert 0 < edge_p < P.ALPHA / 2
+    assert edge["fdr"] == {"p": edge_p, "bh_q": 2 * edge_p, "bh_survives": True,
+                           "holm_p": 2 * edge_p, "holm_survives": True}
+    assert report["family"]["bh_survivors"] == report["family"]["holm_survivors"] == [edge_id]
+    assert report["family"]["members"][0] == {"id": edge_id, "p": edge_p,
+                                               "bh_q": 2 * edge_p, "holm_p": 2 * edge_p}
+    assert inactive["decision"] == "HOLD" and inactive["fdr"]["holm_p"] == 1.0
 
 
 def test_cli_refuses_without_trials_and_writes_a_record(tmp_path, capsys):

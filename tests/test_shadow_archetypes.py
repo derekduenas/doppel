@@ -21,15 +21,21 @@ def taker(trigger):
                    taker=(TakerRule(side="up", when=(Condition("edge_buy_up_c", ">", 1),), size=25),))
 
 
-@pytest.mark.parametrize("trigger", ("fair", "lead"))
-def test_taker_archetype_requires_registered_trigger_and_offshore(trigger):
+@pytest.mark.parametrize(("trigger", "offshore"), (("fair", False), ("lead", True)))
+def test_taker_archetype_requires_registered_trigger(trigger, offshore):
     g = taker(trigger)
     assert archetype(g) == f"taker_{trigger}"
-    assert requires_offshore(g)
+    assert requires_offshore(g) is offshore
     with pytest.raises(ValueError, match="contradicts"):
         archetype(replace(g, evidence={**g.evidence, "archetype": "maker"}))
     with pytest.raises(ValueError, match="contradicts"):
         archetype(replace(g, evidence={}))
+
+
+def test_fair_taker_needs_offshore_only_for_offshore_guards():
+    fair = taker("fair")
+    assert not requires_offshore(replace(fair, evidence={**fair.evidence, "cancel_guard_sources": ["brti"]}))
+    assert requires_offshore(replace(fair, evidence={**fair.evidence, "cancel_guard_sources": ["binance"]}))
 
 
 def test_makers_need_offshore_only_for_registered_guards():

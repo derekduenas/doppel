@@ -10,7 +10,8 @@ max(now - grace, min over streams of the newest tw read))``. A record that arriv
 Raw BRTI rows from PERELMAN are known at max(PERELMAN's receive stamp, the cycle clock that read them).
 
 CYCLE ORDER. tails -> PERELMAN rows -> kill switch (halt at the cycle's starting cursor + 1 ns, before
-any new decision) -> records -> new windows -> engines to ``W`` -> daily max-loss stop -> settlement.
+any new decision) -> records -> new windows -> engines to ``W`` with max-loss checks after
+each fill -> daily max-loss stop at ``W`` -> settlement.
 A cycle is COMMITTED (a ``cycle`` record with its starting cursor ``c0``, ``W``, the clock, the tail
 offsets that advanced and whether it newly applied the kill) when it wrote records, saw a late event,
 read PERELMAN rows, newly applied the kill, or reached the heartbeat. Other cycles are merged into
@@ -22,8 +23,8 @@ no window creation, settlement or halt.
 RISK. The genome's own limits (|inventory|, notional per window, daily-loss stand-down, open
 windows) are enforced inside the engine and the cross-window rules, exactly as in the twin. The
 runtime adds a kill switch (any of ``kill_files`` exists), a max-loss stop per UTC day over settled
-P&L plus the worst case of every open window INCLUDING its resting quotes filling, and a stale-book
-bound (no quoting against a WS book older than ``max_book_age_s``). A halt cancels every working
+P&L plus the worst case of every open window including its resting quotes, in-flight IOCs and fees,
+and a stale-book bound (no quoting against a WS book older than ``max_book_age_s``). A halt cancels every working
 quote and stops every decision; it is permanent for the journal (start a new journal to resume).
 
 RESTART. Every ``checkpoint_s`` of tape time a committed cycle also pickles the runtime state; the
@@ -56,7 +57,7 @@ import orjson
 
 from ..strategy.genome import Genome, from_dict, to_dict, validate
 from ..twin.cli import code_sha256
-from ..twin.engine import SimConfig
+from ..twin.engine import MIN_QTY, SimConfig, fee_usd
 from ..twin.flowfeat import uses_intl
 from ..twin.tape import NS, PRE_S
 from ..tape.universe import HORIZONS
@@ -200,7 +201,7 @@ class PaperRuntime:
         self.probabilities = ProbabilityLog(self.journal.dir)
         self.streams = tuple(f"pmus_ws_{h}" for h in g.universe.horizons) + REF_STREAMS
         self.max_loss = settings.max_loss_usd if settings.max_loss_usd is not None else g.risk.max_loss_per_day
-        self.kill_files = tuple(Path(p) for p in settings.kill_files) or (Path(journal_dir) / "KILL",)
+        self.kill_files = (Path(journal_dir) / "KILL", *(Path(p) for p in settings.kill_files))
         self._shadow_bundle = shadow_bundle
         self._shadow: ShadowSession | None = None
         self.st: State | None = None
@@ -229,7 +230,7 @@ class PaperRuntime:
                 raise RecoveryError("shadow approval changed or expired during validation")
             if from_s is not None:
                 from_s = self.clock() // NS
-            self.kill_files = (*self.kill_files, self.journal.dir / "KILL", self.journal.dir.parent / "KILL")
+            self.kill_files = (*self.kill_files, self.journal.dir.parent / "KILL")
         head = self.journal.open()
         if head is not None:
             self._recover(head)
@@ -435,19 +436,42 @@ class PaperRuntime:
 
     @staticmethod
     def _worst(w: LiveWindow, t: int) -> float:
-        """The window's value if everything goes against it: the worse outcome, and every quote that
-        can still fill (live or about to land) filling in full."""
+        """The worse outcome with every adverse executable order filling and incurring fees."""
         sim = w.sim
-        quotes = []
+        costs = sim.g.costs
+        fill_risk: list[tuple[float, float, float]] = []  # signed quantity, cash change, fee bound
         if t < w.end * NS:
             quotes = [q for q in sim.live.values() if q is not None and q.remaining > 1e-9 and q.dead_ns is None]
             quotes += [q for _, q in sim.pending.values() if q is not None]
+            for q in quotes:
+                qty = q.remaining if q.live_ns is not None else q.size
+                signed = qty if q.side == "bid" else -qty
+                fee = fee_usd(max(0.0, costs.maker_fee_coef), q.price, qty, "none")
+                if costs.fee_rounding == "pmus_cent_half_even":
+                    # A rounded fee is at most twice its unrounded value, even across partial fills.
+                    fee *= 2
+                fill_risk.append((signed, -signed * q.price, fee))
+            orders = [order for order in sim._inflight_orders() if order.decided_ns + sim.L < w.end * NS]
+            resting_qty = sum(abs(qty) for qty, _, _ in fill_risk)
+            for order in orders:
+                buy = order.side == "buy"
+                price = order.limit if order.limit is not None else (1.0 if buy else 0.0)
+                price = min(1.0, max(0.0, price))
+                # Flatten IOCs size at landing, after any other intervening fills.
+                qty = order.qty
+                if order.rule < 0:
+                    entry_qty = sum(other.qty for other in orders if other.rule >= 0)
+                    qty = min(sim.g.risk.max_inventory, abs(sim.inv) + resting_qty + entry_qty)
+                if qty < MIN_QTY:
+                    continue
+                signed = qty if buy else -qty
+                fee_price = min(price, 0.5) if buy else max(price, 0.5)
+                fee = fee_usd(max(0.0, costs.taker_fee_coef), fee_price, qty, costs.fee_rounding)
+                fill_risk.append((signed, -signed * price, fee))
         out = math.inf
         for o in (0, 1):
             v = sim.cash - sim.fees + sim.inv * o
-            for q in quotes:
-                r = q.remaining if q.live_ns is not None else q.size
-                v += min(0.0, r * (o - q.price)) if q.side == "bid" else min(0.0, r * (q.price - o))
+            v += sum(min(0.0, cash + qty * o - fee) for qty, cash, fee in fill_risk)
             out = min(out, v)
         return out
 
@@ -500,12 +524,30 @@ class PaperRuntime:
             w = best[1]
             t, _, _, kind, _ = w.sim._heap[0]
             monitor = st.shadow_watchdog
-            if monitor is not None and kind == "decide" and t == (w.start + monitor.model.offset_s) * NS:
-                if now is None:
-                    raise RecoveryError("a committed forecast cannot appear in an uncommitted catch-up interval")
-                row = monitor.forecast(w, t, now, active=st.halted is None)
-                self._emit({"k": "shadow_probability", "t": t, "row": row})
-            w.sim.step()
+            if monitor is not None and kind == "decide":
+                offset_s = monitor.model.offset_s
+                assert offset_s is not None  # Live Shadow admission requires a fixed cutoff.
+                if t == (w.start + offset_s) * NS:
+                    if now is None:
+                        raise RecoveryError("a committed forecast cannot appear in an uncommitted catch-up interval")
+                    row = monitor.forecast(w, t, now, active=st.halted is None)
+                    self._emit({"k": "shadow_probability", "t": t, "row": row})
+            if kind not in ("book", "trade", "ioc"):
+                w.sim.step()
+                continue
+            emit = w.sim.emit
+
+            def emit_and_check(rec: dict) -> None:
+                emit(rec)
+                if rec["k"] == "fill":
+                    self._max_loss_check(rec["t"])
+
+            # One book or trade event can produce several fills inside the engine's step.
+            w.sim.emit = emit_and_check
+            try:
+                w.sim.step()
+            finally:
+                w.sim.emit = emit
 
     def _max_loss_check(self, W: int) -> None:
         """Stop when today's (UTC) settled P&L plus every open window's worst case reaches the limit."""
@@ -545,10 +587,17 @@ class PaperRuntime:
                 body["shadow_monitor"] = st.shadow_epochs.settle(w, res, inactive=st.halted is not None)
             if st.shadow_watchdog is not None:
                 assert st.shadow_epochs is not None
-                row, changes = st.shadow_watchdog.settle(w, ts, res, st.shadow_epochs.snapshot()["e_n"],
-                                                       active=st.halted is None)
-                self._emit({"k": "shadow_probability", "t": ts, "row": row})
-                body["shadow_monitor"]["decay_watchdog"] = st.shadow_watchdog.snapshot()
+                monitor = st.shadow_watchdog
+                offset_s = monitor.model.offset_s
+                assert offset_s is not None
+                cutoff = (w.start + offset_s) * NS
+                if st.halted is not None and ts < cutoff and w.slug not in monitor.pending:
+                    changes = []
+                else:
+                    row, changes = monitor.settle(w, ts, res, st.shadow_epochs.snapshot()["e_n"],
+                                                  active=st.halted is None)
+                    self._emit({"k": "shadow_probability", "t": ts, "row": row})
+                body["shadow_monitor"]["decay_watchdog"] = monitor.snapshot()
                 for change in changes:
                     self._emit({"k": "shadow_watchdog", "t": W, "row": {
                         "stage": "watchdog", "ts_ns": W, "genome_id": self.g.id, **change}})

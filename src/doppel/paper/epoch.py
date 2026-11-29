@@ -75,6 +75,9 @@ class ShadowEpochs:
     blocked: str | None = None
     n_windows: int = 0
     n_blocks: int = 0
+    n_unmeasured: int = 0
+    max_unmeasured_share: float = 0.20
+    last_unmeasured_reason: str | None = None
     pending: dict[int, tuple[float | None, str | None]] = field(default_factory=dict)
     block_net: list[float] = field(default_factory=list)
     z_sum: float = 0.0
@@ -101,22 +104,24 @@ class ShadowEpochs:
                     and _book_complete(w.wt, self.max_age_ns))
         value = result["net_c"] if result is not None else None
         marks = _markouts(w, complete)
+        if inactive:
+            reason = "shadow_inactive"
+        elif result is None:
+            reason = "unsettled_market"
+        elif not trade_complete:
+            reason = "maker_trade_coverage_unmeasured"
+        elif not complete:
+            reason = "incomplete_book_observation"
+        elif value is None or not math.isfinite(value):
+            reason = "invalid_net_c"
+        else:
+            reason = None
         if self.blocked is None:
-            if inactive:
-                reason = "shadow_inactive"
-            elif result is None:
-                reason = "unsettled_market"
-            elif not trade_complete:
-                reason = "maker_trade_coverage_unmeasured"
-            elif not complete:
-                reason = "incomplete_book_observation"
-            elif value is None or not math.isfinite(value):
-                reason = "invalid_net_c"
-            else:
-                reason = None
             self._observe(w.start, w.end, value, reason)
         return {"e_value": self.snapshot(), "paper_markouts": marks,
-                "epoch_net_c": value if complete and value is not None and math.isfinite(value) else None,
+                "epoch_net_c": value if reason is None else None,
+                "epoch_observation": {"status": "MEASURED" if reason is None else "UNMEASURED",
+                                      "reason": reason},
                 "decay_watchdog": {"status": "UNMEASURED", "reason": "no_sealed_strategy_forecast"}}
 
     def _observe(self, start: int, end: int, value: float | None, reason: str | None) -> None:
@@ -128,15 +133,18 @@ class ShadowEpochs:
             return
         self.pending[start] = value, reason
         # Receipt order can differ from market order. The runtime times out overdue settlements,
-        # keeping this queue bounded. A missing epoch invalidates the series instead of shifting blocks.
+        # keeping this queue bounded. Charge missing windows the loss bound to keep blocks fixed
+        # and avoid giving a positive-direction bet an advantage from selective missingness.
         while self.next_start in self.pending:
             value, reason = self.pending.pop(self.next_start)
             if reason is not None:
-                self.blocked = reason
-                break
+                self.n_unmeasured += 1
+                self.last_unmeasured_reason = reason
+                value = -self.bound_c
+            else:
+                self.n_windows += 1
             assert value is not None
             self.next_start += self.span_s
-            self.n_windows += 1
             self.block_net.append(value)
             if len(self.block_net) < BLOCK:
                 continue
@@ -160,10 +168,21 @@ class ShadowEpochs:
         self.n_blocks += 1
 
     def snapshot(self) -> dict:
-        measured = self.blocked is None and self.n_blocks > 0
+        n_observed = self.n_windows + self.n_unmeasured
+        unmeasured_share = self.n_unmeasured / n_observed if n_observed else 0.0
+        reason = self.blocked
+        if reason is None:
+            if self.n_blocks == 0:
+                reason = "awaiting_complete_block" if self.n_windows else (
+                    self.last_unmeasured_reason or "awaiting_complete_block")
+            elif unmeasured_share > self.max_unmeasured_share:
+                reason = "missingness_budget_exceeded"
+        measured = reason is None
         return {"status": "MEASURED" if measured else "UNMEASURED", "scope": "PAPER_ONLY",
-                "reason": None if measured else self.blocked or "awaiting_complete_block",
+                "reason": reason,
                 "method": METHOD, "block_windows": BLOCK, "n_windows": self.n_windows,
-                "through_s": self.next_start if self.n_windows else None,
+                "n_unmeasured": self.n_unmeasured, "unmeasured_share": unmeasured_share,
+                "max_unmeasured_share": self.max_unmeasured_share,
+                "through_s": self.next_start if n_observed else None,
                 "n_blocks": self.n_blocks, "e_n": math.exp(min(self.log_e, LOG_E_MAX_JSON)) if measured else None,
                 "threshold": 1.0 / ALPHA}

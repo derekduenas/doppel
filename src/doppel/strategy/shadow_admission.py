@@ -20,6 +20,7 @@ import orjson
 
 from ..lab import promotion
 from ..lab.layer5b import RECORDING_STREAMS
+from ..lab.markout import tier_fee_usd as scenario_fee_usd
 from ..twin.cli import code_sha256
 from ..twin.engine import SimConfig
 from ..twin.evaluate import VERDICT_OPTIONS
@@ -32,8 +33,10 @@ from .shadow_probability import MAX_BYTES as MAX_MODEL_BYTES, parse_probability
 EVIDENCE_FILES = ("plan.json", "trials.json", "replay.json", "gates.json", "promotion.json")
 OFFSHORE_ROLES = ("binance", "hyperliquid")
 OFFSHORE_FILES = {f"{role}.json" for role in OFFSHORE_ROLES}
+# Legacy receipt coefficients identify scenarios. Price individual fills with scenario_fee_usd.
 FEE_GRID = {"api_live_rebated": 0.02085, "api_base_0695": 0.0695, "maker_0": 0.0}
 REPORTING_GRID = {**FEE_GRID, "gateway_0095": 0.095}
+REBATE_CUTOFF_NS = 1798761599 * 10**9  # 2026-12-31T23:59:59Z
 SIZES = (25, 100, 500)
 COMMON_GATES = frozenset(("dsr", "pbo", "fdr", "hac", "bootstrap", "promo_edge", "markout_2s", "markout_10s",
                           "paper_replay_slippage", "residual_correlation"))
@@ -287,6 +290,23 @@ def _statistics(candidate, values):
         raise AdmissionRejected("REJECT_UNMEASURED_GATE", str(exc)) from exc
 
 
+def _scenario_net_c(row, code):
+    """Check optional signed gross P&L and executed VWAP/quantity pairs in a scenario."""
+    net = row["net_c"]
+    if "fills" not in row and "gross_c" not in row:
+        return net
+    gross, fills = row.get("gross_c"), row.get("fills")
+    _require(_num(gross) and isinstance(fills, list) and len(fills) == row["filled"]
+             and all(isinstance(fill, dict) and _num(fill.get("px")) and 0 <= fill["px"] <= 1
+                     and _num(fill.get("qty")) and 0 < fill["qty"] <= row["size"] for fill in fills),
+             code, "invalid fee/depth scenario fill evidence")
+    fee_c = round(100 * math.fsum(scenario_fee_usd(row["fee_tier"], f["px"], f["qty"]) for f in fills), 2)
+    recomputed = gross - fee_c
+    _require(math.isclose(net, recomputed, rel_tol=0, abs_tol=1e-8),
+             code, "scenario net cents disagree with gross cents and per-fill fees")
+    return recomputed
+
+
 def _scenarios(replay):
     code = "REJECT_NONCANONICAL_REPLAY"
     result = {}
@@ -299,7 +319,7 @@ def _scenarios(replay):
                  and row.get("execution") == "l2_book_walk_vwap"
                  and _int(attempted, 1) and _int(filled) and filled <= attempted and _num(net),
                  code, "invalid fee/depth scenario or unavailable capacity denominator")
-        result[key] = {"fee_tier": tier, "size": size, "net_c": net, "attempted": attempted,
+        result[key] = {"fee_tier": tier, "size": size, "net_c": _scenario_net_c(row, code), "attempted": attempted,
                        "filled": filled, "fill_rate": filled / attempted}
     _require({(tier, size) for tier in FEE_GRID for size in SIZES} <= set(result), code, "incomplete 3×3 fee/depth grid")
     return list(result.values())
@@ -420,13 +440,19 @@ def _taker_timing(genome, src, timing, approved):
     subjects = timing.get("subjects")
     rss = timing.get("peak_rss_bytes")
     names = {"scripted_lead_taker": "lead", "scripted_fair_taker": "fair", "random_taker_control": None}
+    required_sources = {"books", "brti"}
+    offshore_files = {role: approved["files"][role + ".json"] for role in OFFSHORE_ROLES
+                      if role + ".json" in approved["files"]}
+    if requires_offshore(genome):
+        _require(set(offshore_files) == set(OFFSHORE_ROLES), code, "missing offshore timing receipts")
+    required_sources.update(offshore_files)
     _require(src["taker_timing"].get("source_sha256") == approved["files"]["layer5b.json"]
              and timing.get("schema") == "doppel.layer5b-score/v1" and timing.get("source_kind") == "recorded"
              and timing.get("status") == "MEASURED_PASS" and timing.get("software_status") == "PASS"
              and _hex(timing.get("plan_sha256")) and _hex(timing.get("forecast_sha256"))
-             and isinstance(sources, dict) and {"books", "brti", "binance", "hyperliquid"} <= set(sources)
+             and isinstance(sources, dict) and required_sources <= set(sources)
              and all(_hex(h) for h in sources.values())
-             and all(sources[role] == approved["files"][role + ".json"] for role in OFFSHORE_ROLES)
+             and all(sources[role] == digest for role, digest in offshore_files.items())
              and isinstance(rss, dict) and rss.get("limit") == 1_500_000_000 and rss.get("under_limit") is True
              and all(_int(rss.get(k), 1) and rss[k] < 1_500_000_000 for k in ("forecast", "score"))
              and isinstance(subjects, dict) and set(subjects) == set(names),
@@ -510,7 +536,7 @@ def _check_promotion(report, approved, windows, stats):
              code, "promotion FDR decision disagrees with the canonical trial ledger")
 
 
-def _verified_evidence(genome, trust, approved, evidence, simulation_sha256):
+def _verified_evidence(genome, trust, approved, evidence, simulation_sha256, *, require_probability=False):
     try:
         replay = evidence["replay.json"]
         reg, records, windows, returns = _canonical_replay(genome, trust, approved, replay, simulation_sha256)
@@ -522,8 +548,10 @@ def _verified_evidence(genome, trust, approved, evidence, simulation_sha256):
         _check_promotion(evidence["promotion.json"], approved, windows, stats)
         if "probability.json" in evidence:
             try:
-                parse_probability(evidence["probability.json"], approved["files"]["probability.json"],
-                                  genome, before_ns=reg["eval_window"]["start_s"] * 10**9)
+                model = parse_probability(evidence["probability.json"], approved["files"]["probability.json"],
+                                          genome, before_ns=reg["eval_window"]["start_s"] * 10**9)
+                if require_probability and model.offset_s is None:
+                    raise ValueError("live Shadow requires a probability model offset_s")
             except (ValueError, KeyError, OverflowError) as exc:
                 raise AdmissionRejected("REJECT_UNMEASURED_GATE", f"invalid candidate probability: {exc}") from exc
     except AdmissionRejected:
@@ -534,8 +562,11 @@ def _verified_evidence(genome, trust, approved, evidence, simulation_sha256):
     _require(stats["dsr"] >= promotion.DSR_MIN and stats["pbo"] < promotion.PBO_MAX
              and stats["bh_survives"] and stats["hac_t"] > 0 and stats["hac_p"] <= 0.05
              and stats["bootstrap_p"] <= 0.05, code, "required DSR, PBO, BH, HAC or bootstrap threshold failed")
-    _require(any(r["fee_tier"] == "api_live_rebated" and r["net_c"] > 0 and r["fill_rate"] >= 0.5 for r in scenarios),
-             code, "no live-fee depth size was profitable with >= 50% completion")
+    fee_tier = "api_live_rebated"
+    if approved["valid_until_ns"] > REBATE_CUTOFF_NS:
+        fee_tier = "api_base_0695" if genome.mode == "taker" else "maker_0"
+    _require(any(r["fee_tier"] == fee_tier and r["net_c"] > 0 and r["fill_rate"] >= 0.5 for r in scenarios),
+             code, f"no {fee_tier} depth size was profitable with >= 50% completion")
     _require(all(measured[k]["value"] >= 0 for k in ("markout_2s", "markout_10s"))
              and abs(measured["paper_replay_slippage"]["value"]) <= 0.3
              and all(r < 0.30 for r in measured["residual_correlation"]["values"].values()),
@@ -558,7 +589,8 @@ def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_di
              "REJECT_UNMEASURED_GATE", "live Shadow requires a signed candidate probability model")
     evidence = {name: _artifact(bundle, approved, name, REJECT_FOR.get(name, "REJECT_UNMEASURED_GATE"))
                 for name in approved["files"]}
-    start_ns, scenarios, measured, stats = _verified_evidence(genome, trust, approved, evidence, simulation_sha256)
+    start_ns, scenarios, measured, stats = _verified_evidence(
+        genome, trust, approved, evidence, simulation_sha256, require_probability=require_probability)
     _require(_statistics_match(approved.get("statistics"), stats), "REJECT_INCOMPLETE_LEDGER",
              "signed statistics differ from the independently recomputed trial evidence")
     _require(time.time_ns() < approved["valid_until_ns"], "REJECT_UNTRUSTED_APPROVAL", "approval expired during admission")

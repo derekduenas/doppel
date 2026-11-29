@@ -189,7 +189,9 @@ def pbo(matrix, s: int = PBO_S) -> dict:
 
     def sharpe(mk):
         a, b = mk @ s1, mk @ s2
-        return (a / n) / np.sqrt(np.maximum((b - a * a / n) / (n - 1), 1e-18))
+        variance = (b - a * a / n) / (n - 1)
+        return np.divide(a / n, np.sqrt(np.maximum(variance, 1e-18)),
+                         where=variance > 1e-18, out=np.zeros_like(variance))
 
     ins, oos = sharpe(mask), sharpe(1.0 - mask)
     v = oos[np.arange(len(mask)), np.argmax(ins, axis=1)][:, None]
@@ -212,29 +214,36 @@ def canonical_trial_statistics(values) -> tuple[float, dict, list[dict]]:
     if rows.ndim != 2 or rows.shape[0] < 2:
         raise ValueError("canonical statistics require at least two aligned trials")
     n, size = rows.shape
-    trial_moments = [moments(row) for row in rows]
-    if any(m is None or not all(math.isfinite(x) for x in m) for m in trial_moments):
+    if not np.isfinite(rows).all():
         raise ValueError("a planned trial lacks estimable return moments")
-    usable = [m for m in trial_moments if m is not None]
-    sharpes = np.asarray([m / sd for m, sd, _, _ in usable])
+    trial_moments = [moments(row) for row in rows]
+    if any(m is not None and not all(math.isfinite(x) for x in m) for m in trial_moments):
+        raise ValueError("a planned trial lacks estimable return moments")
+    overfit = pbo(rows.T)
+    sharpes = np.asarray([0.0 if m is None else m[0] / m[1] for m in trial_moments])
     variance = float(sharpes.var(ddof=1))
     sr_star = expected_max_sr(n, max(variance, 1 / (size - 1)))
-    overfit = pbo(rows.T)
-    boot = [block_bootstrap_p(row, VERDICT_OPTIONS["block"], VERDICT_OPTIONS["n_boot"], VERDICT_OPTIONS["seed"])
-            for row in rows]
+    boot = [1.0 if m is None else
+            block_bootstrap_p(row, VERDICT_OPTIONS["block"], VERDICT_OPTIONS["n_boot"], VERDICT_OPTIONS["seed"])
+            for row, m in zip(rows, trial_moments, strict=True)]
     if any(p is None or not math.isfinite(p) for p in boot):
         raise ValueError("trial p-values are unavailable")
     q, keep = bh([p for p in boot if p is not None])
     stats = []
-    for i, (row, (mean, _, skew, kurt)) in enumerate(zip(rows, usable, strict=True)):
-        dsr = psr(float(sharpes[i]), sr_star, size, skew, kurt)
-        bw, _ = andrews_bandwidth(row)
-        long_var = hac_var(row, bw)
-        t = mean / math.sqrt(long_var / size) if long_var > 0 else float("nan")
+    for i, (row, m) in enumerate(zip(rows, trial_moments, strict=True)):
+        if m is None:
+            dsr, t, hac_p = psr(0.0, sr_star, size, 0.0, 3.0), 0.0, 1.0
+        else:
+            mean, _, skew, kurt = m
+            dsr = psr(float(sharpes[i]), sr_star, size, skew, kurt)
+            bw, _ = andrews_bandwidth(row)
+            long_var = hac_var(row, bw)
+            t = mean / math.sqrt(long_var / size) if long_var > 0 else float("nan")
+            hac_p = math.erfc(t / math.sqrt(2)) / 2
         if not all(math.isfinite(x) for x in (dsr, t)):
             raise ValueError("a required statistic is undefined")
         stats.append({"dsr": dsr, "pbo": overfit["pbo"], "fdr_q": q[i], "hac_t": t,
-                      "hac_p": math.erfc(t / math.sqrt(2)) / 2, "bootstrap_p": boot[i],
+                      "hac_p": hac_p, "bootstrap_p": boot[i],
                       "bh_survives": keep[i], "trial_count": n})
     return variance, overfit, stats
 
@@ -373,12 +382,16 @@ def promote(results: list[tuple[str, dict]], trials_doc: dict, sources: dict | N
     ps = [p for _, p in fam] + [1.0] * padded
     q, keep = bh(ps)
     hq = holm(ps)
-    for i, r in enumerate(rows):
-        r["fdr"] = {"p": ps[i], "bh_q": _r(q[i], 6), "bh_survives": keep[i], "holm_p": _r(hq[i], 6),
-                    "holm_survives": hq[i] <= ALPHA}
-        stats = (canonical_stats or {}).get((r["genome"] or {}).get("id"))
+    for i, row in enumerate(rows):
+        stats = (canonical_stats or {}).get((row["genome"] or {}).get("id"))
         if stats is not None:
-            r["fdr"].update(bh_q=stats["fdr_q"], bh_survives=stats["bh_survives"])
+            q[i], keep[i] = stats["fdr_q"], stats["bh_survives"]
+    holm_keep = [p <= ALPHA for p in hq]
+    if canonical_stats is None:
+        q, hq = ([_r(p, 6) for p in adjusted] for adjusted in (q, hq))
+    for i, r in enumerate(rows):
+        r["fdr"] = {"p": ps[i], "bh_q": q[i], "bh_survives": keep[i], "holm_p": hq[i],
+                    "holm_survives": holm_keep[i]}
         r["decision"], r["binding"], r["failures"] = decide(r)
     return {"code_sha256": code_sha256(), "sources": sources or {},
             "params": {"dsr_min": DSR_MIN, "pbo_max": PBO_MAX, "pbo_s": s, "fdr_q": FDR_Q, "alpha": ALPHA},
@@ -386,8 +399,8 @@ def promote(results: list[tuple[str, dict]], trials_doc: dict, sources: dict | N
             "trials": {"study": tr["study"], "n_trials": tr["n_trials"], "listed": len(tr["trials"]),
                        "family_size": len(ps), "padded_with_p1": padded, "sr_variance": tr["sr_variance"]},
             "family": {"bh_survivors": [fam[i][0] for i in range(len(fam)) if keep[i]],
-                       "holm_survivors": [fam[i][0] for i in range(len(fam)) if hq[i] <= ALPHA],
-                       "members": [{"id": n, "p": p, "bh_q": _r(q[i], 6), "holm_p": _r(hq[i], 6)}
+                       "holm_survivors": [fam[i][0] for i in range(len(fam)) if holm_keep[i]],
+                       "members": [{"id": n, "p": p, "bh_q": q[i], "holm_p": hq[i]}
                                    for i, (n, p) in enumerate(fam)]},
             "candidates": rows,
             "note": "statistical gate on top of the verdict; no orders, no registry write, owner authorization separate"}

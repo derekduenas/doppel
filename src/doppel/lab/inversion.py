@@ -125,7 +125,8 @@ def logit(p):
 
 
 def sigmoid(z):
-    return 1.0 / (1.0 + np.exp(-np.asarray(z, dtype=float)))
+    z = np.clip(np.asarray(z, dtype=float), -500.0, 500.0)
+    return 1.0 / (1.0 + np.exp(-z))
 
 
 def sample_passes(ms: list[dict], ratio: int, seed: int) -> tuple[list[dict], dict]:
@@ -216,21 +217,36 @@ def invert(rows: list[dict], *, venue: str, fee_coef: float | None = None, ratio
     allm = [moment(r) for r in rows]
     posts = [m for m in allm if m["kind"].startswith("post")]
     ms_all = [m for m in allm if not m["kind"].startswith("post")]
-    present = [f for f in (features or FEATURES)
-               if ms_all and all(m["x"].get(f) is not None for m in ms_all)]
     missing = [f for f in ("action", "fair_c", "ba_c", "bb_c", "depth_ask", "depth_bid", "tte_s", "inv")
                if not any(f in r for r in rows)]
+    # Split windows chronologically BEFORE deriving feature eligibility, pass sampling, or ref_q.
+    active_wins = sorted(
+        {m["window"] for m in ms_all if m["kind"] in ("take_up", "take_down")},
+        key=lambda w: (min(m["order"] for m in ms_all if m["window"] == w), str(w)),
+    )
+    n_fit = int(round(FIT_SHARE * len(active_wins)))
+    fit_w = set(active_wins[:n_fit])
+    fit_ms = [m for m in ms_all if m["window"] in fit_w]
+    test_ms = [m for m in ms_all if m["window"] not in fit_w]
+    present = [f for f in (features or FEATURES)
+               if fit_ms and all(m["x"].get(f) is not None for m in fit_ms)]
     out: dict = {"schema": "inversion/1", "venue": venue, "fee_coef": coef, "features": present,
                  "never_claimed": list(MATCHED), "confounds": list(CONFOUNDS), "missing_fields": missing,
                  "inputs": {"rows": len(rows), "maker_posts_censored": len(posts), "moments": len(ms_all)}}
     reasons = []
-    sample, info = sample_passes(ms_all, ratio, seed)
+    fit_sample, fit_info = sample_passes(fit_ms, ratio, seed)
+    test_sample, test_info = sample_passes(test_ms, ratio, seed + 1)
+    sample = fit_sample + test_sample
+    info = {
+        "takes": fit_info["takes"] + test_info["takes"],
+        "passes_sampled": fit_info["passes_sampled"] + test_info["passes_sampled"],
+        "takes_without_matched_pass": fit_info["takes_without_matched_pass"] + test_info["takes_without_matched_pass"],
+        "windows_active": fit_info["windows_active"] + test_info["windows_active"],
+    }
     out["sampling"] = info | {"ratio": ratio, "seed": seed, "tte_bucket_s": TTE_BUCKET_S}
-    wins = sorted({m["window"] for m in sample}, key=lambda w: (min(m["order"] for m in sample if m["window"] == w), str(w)))
-    n_fit = int(round(FIT_SHARE * len(wins)))
-    fit_w = set(wins[:n_fit])
+    wins = active_wins
     widx = {w: j for j, w in enumerate(wins)}
-    sizes = [m["size"] for m in sample if m["kind"].startswith("take") and m["size"]]
+    sizes = [m["size"] for m in fit_sample if m["kind"].startswith("take") and m["size"]]
     ref_q = float(np.median(sizes)) if sizes else 1.0
     # observed max position per side on fit windows, from the inventory path (post-decision)
     post_inv = [(m["inv"] or 0.0) + {"take_up": m["size"] or ref_q, "take_down": -(m["size"] or ref_q)}.get(m["kind"], 0.0)
