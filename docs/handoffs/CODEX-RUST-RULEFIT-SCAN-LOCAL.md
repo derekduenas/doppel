@@ -23,3 +23,11 @@ The host-tuned binary used `cargo rustc --locked --release -p doppel-tape --bin 
 | `fit_report.json` | `8bf959997acc4a3d3b0de1d498c548c6dcd32db043824ca9c823410106a573a9` |
 | `rule.md` | `5d1368684064cd924dad05eda42dcd9b81b9330d875bcec1dc3bc4025b6c5165` |
 | CLI stdout | `4ae354d1a8d9f6731a1854432dddf3341a12de145012211105fa2e494250bac9` |
+
+## Exam preflight and memory measurement
+
+The exam preflight records the requested and effective engines before starting any subject. A requested Rust run with a verified Parquet cache uses cache-backed Python order matching and raw Rust rulefit. For the native matcher plus native decision scan, omit `--materializer` and use a positive slice length.
+
+Tool RSS is the maximum sampled sum of RSS across the tool's process group. The sampler polls at 50 ms and uses the single-process wait4 peak as a floor. This includes the tool's Python process and its Rust child when both are resident. The measurement can miss a shorter transient and can count shared pages in both processes.
+
+Rulefit's default scan starts at `--from`. To use earlier book updates, supply `--warmup-manifest` with schema `doppel.rulefit-warmup/v1`, the exact `range` array of start/end Unix seconds, `warmup_from` in Unix seconds, and a `segments` map of relative tape paths to SHA-256 digests. Include each closed hour intersecting the warm-up for every scanned stream.

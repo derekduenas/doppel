@@ -180,3 +180,42 @@ def test_native_receive_clock_reversal_rejects_the_input(tmp_path):
     write_tape(tmp_path, [opening(10), opening(5)])
     with pytest.raises(ValueError, match="non-monotonic receive clock"):
         rust(tmp_path, STREAM, T0, T0 + 30, [], {}, set(), {}, 300)
+
+
+@pytest.mark.parametrize(("timestamp", "expected"), [
+    ("bad-clock", "unbracketed_gap"), ({}, "unbracketed_gap"),
+    ("²", "unbracketed_gap"), (" +١_٢ ", "covered"), (True, "covered"), (None, "covered"),
+])
+def test_inert_timestamp_matches_reference(tmp_path, timestamp, expected):
+    rust = native_scan()
+    write_tape(tmp_path, [opening(0), (150, {"event_type": "tick_size_change", "timestamp": timestamp}),
+                         opening(200, "D")])
+    queries = [((MS + 100) * 1_000_000, "U", "before"), ((MS + 175) * 1_000_000, "U", "after")]
+    args = (tmp_path, STREAM, T0, T0 + 1, queries, {}, set(), {}, 300)
+    got = rust(*args)
+    assert got == scan(*args)
+    assert got["state_integrity"]["before"] == expected
+    assert (got["state"]["after"] is None) == (expected == "unbracketed_gap")
+
+
+def test_warmup_must_bind_the_prior_hour_and_exact_scope(tmp_path):
+    from doppel.lab.rulefit import warmup_start
+    from doppel.lab.goldsky_proof import digest
+    from doppel.tape.segment import segment_path
+
+    stream = "clob_btc_5m"
+    path = segment_path(tmp_path, stream, (T0 - 3600) * 10**9)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"sealed segment")
+    args = (tmp_path, [stream], T0, T0 + 3600, T0 - 900)
+    assert warmup_start(*args, None) == T0
+    manifest = tmp_path / "manifest.json"
+    doc = {"schema": "doppel.rulefit-warmup/v1", "range": [T0, T0 + 3600],
+           "warmup_from": T0 - 900, "segments": {path.relative_to(tmp_path).as_posix(): digest(path)}}
+    manifest.write_bytes(orjson.dumps(doc))
+    assert warmup_start(*args, manifest) == T0 - 900
+    path.write_bytes(b"changed segment")
+    with pytest.raises(ValueError, match="SHA-256"):
+        warmup_start(*args, manifest)
+    with pytest.raises(ValueError, match="interval"):
+        warmup_start(tmp_path, [stream], T0, T0 + 30, T0 - 900, manifest)
