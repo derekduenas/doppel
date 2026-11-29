@@ -16,11 +16,13 @@ from ..twin.features import Features, RefStore, WindowRef
 from ..twin.flowfeat import FlowFeatures, ScoreCache, rtds_hours_present, uses_intl
 from ..twin.tape import NS, Book, WindowTape, iter_windows
 from .markout import TIERS
+from .pmus_execution import AdaptedExecution
 from .xvenue import PmusOrderFees
 from .promotion import newey_west
 
 
 FEE_GRID = {"api_live_rebated": 0.02085, "api_base_0695": 0.0695, "maker_0": 0.0}
+ADAPTED_FEE_GRID = {**FEE_GRID, "gateway_0095": 0.095}
 SIZES = (25, 100, 500)
 EXECUTION = "l2_book_walk_vwap"
 
@@ -64,8 +66,13 @@ class ScenarioSim(WindowSim):
     """Keep the sealed signals, accounting and passive queue rules while widening landed IOCs."""
 
     def __init__(self, genome: Genome, tape: WindowTape, reference: WindowRef, cfg: SimConfig, *,
-                 tier: str, size: int, features: Features | None = None,
+                 tier: str = "api_live_rebated", size: int | None = None, features: Features | None = None,
                  can_open: Callable[[int], bool] | None = None, stood_down: bool = False):
+        self.policy = AdaptedExecution.for_genome(genome)
+        if self.policy is not None:
+            cfg = self.policy.cfg(cfg)
+        elif size is None:
+            raise ValueError("a capacity size is required for an unadapted scenario")
         super().__init__(genome, tape, reference, cfg, features=features, can_open=can_open,
                          stood_down=stood_down)
         self.outcomes: list[tuple[int, int | None]] = []
@@ -73,11 +80,24 @@ class ScenarioSim(WindowSim):
         self.size = size
         self.attempts: list[Attempt] = []
         self._iocs: dict[tuple[int, int], Attempt] = {}
-        self._quote_ids: dict[int, Attempt] = {}
+        self._quote_ids: dict[tuple[str, int], Attempt] = {}
         self._live_depth: dict[str, dict[float, float]] = {"buy": {}, "sell": {}}
         self._used_depth: dict[str, dict[float, float]] = {"buy": {}, "sell": {}}
         # Price the desired quote before applying size risk so a clipped order counts in capacity.
         self._quote_policy = replace(genome, risk=replace(genome.risk, max_inventory=math.inf))
+
+    def _quantity(self, amount: float, *, enforce_minimum: bool = True) -> float:
+        return (floor2(amount) if self.policy is None
+                else self.policy.quantity(amount, enforce_minimum=enforce_minimum))
+
+    def _target(self, rule_size: float) -> float:
+        if self.size is not None:
+            return self._quantity(self.size) if self.policy is not None else self.size
+        return self._quantity(rule_size * getattr(self, "order_scale", 1.0))
+
+    @staticmethod
+    def _quote_key(q: Quote) -> tuple[str, int]:
+        return q.side, q.decided_ns
 
     def _attempt(self, kind: str, side: str, t: int, target: float) -> Attempt:
         a = Attempt(len(self.attempts), kind, side, t, target)
@@ -125,7 +145,10 @@ class ScenarioSim(WindowSim):
             if last is not None and d - last < rule.cooldown_s:
                 continue
             side = "buy" if rule.side == "up" else "sell"
-            a = self._attempt("entry", side, t, self.size)
+            target = self._target(rule.size)
+            if target < MIN_QTY:
+                continue
+            a = self._attempt("entry", side, t, target)
             if book is None:
                 a.reasons.append("no_decision_book")
                 continue
@@ -137,11 +160,16 @@ class ScenarioSim(WindowSim):
                 continue
             sign = 1 if side == "buy" else -1
             a.limit = price + sign * rule.limit_slippage_c / 100.0
+            if self.policy is not None:
+                a.limit = self.policy.price(side, a.limit)
+                if a.limit is None:
+                    a.reasons.append("no_legal_tick")
+                    continue
             inflight = sum(o.qty if o.side == "buy" else -o.qty for o in self._inflight_orders())
             room = self._room(side, price, self.inv + inflight)
             if self.inv == 0 and not self.can_open(t):
                 room = 0.0
-            a.submitted = floor2(min(self.size, room))
+            a.submitted = self._quantity(min(target, room))
             if a.submitted + EPS < a.target:
                 a.reasons.append("risk_capped")
             if a.submitted < MIN_QTY:
@@ -151,6 +179,21 @@ class ScenarioSim(WindowSim):
             self.st.taker["attempts"] += 1
             self._iocs[(i, t)] = a
             self._push(t + self.L, P_LAND, "ioc", TakerOrder(i, side, a.submitted, a.limit, t))
+
+    def _flatten(self, t: int) -> None:
+        if self.policy is None:
+            super()._flatten(t)
+            return
+        self.flattening = True
+        for side in ("bid", "ask"):
+            if self._working(side) is not None:
+                self._schedule_quote(side, None, t)
+        qty = self._quantity(abs(self.inv))
+        if qty >= MIN_QTY and not self.flatten_inflight:
+            side = "sell" if self.inv > 0 else "buy"
+            self.flatten_inflight = True
+            self.st.taker["attempts"] += 1
+            self._push(t + self.L, P_LAND, "ioc", TakerOrder(-1, side, qty, None, t))
 
     def _on_ioc(self, t: int, o: TakerOrder) -> None:
         order = o
@@ -188,7 +231,7 @@ class ScenarioSim(WindowSim):
             if remaining < MIN_QTY - EPS:
                 break
             room = self._room(order.side, price, self.inv)
-            qty = floor2(min(remaining, available, room))
+            qty = self._quantity(min(remaining, available, room), enforce_minimum=False)
             if room + EPS < min(remaining, available) and "risk_capped" not in a.reasons:
                 a.reasons.append("risk_capped")
             if qty < MIN_QTY:
@@ -204,22 +247,27 @@ class ScenarioSim(WindowSim):
     def _maker(self, t: int, x: dict) -> None:
         rule = self.g.maker
         assert rule is not None
-        want = self._quote_policy.maker_quotes(x)
+        if self.policy is None:
+            want = self._quote_policy.maker_quotes(x)
+            want = tuple(None if q is None else round(q) / 100 for q in want)
+        else:
+            want = tuple(None if q is None else self.policy.price(side, q)
+                         for side, q in zip(("buy", "sell"), self.policy.quotes(self._quote_policy, x), strict=True))
         if want[0] is not None and want[1] is not None and want[1] <= want[0]:
             want = (None, None)
         fair = x["fair_up"]
         ref_c = 100 * fair if rule.quote_ref == "fair" else x.get("mid_up_c", math.nan)
         can_open = self.inv != 0 or self.can_open(t)
         book = self.valid_book(t)
-        for quote_side, quote_c in zip(("bid", "ask"), want, strict=True):
+        target = self._target(rule.size)
+        for quote_side, price in zip(("bid", "ask"), want, strict=True):
             working = self._working(quote_side)
-            if quote_c is None:
+            if price is None or target < MIN_QTY:
                 if working is not None:
                     self._schedule_quote(quote_side, None, t)
                 continue
             side = "buy" if quote_side == "bid" else "sell"
-            price = round(quote_c) / 100.0
-            size = floor2(min(self.size, self._room(side, price, self.inv))) if can_open else 0.0
+            size = self._quantity(min(target, self._room(side, price, self.inv))) if can_open else 0.0
             if working is not None:
                 age_s = (t - working.decided_ns) / NS
                 requote = abs(working.price - price) >= EPS and (
@@ -230,7 +278,7 @@ class ScenarioSim(WindowSim):
                     if size < MIN_QTY:
                         self._schedule_quote(quote_side, None, t)
                     continue
-            a = self._attempt("quote", side, t, self.size)
+            a = self._attempt("quote", side, t, target)
             a.limit = price
             a.decision_book_ns = book.tw if book is not None else None
             a.submitted = size
@@ -242,13 +290,13 @@ class ScenarioSim(WindowSim):
                 continue
             q = Quote(quote_side, price, size, t, ref_c, self.inv, remaining=size)
             a.quote = q
-            self._quote_ids[id(q)] = a
+            self._quote_ids[self._quote_key(q)] = a
             self._schedule_quote(quote_side, q, t)
 
     def _schedule_quote(self, side: str, q: Quote | None, t: int) -> None:
         pending = self.pending.get(side)
         if pending is not None and pending[1] is not None:
-            self._quote_ids[id(pending[1])].reasons.append("superseded")
+            self._quote_ids[self._quote_key(pending[1])].reasons.append("superseded")
         super()._schedule_quote(side, q, t)
 
     def _on_quote_land(self, t: int, payload: tuple[str, int]) -> None:
@@ -258,7 +306,7 @@ class ScenarioSim(WindowSim):
         super()._on_quote_land(t, payload)
         if quote is None:
             return
-        a = self._quote_ids[id(quote)]
+        a = self._quote_ids[self._quote_key(quote)]
         a.landed_ns = t
         if t >= self.E_ns:
             a.reasons.append("closed")
@@ -289,7 +337,7 @@ class ScenarioSim(WindowSim):
 
     def _maker_fill(self, t: int, q: Quote, f: float, via: str, ref_qty: float) -> None:
         super()._maker_fill(t, q, f, via, ref_qty)
-        a = self._quote_ids[id(q)]
+        a = self._quote_ids[self._quote_key(q)]
         self._annotate_fill(a, q.price, f)
 
     def _fill_attempt(self, a: Attempt, t: int, role: str, px: float, qty: float, via: str, ref_qty: float) -> None:
@@ -305,6 +353,10 @@ class ScenarioSim(WindowSim):
         a.filled += qty
         a.value += px * qty
         self.fills[-1]["order"] = a.order
+        self._after_fill_attempt(a)
+
+    def _after_fill_attempt(self, a: Attempt) -> None:
+        """Let paper journal the fill after venue fees and attempt identity are attached."""
 
     def _mid_c(self, t: int, outcome: int) -> float | None:
         if t < self.E_ns:
@@ -410,7 +462,7 @@ class _Cell:
         total = round(math.fsum(returns), 4)
         key = {"fee_tier": self.tier, "size": self.size}
         attempted, filled = self.counts["attempted"], self.counts["filled"]
-        row = {**key, "coefficient": FEE_GRID[self.tier], "execution": EXECUTION,
+        row = {**key, "coefficient": ADAPTED_FEE_GRID[self.tier], "execution": EXECUTION,
                "attempted": attempted, "filled": filled, "net_c": total}
         target = sum(w["target_contracts"] for w in self.summaries)
         executed = math.fsum(w["executed_contracts"] for w in self.summaries)
@@ -440,7 +492,9 @@ def boundary_outcomes(store: RefStore, asset: str, start: int, end: int) -> list
 
 def replay_scenarios(data: Path, lab: Path | None, genome: Genome, start: int, end: int, cfg: SimConfig,
                      windows: list[tuple[int, int]], *,
-                     trace: Callable[[dict], None] | None = None) -> tuple[list[dict], dict]:
+                     trace: Callable[[dict], None] | None = None,
+                     receipt_history: Callable[[RefStore, WindowRef], tuple[WindowRef, list[tuple[int, int | None]]]] | None = None,
+                     ) -> tuple[list[dict], dict]:
     """Stream the canonical eligible panel once, with independent risk and fills for each cell."""
     expected = set(windows)
     if (not windows or len(expected) != len(windows) or sorted(expected) != windows
@@ -456,21 +510,30 @@ def replay_scenarios(data: Path, lab: Path | None, genome: Genome, start: int, e
     if uses_intl(genome) and lab is None:
         raise ValueError("the scenario executor needs the frozen lab token map for intl features")
     cache = ScoreCache(data, lab) if uses_intl(genome) and lab is not None else None
-    cells = [_Cell(tier, size) for tier in FEE_GRID for size in SIZES]
+    policy = AdaptedExecution.for_genome(genome)
+    cells = [_Cell(tier, size) for tier in (ADAPTED_FEE_GRID if policy is not None else FEE_GRID) for size in SIZES]
     visits: list[tuple[int, int]] = []
     for wt in iter_windows(data, genome.universe.assets, genome.universe.horizons, start, end,
                            depth=sys.maxsize):
         pair = (wt.start, wt.end)
+        if policy is not None and not policy.matches(wt):
+            if pair in expected:
+                raise ValueError(f"canonical PM US mapping unavailable for window {pair}")
+            continue
         if cache is not None and not rtds_hours_present(data, wt.start - 120, wt.end):
             wt.stats["rtds_missing"] = True
         ref = store.window_ref(wt.asset, wt.start, wt.end, genome.fair.vol_window_s)
+        outcomes = None
+        if receipt_history is not None:
+            ref, outcomes = receipt_history(store, ref)
         why = exclusion(genome, wt, ref, cfg.min_trade_coverage, cfg.max_inferred_share, cfg.max_unidentified_share)
         if pair not in expected and why != "unsettled":
             continue
         if why is not None and why != "unsettled":
             raise ValueError(f"canonical window {pair} unavailable for L2 scenarios: {why}")
         features = FlowFeatures(genome, ref, cfg.feature_config(), data, cache) if cache is not None else None
-        outcomes = boundary_outcomes(store, wt.asset, wt.start, wt.end)
+        if outcomes is None:
+            outcomes = boundary_outcomes(store, wt.asset, wt.start, wt.end)
         for cell in cells:
             cell.simulate(genome, wt, ref, cfg, features, trace, outcomes=outcomes)
         if pair in expected:

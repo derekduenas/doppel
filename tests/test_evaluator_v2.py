@@ -115,3 +115,44 @@ def test_post_close_markout_waits_for_settlement_receipt():
     fill = result.windows[0]["fills"][0]
     assert fill["markout_c"]["300"] is None
     assert fill["markout_c"]["320"] == 50
+
+
+def test_adapted_v2_executes_lot_grid_latency_full_depth_and_fee():
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+    from doppel.lab.xvenue import API_COEF, API_REBATE, PmusOrderFees
+    from doppel.tape.universe import pmus_slug
+
+    src = _taker(slip=5)
+    src = replace(src, universe=replace(src.universe, venue="intl_sim"))
+    terms = VenueTerms(.05, 2, 2, 520_000_001, "a" * 64, "b" * 64, "c" * 64)
+    genome = adapt_genome(src, terms)
+    tape = _tape([_book(-100, [(0.502, 20)]), _book(400, [(0.54, 3), (0.55, 5), (0.56, 20)])])
+    tape = replace(tape, slug=pmus_slug("btc", "5m", S), stream="pmus_ws_5m")
+    ref = _ref()
+    rows = zero_delay([(tape, ref)])
+    run = v2.run_windows(genome, rows, features_factory=features, scorer_offset_s=1)
+    fills = run.windows[0]["fills"]
+    assert [(row["px"], row["qty"]) for row in fills] == [(0.54, 2), (0.55, 4)]
+    assert run.windows[0]["first_fill_ns"] == S * NS + terms.latency_upper_ns
+    assert [row["t"] for row in fills] == [0.520, 0.520]
+    fees = PmusOrderFees()
+    assert [row["fee"] for row in fills] == [fees.charge(row["px"], row["qty"], coef=API_COEF, rebate=API_REBATE)
+                                              for row in fills]
+    assert [row.book_received_ns for row in run.observations] == [S * NS + 400_000_000]
+    missing = v2.run_windows(genome, zero_delay([(replace(tape, slug="unknown"), ref)]),
+                             features_factory=features, scorer_offset_s=1)
+    assert missing.windows[0]["excluded"] == "no_mapped_pmus_contract"
+    assert not missing.observations
+
+
+def test_adapted_v2_refuses_unclaimed_tape_read(monkeypatch, tmp_path):
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+    from doppel.strategy.genome import to_dict
+
+    source = _taker()
+    g = adapt_genome(replace(source, universe=replace(source.universe, venue="intl_sim")),
+                     VenueTerms(.01, 1, 1, 1, "a" * 64, "b" * 64, "c" * 64))
+    monkeypatch.setattr(v1, "evaluation_inputs", lambda *_: pytest.fail("opened market files before verification"))
+    registration = {"genome": to_dict(g), "eval_window": {"start_s": S, "end_s": E}}
+    with pytest.raises(ValueError, match="signed freeze and durable pre-read claim"):
+        v2.replay_snapshot(tmp_path, None, registration, binding=v2.protocol_binding())

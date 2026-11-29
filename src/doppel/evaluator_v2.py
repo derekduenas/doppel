@@ -3,12 +3,17 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 from pathlib import Path
+import sys
 
+from .lab.pmus_adaptation import FIT_SCHEMA, Sample, _read_freeze, observe_pmus_window
+from .lab.pmus_execution import AdaptedExecution
+from .lab.shadow_scenarios import ScenarioSim
 from .strategy.genome import Genome, from_dict
 from .strategy.registry import PROTOCOL_KEYS, protocol_digest
+from .strategy.shadow_admission import _canon, _json, _read, _sha
 from .twin import evaluate as v1
 from .twin.cli import code_sha256 as v1_code_sha256
 from .twin.engine import SimConfig, WindowSim, exclusion, window_head
@@ -20,6 +25,7 @@ from .twin.verdict import verdict
 NAME = v1.RECEIVED_RAW_OPENING
 VERSION = 2
 DAY = 86400
+REPLAY_CLAIM = "doppel.pmus-replay-start/v1"
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,14 @@ class Replay:
     windows: list[dict] = field(default_factory=list)
     cash_events: list[tuple[str, int, float]] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
+    observations: list[Sample] = field(default_factory=list)
+
+
+def verify_adaptation(genome: Genome, freeze: Path, public_key: bytes, period: tuple[int, int]) -> tuple:
+    executable, scorer, manifest, freeze_sha = _read_freeze(freeze, public_key)
+    if executable.id != genome.id or tuple(manifest["holdout_range"]) != period:
+        raise ValueError("signed PM US freeze differs from the registered executable or holdout")
+    return scorer, manifest, freeze_sha
 
 
 def boundaries(store: RefStore, asset: str, start: int, end: int) -> tuple[Boundary, ...]:
@@ -81,10 +95,25 @@ class ReceiptWindow(WindowSim):
                 "net_usd": None, "net_c": None}
 
 
+class AdaptedReceiptWindow(ScenarioSim, ReceiptWindow):
+    """Use the same executable fixed transforms as paper and the capacity grid."""
+
+    def _result(self) -> dict:
+        if not self.history:
+            return ReceiptWindow._result(self)
+        return super()._result()
+
+
 def run_windows(genome: Genome, items: Iterable[tuple[WindowTape, WindowRef, tuple[Boundary, ...]]],
                 cfg: SimConfig = SimConfig(),
-                features_factory: Callable[[Genome, WindowRef, SimConfig], Features] | None = None) -> Replay:
+                features_factory: Callable[[Genome, WindowRef, SimConfig], Features] | None = None,
+                *, scorer_offset_s: int | None = None) -> Replay:
     replay = Replay()
+    policy = AdaptedExecution.for_genome(genome)
+    if (policy is None) != (scorer_offset_s is None):
+        raise ValueError("an adapted replay requires the frozen scorer cutoff")
+    if policy is not None:
+        cfg = replace(cfg, markouts_s=tuple(sorted(set(cfg.markouts_s) | {2, 10})))
     cash: list[tuple[int, int, float]] = []
     spans: list[tuple[int, int | None]] = []
     for tape, ref, history in items:
@@ -93,6 +122,10 @@ def run_windows(genome: Genome, items: Iterable[tuple[WindowTape, WindowRef, tup
             a.receipt_ns >= b.receipt_ns for a, b in zip(history, history[1:])
         ):
             raise ValueError("settlement observations must be ordered and received at or after close")
+        if policy is not None and not policy.matches(tape):
+            replay.windows.append({**window_head(tape, ref, cfg.fair_lag_s, cfg.opening),
+                                   "eligible": False, "excluded": "no_mapped_pmus_contract"})
+            continue
         first = history[0] if history else None
         resolved = replace(ref, ptb=first.opening, settle=first.closing) if first else None
         if not first:
@@ -124,8 +157,11 @@ def run_windows(genome: Genome, items: Iterable[tuple[WindowTape, WindowRef, tup
 
         use_ref = resolved or ref
         features = features_factory(genome, use_ref, cfg) if features_factory else None
-        sim = ReceiptWindow(genome, tape, use_ref, cfg, features=features, can_open=can_open, stood_down=stood_down)
+        sim_cls = AdaptedReceiptWindow if policy is not None else ReceiptWindow
+        sim = sim_cls(genome, tape, use_ref, cfg, features=features, can_open=can_open, stood_down=stood_down)
         sim.history = history
+        if isinstance(sim, AdaptedReceiptWindow):
+            sim.outcomes = [(b.receipt_ns, b.outcome) for b in history]
         result = sim.run()
         replay.windows.append(result)
         if result["first_fill_ns"] is not None:
@@ -133,6 +169,11 @@ def run_windows(genome: Genome, items: Iterable[tuple[WindowTape, WindowRef, tup
         if first is None:
             replay.unresolved.append(tape.slug)
             continue
+        if scorer_offset_s is not None:
+            sample = observe_pmus_window(genome, tape, ref, cfg, offset_s=scorer_offset_s,
+                                         settlement_received_ns=first.receipt_ns, outcome=first.outcome)
+            if sample is not None:
+                replay.observations.append(sample)
         net = result["net_usd"]
         # At exact close retain the v1 convention that an epoch ending at midnight
         # belongs to its market day. A delayed receipt belongs to its receipt day.
@@ -152,7 +193,11 @@ def run_windows(genome: Genome, items: Iterable[tuple[WindowTape, WindowRef, tup
 
 def code_sha256() -> str:
     digest = hashlib.sha256(bytes.fromhex(v1_code_sha256()))
-    digest.update(Path(__file__).read_bytes())
+    root = Path(__file__).parent
+    for relative in ("evaluator_v2.py", "lab/pmus_adaptation.py", "lab/pmus_execution.py",
+                     "lab/shadow_scenarios.py", "lab/markout.py", "lab/xvenue.py",
+                     "paper/watchdog.py", "strategy/shadow_probability.py"):
+        digest.update(relative.encode() + b"\0" + (root / relative).read_bytes())
     return digest.hexdigest()
 
 
@@ -162,6 +207,8 @@ def protocol() -> dict:
     params["opening"] = {**params["opening"], "choice": "first known source for the whole window; tie: published"}
     params["settlement"] = {"release": "first_resolving_receipt_ns", "corrections": "new_cash_events",
                              "missing": "unmeasured_and_keep_exposure"}
+    params["adapted_pmus"] = {"action_policy": FIT_SCHEMA, "settled_marks_s": [2, 10],
+                              "execution": "full_l2_book_walk_vwap", "headline_fee": "api_live_rebated"}
     return {"code_sha256": code_sha256(), **params,
             "protocol": {"name": NAME, "version": VERSION, "params_sha256": protocol_digest(params)}}
 
@@ -173,7 +220,8 @@ def protocol_binding() -> dict:
 
 
 def replay_snapshot(data: Path, lab: Path | None, registration: dict,
-                    *, binding: dict | None = None) -> tuple[Replay, dict]:
+                    *, binding: dict | None = None, freeze: Path | None = None,
+                    public_key: bytes | None = None, claim: Path | None = None) -> tuple[Replay, dict]:
     """Evaluate a sealed snapshot under the separately versioned registry binding."""
     genome = from_dict(registration["genome"])
     if genome.universe.venue != "pmus":
@@ -190,6 +238,25 @@ def replay_snapshot(data: Path, lab: Path | None, registration: dict,
     registered = registration.get("evaluation_protocol")
     if registered is not None and registered != spec:
         raise ValueError("installed v2 evaluator differs from the preregistered protocol")
+    scorer = None
+    adapted = AdaptedExecution.for_genome(genome)
+    proofs = {}
+    if adapted is not None:
+        if binding is None or freeze is None or public_key is None or claim is None:
+            raise ValueError("adapted v2 replay needs the signed freeze and durable pre-read claim")
+        scorer, manifest, freeze_sha = verify_adaptation(genome, freeze, public_key, (start, end))
+        raw_claim = _read(claim, 4096)
+        started = _json(raw_claim)
+        expected = {"schema": REPLAY_CLAIM, "genome_id": genome.id, "freeze_sha256": freeze_sha,
+                    "holdout_range": [start, end], "evaluator_sha256": spec["code_sha256"]}
+        if any(started.get(key) != value for key, value in expected.items()):
+            raise ValueError("durable replay claim does not match the signed freeze and evaluator")
+        proofs.update({"pmus_adaptation_freeze_sha256": freeze_sha,
+                       "pmus_probability_sha256": scorer.sha256,
+                       "pmus_executable_sha256": manifest["genome_sha256"],
+                       "pmus_action_policy": FIT_SCHEMA, "pmus_replay_started_sha256": _sha(raw_claim)})
+    elif any(value is not None for value in (freeze, public_key, claim)):
+        raise ValueError("adaptation evidence must refer to an adapted executable")
     if uses_intl(genome) and lab is None:
         raise ValueError("v2 evaluator needs the sealed token map for flow features")
     tokens = lab / "tokens.jsonl" if lab is not None and uses_intl(genome) else None
@@ -209,13 +276,17 @@ def replay_snapshot(data: Path, lab: Path | None, registration: dict,
         return FlowFeatures(g, ref, c.feature_config(), data, cache, 0)
 
     def items():
-        for tape in iter_windows(data, genome.universe.assets, genome.universe.horizons, start, end, cfg.depth_levels):
+        depth = sys.maxsize if adapted is not None else cfg.depth_levels
+        for tape in iter_windows(data, genome.universe.assets, genome.universe.horizons, start, end, depth):
             if cache is not None and not rtds_hours_present(data, tape.start - 120, tape.end):
                 tape.stats["rtds_missing"] = True
             yield (tape, store.window_ref(tape.asset, tape.start, tape.end, genome.fair.vol_window_s),
                    boundaries(store, tape.asset, tape.start, tape.end))
 
-    result = run_windows(genome, items(), cfg, features if cache is not None else None)
+    result = run_windows(genome, items(), cfg, features if cache is not None else None,
+                         scorer_offset_s=scorer.offset_s if scorer is not None else None)
+    if scorer is not None:
+        proofs["pmus_observations_sha256"] = _sha(_canon([asdict(row) for row in result.observations]))
     if (v1.evaluation_inputs(data, tokens) != paths or any(v1.stamp(p) != stamps[k] for k, p in paths.items())
             or code_sha256() != spec["code_sha256"]):
         raise ValueError("evaluation input or evaluator changed during replay")
@@ -227,7 +298,7 @@ def replay_snapshot(data: Path, lab: Path | None, registration: dict,
                 **({"tokens_sha256": digests["lab/tokens.jsonl"]} if tokens is not None else {}),
                 "protocol_unbound": binding is None, "protocol_preregistered": registered is not None,
                 "opening_parity": parity, "unsettled_windows": result.unresolved,
-                "receipt_cash_events": result.cash_events}
+                "receipt_cash_events": result.cash_events, **proofs}
     return result, evidence
 
 
