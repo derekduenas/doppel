@@ -116,10 +116,25 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
   .modal input { width:100%; padding:8px 10px; margin:6px 0 12px; border-radius:6px; border:1px solid var(--border2); background:var(--bg); color:var(--text); font-family:ui-monospace,monospace; font-size:12px; }
   .cmd-item { padding:8px 10px; border-radius:6px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; }
   .cmd-item:hover { background:var(--panel2); }
+  .ticker-strip { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding:8px 14px; margin-bottom:12px; background:linear-gradient(90deg,#0c1322,#0f172a,#0c1322); border:1px solid var(--border2); border-radius:9px; font-size:11.5px; }
+  .tk-group { display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  .tk-item { display:flex; align-items:center; gap:6px; }
+  .tk-lbl { color:var(--dim); font-size:10px; text-transform:uppercase; letter-spacing:0.06em; }
+  .tk-val { font-weight:700; color:var(--text); }
+  .led { width:7px; height:7px; border-radius:50%; display:inline-block; }
+  .led-on { background:var(--emerald); box-shadow:0 0 8px var(--emerald); }
+  .led-off { background:var(--red); box-shadow:0 0 8px var(--red); }
+  .tte-wrap { width:84px; height:5px; background:#1e293b; border-radius:99px; overflow:hidden; display:inline-block; vertical-align:middle; margin-left:4px; }
+  .tte-fill { height:100%; background:var(--cyan); transition:width 0.3s linear; }
+  tr.strat-row { cursor:pointer; transition:background 0.12s; }
+  tr.strat-row:hover { background:#111c33; }
+  tr.strat-row.selected { background:#0e2439; outline:1px solid var(--cyan); }
+  #hover-hud { position:fixed; pointer-events:none; display:none; z-index:999; background:rgba(7,11,20,0.94); border:1px solid var(--cyan); border-radius:7px; padding:6px 10px; font-size:11px; color:var(--text); box-shadow:0 10px 30px #00000099; }
 </style>
 </head>
 <body>
 <div id="stale-banner"><span class="mono">STALE TELEMETRY &gt; 3s</span></div>
+<div id="hover-hud" class="mono"></div>
 
 <div class="wrap">
   <div class="topbar">
@@ -140,6 +155,8 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
     <div class="controls">
       <span id="status-pill" class="pill pill-warn">SHADOW / UNARMED</span>
       <span id="reconcile-pill" class="pill pill-cyan">5s RECONCILE: ARMED</span>
+      <button class="btn" id="audio-btn" onclick="toggleAudio()" title="Toggle desk audio chimes">Audio: OFF</button>
+      <button class="btn" onclick="exportCsv()" title="Export fills & P&L to CSV">Export CSV</button>
       <button class="btn" onclick="openCmd()">Commands <span class="kbd mono">⌘K</span></button>
       <button class="btn" onclick="openArmModal()">Arm riskd</button>
       <button class="kill-btn" id="kill-btn" title="Hold 300ms or press Shift+K">
@@ -147,6 +164,19 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
         <span id="kill-label">HOLD TO KILL (Shift+K)</span>
       </button>
     </div>
+  </div>
+
+  <!-- Live Market & APEX Recorder Ticker Strip -->
+  <div class="ticker-strip mono">
+    <div class="tk-group">
+      <div class="tk-item"><span class="tk-lbl">BTC BRTI</span><span class="tk-val" id="tk-brti">--</span><span id="tk-brti-delta" style="font-size:10.5px;color:var(--muted);">--</span></div>
+      <div class="tk-item"><span class="tk-lbl">5m Window</span><span class="tk-val" id="tk-tte">--:--</span><span class="tte-wrap"><span id="tk-tte-bar" class="tte-fill" style="width:0%;"></span></span></div>
+      <div class="tk-item"><span class="tk-lbl">PM US</span><span class="tk-val" id="tk-pmus">-- / --c</span></div>
+      <div class="tk-item"><span class="tk-lbl">Kalshi</span><span class="tk-val" style="color:var(--purple);" id="tk-kalshi">--c</span></div>
+      <div class="tk-item"><span class="tk-lbl">P* Fair</span><span class="tk-val" style="color:var(--cyan);" id="tk-pstar">--c</span></div>
+      <div class="tk-item"><span class="tk-lbl">S6 Lock</span><span class="tk-val" id="tk-s6">--c</span></div>
+    </div>
+    <div class="tk-group" id="tk-recorders" style="font-size:10.5px;color:var(--muted);">Recorders: awaiting status...</div>
   </div>
 
   <div class="kpis">
@@ -262,12 +292,12 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
   <div class="bottom-grid">
     <div class="card">
       <div class="card-hdr">
-        <h2>Capital Ladder &amp; Sealed Genomes</h2>
+        <h2>Founded Edges Leaderboard &amp; Capital Ladder <span id="strat-filter-badge" class="mono" style="font-size:10.5px;color:var(--cyan);margin-left:8px;"></span></h2>
         <input id="genome-filter" placeholder="Filter genome / mode..." style="background:var(--bg2);border:1px solid var(--border2);color:var(--text);padding:4px 8px;border-radius:5px;font-size:11px;width:180px;">
       </div>
       <div style="overflow-x:auto;max-height:310px;overflow-y:auto;">
         <table>
-          <thead><tr><th>Strategy / Genome</th><th>Mode</th><th>Tier</th><th>Inv</th><th>Fills (Win%)</th><th>Realized P&amp;L</th><th>Unrealized</th><th>Fees / LR</th><th>Control</th></tr></thead>
+          <thead><tr><th>Strategy / Edge</th><th>Mode</th><th>Tier</th><th>Inv</th><th>Fills (Win%)</th><th>Realized P&amp;L</th><th>Unrealized</th><th>Fees / LR</th><th>PF / MaxDD</th><th>Control</th></tr></thead>
           <tbody id="ladder-body"></tbody>
         </table>
       </div>
@@ -514,6 +544,42 @@ function drawLatCanvas(hist) {
   });
 }
 
+let audioOn = false, audioCtx = null, lastFillCount = 0, selectedStrat = null;
+function toggleAudio() {
+  audioOn = !audioOn;
+  document.getElementById('audio-btn').textContent = audioOn ? 'Audio: ON' : 'Audio: OFF';
+  if (audioOn && !audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) audioCtx = new AC();
+  }
+  if (audioOn) playTone(660, 0.06, 0.04);
+}
+function playTone(freq, dur, vol) {
+  if (!audioOn || !audioCtx) return;
+  try {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    g.gain.value = vol; g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (_) {}
+}
+function selectStrat(name) {
+  selectedStrat = (selectedStrat === name) ? null : name;
+  document.getElementById('strat-filter-badge').textContent = selectedStrat ? `[FILTERED: ${selectedStrat} · click to clear]` : '';
+  rafDirty = true;
+}
+function exportCsv() {
+  if (!S || !S.telemetry) return;
+  const fills = S.telemetry.recent_fills || [];
+  const header = 'time,strategy,engine,venue,side,price_c,qty,fee_usd,markout_2s_c,net_pnl_usd\n';
+  const rows = fills.map(f => [f.time,f.strategy,f.engine,f.venue,f.side,f.price_c,f.qty,f.fee_usd,f.markout_2s_c,f.net_pnl_usd].join(',')).join('\n');
+  const blob = new Blob([header + rows], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `doppel-v4-fills-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.csv`;
+  a.click();
+}
+
 function escHtml(v) {
   return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
@@ -524,6 +590,39 @@ function renderFrame() {
   if (!S) return;
   if (!rafDirty) return;
   rafDirty = false;
+
+  // Live Market & APEX Recorder Ticker Strip
+  const mkt = (S.telemetry && S.telemetry.market) || {};
+  if (mkt.brti_usd > 0) {
+    document.getElementById('tk-brti').textContent = `$${Number(mkt.brti_usd).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}`;
+    const dUsd = mkt.ptb_usd > 0 ? (mkt.brti_usd - mkt.ptb_usd) : 0;
+    const dEl = document.getElementById('tk-brti-delta');
+    dEl.textContent = `${dUsd >= 0 ? '+' : ''}$${dUsd.toFixed(2)} vs PTB`;
+    dEl.style.color = dUsd >= 0 ? 'var(--emerald)' : 'var(--red)';
+    const tte = Math.max(0, Number(mkt.tte_s || 0));
+    const mm = Math.floor(tte / 60), ss = Math.floor(tte % 60);
+    document.getElementById('tk-tte').textContent = `${String(mm).padStart(2,'0')}:${String(ss).padStart(2,'0')}${tte <= 40 ? ' 3x' : ''}`;
+    const tbar = document.getElementById('tk-tte-bar');
+    tbar.style.width = `${Math.min(100, ((300 - tte) / 300) * 100)}%`;
+    tbar.style.background = tte <= 40 ? 'var(--emerald)' : (tte <= 60 ? 'var(--amber)' : 'var(--cyan)');
+    document.getElementById('tk-pmus').textContent = `${Number(mkt.pmus_bid_c||0).toFixed(1)} / ${Number(mkt.pmus_ask_c||0).toFixed(1)}c`;
+    document.getElementById('tk-kalshi').textContent = `${Number(mkt.kalshi_mid_c||0).toFixed(1)}c`;
+    document.getElementById('tk-pstar').textContent = `${Number(mkt.fair_up_c||0).toFixed(1)}c`;
+    const s6v = Number(mkt.s6_arb_lock_c || 0);
+    const s6El = document.getElementById('tk-s6');
+    s6El.textContent = `${s6v >= 0 ? '+' : ''}${s6v.toFixed(2)}c`;
+    s6El.style.color = s6v >= 1.0 ? 'var(--emerald)' : 'var(--muted)';
+  }
+  const recs = S.recorders || {};
+  const recKeys = Object.keys(recs);
+  if (recKeys.length) {
+    document.getElementById('tk-recorders').innerHTML = recKeys.map(k => {
+      const r = recs[k] || {};
+      const ok = r.connected === true || r.status === 'SHADOW_LIVE';
+      const age = r.age_s != null ? `${Number(r.age_s).toFixed(1)}s` : (ok ? 'LIVE' : 'OFF');
+      return `<span title="${escHtml(r.last_error || 'OK')}"><span class="led ${ok ? 'led-on' : 'led-off'}"></span> ${escHtml(k)} <span style="color:var(--dim);">${escHtml(age)}</span></span>`;
+    }).join('');
+  }
 
   document.body.classList.toggle('halted-chrome', !!S.kill_active);
   document.getElementById('clock').textContent = `UTC ${new Date().toISOString().replace('T',' ').slice(0,19)}`;
@@ -580,8 +679,14 @@ function renderFrame() {
   drawL2Canvas(tel.l2_book);
   drawLatCanvas(lh);
 
-  const openOrders = tel.open_orders || [];
-  const recentFills = tel.recent_fills || [];
+  const allOrders = tel.open_orders || [];
+  const allFills = tel.recent_fills || [];
+  if (allFills.length > lastFillCount && lastFillCount > 0) {
+    playTone(allFills[0].net_pnl_usd >= 0 ? 880 : 330, 0.08, 0.04);
+  }
+  lastFillCount = allFills.length;
+  const openOrders = selectedStrat ? allOrders.filter(o => o.strategy === selectedStrat) : allOrders;
+  const recentFills = selectedStrat ? allFills.filter(f => f.strategy === selectedStrat) : allFills;
   document.getElementById('open-ord-cnt').textContent = openOrders.length;
   document.getElementById('fills-cnt').textContent = recentFills.length;
   const btbl = document.getElementById('blotter-table');
@@ -631,7 +736,9 @@ function renderFrame() {
     const inv = Number(g.inv||0);
     const rpnl = Number(g.realized_pnl_usd||0), upnl = Number(g.unrealized_pnl_usd||0);
     const fees = Number(g.fees_usd||0), lr = Number(g.lr_usd||0);
-    return `<tr>
+    const pf = Number(g.profit_factor||0), mdd = Number(g.max_dd_usd||0);
+    const sel = selectedStrat === g.name ? 'selected' : '';
+    return `<tr class="strat-row ${sel}" onclick="selectStrat('${escHtml(g.name)}')">
       <td><div style="font-weight:600;">${escHtml(g.name)}</div><div class="mono" style="font-size:10px;color:var(--dim);">${escHtml(g.genome_id)} · ${escHtml(g.venue)} ${escHtml(g.horizons)}</div></td>
       <td><span class="tag ${mcls}">${escHtml(g.mode)}</span></td>
       <td><span class="tag ${tcls}">${escHtml(g.tier)}</span></td>
@@ -640,7 +747,8 @@ function renderFrame() {
       <td class="mono" style="color:${pnlColor(rpnl)};font-weight:700;">${fmtUsd(rpnl)}</td>
       <td class="mono" style="color:${pnlColor(upnl)};">${fmtUsd(upnl)}</td>
       <td class="mono" style="color:var(--muted);">-$${fees.toFixed(2)} / +$${lr.toFixed(2)}</td>
-      <td><button class="mini-btn" onclick="genomeAction('${escHtml(g.genome_id)}','demote')">Demote</button></td>
+      <td class="mono" style="color:var(--muted);">${pf > 0 ? pf.toFixed(2)+'x' : '-'} / $${mdd.toFixed(0)}</td>
+      <td><button class="mini-btn" onclick="event.stopPropagation();genomeAction('${escHtml(g.genome_id)}','demote')">Demote</button></td>
     </tr>`;
   }).join('');
 
@@ -740,6 +848,39 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeCmd(); closeArmModal(); }
 });
 document.getElementById('genome-filter').addEventListener('input', () => { rafDirty = true; });
+
+// Interactive Hover Crosshair HUD for P&L and Fair-Value Canvas charts
+(function bindHoverHud() {
+  const hud = document.getElementById('hover-hud');
+  function attach(id, fmtFn) {
+    const cv = document.getElementById(id);
+    if (!cv) return;
+    cv.addEventListener('mousemove', e => {
+      if (!S || !S.telemetry) return;
+      const rect = cv.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const text = fmtFn(frac);
+      if (!text) { hud.style.display = 'none'; return; }
+      hud.textContent = text;
+      hud.style.display = 'block';
+      hud.style.left = Math.min(window.innerWidth - 260, e.clientX + 14) + 'px';
+      hud.style.top = Math.max(10, e.clientY - 34) + 'px';
+    });
+    cv.addEventListener('mouseleave', () => { hud.style.display = 'none'; });
+  }
+  attach('cv-pnl', frac => {
+    const s = S.telemetry.pnl_series || [];
+    if (!s.length) return '';
+    const d = s[Math.min(s.length - 1, Math.floor(frac * s.length))];
+    return `Total ${fmtUsd(d.total)} | Maker ${fmtUsd(d.engine_a)} | Taker ${fmtUsd(d.engine_b)} | S6 ${fmtUsd(d.engine_c)}`;
+  });
+  attach('cv-fair', frac => {
+    const s = S.telemetry.fair_series || [];
+    if (!s.length) return '';
+    const d = s[Math.min(s.length - 1, Math.floor(frac * s.length))];
+    return `P* ${Number(d.p_star_c).toFixed(2)}c | Kalshi ${Number(d.kalshi_c).toFixed(1)}c | PM US ${Number(d.bid_c).toFixed(1)}/${Number(d.ask_c).toFixed(1)}c | Edge ${Number(d.edge_c).toFixed(2)}c`;
+  });
+})();
 </script>
 </body>
 </html>

@@ -800,18 +800,41 @@ def main(argv: list[str] | None = None) -> int:
         "--journal-dir",
         type=Path,
         default=None,
-        help="Tail real doppel-paper journal.jsonl and doppel-core-exec shadow.jsonl files",
+        help="Tail real doppel-paper journal*.jsonl and doppel-core-exec shadow.jsonl files",
+    )
+    parser.add_argument(
+        "--tape-dir",
+        type=Path,
+        default=None,
+        help="Read live APEX tape dir (pmus_books, kalshi_books, ref_brti_live, status.json) for real-time books & Shadow edge eval",
     )
     parser.add_argument("--demo-feed", action="store_true", help="Stream simulated microstructure telemetry locally")
     args = parser.parse_args(argv)
 
     secret = _load_arm_secret(args.arm_secret_file)
-    demo_mode = bool(args.demo_feed) and args.journal_dir is None
+    demo_mode = bool(args.demo_feed) and args.journal_dir is None and args.tape_dir is None
     state = ControlPlaneState(kill_file=args.kill_file, arm_secret=secret, demo_mode=demo_mode)
     if args.repo is not None:
         hydrate_from_repo(state, args.repo)
 
     stop_bg = threading.Event()
+    if args.tape_dir is not None:
+        from .live_tape import LiveTapeFeed
+
+        tape_feed = LiveTapeFeed(state=state, tape_dir=args.tape_dir)
+        tape_feed.poll()
+
+        def _tape_loop() -> None:
+            while not stop_bg.is_set():
+                try:
+                    tape_feed.poll()
+                except Exception as exc:  # noqa: BLE001
+                    with state._lock:
+                        state.log_event("VETO", f"LiveTapeFeed poll error: {exc}")
+                stop_bg.wait(0.75)
+
+        threading.Thread(target=_tape_loop, daemon=True).start()
+
     if args.journal_dir is not None:
         tailer = JournalTailer(state, args.journal_dir)
         tailer.poll()
