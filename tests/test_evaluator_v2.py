@@ -104,3 +104,14 @@ def test_missing_receipt_propagates_to_evaluator_verdict(monkeypatch, tmp_path):
     monkeypatch.setattr(v2, "replay_snapshot", lambda *args, **kwargs: (pending, {"protocol": {"version": 2}}))
     result = v2.evaluate(tmp_path, None, {})
     assert result == {"decision": "UNMEASURED", "p_value": None, "evaluation": {"protocol": {"version": 2}}}
+
+
+def test_post_close_markout_waits_for_settlement_receipt():
+    genome, items, cfg = fixture()
+    rows = zero_delay(items)
+    rows[0] = (*items[0], (v2.Boundary((E + 10) * NS, 100, 101),))
+    cfg = replace(cfg, markouts_s=(300, 320))
+    result = v2.run_windows(genome, rows, cfg, features_factory=features)
+    fill = result.windows[0]["fills"][0]
+    assert fill["markout_c"]["300"] is None
+    assert fill["markout_c"]["320"] == 50
