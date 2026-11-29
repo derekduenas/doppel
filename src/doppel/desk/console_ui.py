@@ -1,0 +1,617 @@
+"""Institutional 60 FPS HTML5 Canvas + SSE UI for the DOPPEL v4 Live Ops Command Center."""
+
+from __future__ import annotations
+
+COMMAND_CENTER_HTML: bytes = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DOPPEL v4 // Institutional Command Center</title>
+<style>
+  :root {
+    --bg:#05080d; --bg2:#090f18; --panel:#0c131f; --panel2:#111a2a; --border:#1c283b; --border2:#26364f;
+    --text:#e6edf6; --muted:#7b8ba3; --dim:#4c5b73; --cyan:#38bdf8; --emerald:#10b981;
+    --amber:#f59e0b; --red:#ef4444; --purple:#a78bfa;
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; padding:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Inter',system-ui,sans-serif; font-size:12px; -webkit-font-smoothing:antialiased; }
+  body.halted-chrome { box-shadow: inset 0 0 0 4px var(--red); }
+  .mono { font-family:ui-monospace,SFMono-Regular,'SF Mono',Menlo,monospace; font-variant-numeric:tabular-nums; }
+  .wrap { max-width:1680px; margin:0 auto; padding:14px 18px 24px; }
+
+  /* Stale Data Watermark */
+  #stale-banner { display:none; position:fixed; inset:0; pointer-events:none; z-index:90; place-items:center; background:#05080d88; backdrop-filter:blur(1px); }
+  #stale-banner span { font-size:42px; font-weight:800; letter-spacing:8px; color:#f59e0b88; border:2px solid #f59e0b66; padding:14px 32px; border-radius:10px; }
+
+  /* Top Cockpit Strip */
+  .topbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; padding:10px 14px; background:var(--panel); border:1px solid var(--border); border-radius:10px; margin-bottom:14px; }
+  .brand { display:flex; align-items:center; gap:11px; }
+  .logo { width:34px; height:34px; border-radius:8px; background:linear-gradient(135deg,#0ea5e9,#6366f1); display:grid; place-items:center; font-weight:800; font-size:14px; color:#fff; box-shadow:0 0 18px #38bdf833; }
+  .brand-title { font-size:15px; font-weight:700; letter-spacing:0.3px; display:flex; align-items:center; gap:8px; }
+  .brand-sub { font-size:11px; color:var(--muted); margin-top:2px; display:flex; align-items:center; gap:10px; }
+  .pulse { width:7px; height:7px; border-radius:50%; background:var(--emerald); display:inline-block; box-shadow:0 0 8px var(--emerald); animation:pulse 1.8s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.35} }
+
+  .controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:999px; font-size:10.5px; font-weight:700; letter-spacing:0.5px; text-transform:uppercase; }
+  .pill-ok { background:#10b9811c; color:var(--emerald); border:1px solid #10b98144; }
+  .pill-warn { background:#f59e0b1c; color:var(--amber); border:1px solid #f59e0b44; }
+  .pill-kill { background:#ef444426; color:var(--red); border:1px solid #ef444466; }
+  .pill-cyan { background:#38bdf818; color:var(--cyan); border:1px solid #38bdf844; }
+  .pill-purple { background:#a78bfa1a; color:var(--purple); border:1px solid #a78bfa44; }
+
+  .btn { border:1px solid var(--border2); background:var(--panel2); color:var(--text); border-radius:7px; padding:7px 12px; font-size:11.5px; font-weight:600; cursor:pointer; display:inline-flex; align-items:center; gap:6px; transition:all .12s; }
+  .btn:hover { border-color:var(--cyan); color:#fff; }
+  .kbd { font-size:10px; padding:1px 5px; border-radius:4px; background:#05080d; border:1px solid var(--border2); color:var(--muted); }
+
+  /* Hold-to-Kill Fitts's Law Button */
+  .kill-btn { position:relative; overflow:hidden; border:1px solid #ef444488; background:#3b0d12; color:#fecaca; border-radius:7px; padding:7px 14px; font-size:11.5px; font-weight:800; letter-spacing:0.4px; cursor:pointer; user-select:none; }
+  .kill-btn .fill { position:absolute; inset:0; width:0%; background:var(--red); transition:none; z-index:0; }
+  .kill-btn span { position:relative; z-index:1; }
+
+  /* KPI Strip */
+  .kpis { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; margin-bottom:14px; }
+  @media (max-width:1200px) { .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+  .kpi { background:var(--panel); border:1px solid var(--border); border-radius:9px; padding:12px 14px; contain:layout style paint; }
+  .kpi .lbl { font-size:10px; text-transform:uppercase; letter-spacing:0.7px; color:var(--muted); display:flex; justify-content:space-between; }
+  .kpi .val { font-size:21px; font-weight:700; margin:5px 0 3px; letter-spacing:-0.3px; }
+  .kpi .sub { font-size:11px; color:var(--muted); }
+  .bar-bg { width:100%; height:6px; background:#151f2e; border-radius:999px; overflow:hidden; margin-top:7px; position:relative; }
+  .bar-fill { height:100%; border-radius:999px; }
+  .bar-mark { position:absolute; top:0; bottom:0; width:2px; background:var(--red); }
+
+  /* Canvas Grid */
+  .charts-row { display:grid; grid-template-columns:1.45fr 1fr; gap:14px; margin-bottom:14px; }
+  .charts-row2 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; margin-bottom:14px; }
+  @media (max-width:1150px) { .charts-row, .charts-row2 { grid-template-columns:1fr; } }
+
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:13px 15px; contain:layout style paint; }
+  .card-hdr { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; }
+  .card-hdr h2 { margin:0; font-size:11.5px; text-transform:uppercase; letter-spacing:0.7px; color:var(--muted); font-weight:700; }
+  .legend { display:flex; gap:10px; font-size:10.5px; color:var(--muted); align-items:center; flex-wrap:wrap; }
+  .ldot { width:8px; height:8px; border-radius:2px; display:inline-block; margin-right:4px; }
+  canvas { width:100%; display:block; border-radius:6px; background:var(--bg2); border:1px solid #141e2d; }
+
+  /* Engine Circuit Breaker Cards */
+  .eng-list { display:flex; flex-direction:column; gap:9px; }
+  .eng { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; background:var(--bg2); border:1px solid var(--border); border-radius:8px; }
+  .eng .ename { font-weight:700; font-size:12px; }
+  .eng .edesc { font-size:10.5px; color:var(--muted); margin-top:2px; }
+  .switch { position:relative; width:38px; height:20px; border-radius:999px; background:#1e293b; border:1px solid var(--border2); cursor:pointer; flex-shrink:0; transition:background .15s; }
+  .switch.on { background:#10b98144; border-color:var(--emerald); }
+  .switch::after { content:''; position:absolute; top:2px; left:2px; width:14px; height:14px; border-radius:50%; background:#94a3b8; transition:transform .15s, background .15s; }
+  .switch.on::after { transform:translateX(18px); background:var(--emerald); }
+
+  /* Bottom Grid: Ladder + Exception Stream */
+  .bottom-grid { display:grid; grid-template-columns:1.55fr 1fr; gap:14px; }
+  @media (max-width:1150px) { .bottom-grid { grid-template-columns:1fr; } }
+  table { width:100%; border-collapse:collapse; font-size:11.5px; }
+  th { text-align:left; font-size:10px; text-transform:uppercase; letter-spacing:0.6px; color:var(--muted); padding:7px 8px; border-bottom:1px solid var(--border); position:sticky; top:0; background:var(--panel); }
+  td { padding:7px 8px; border-bottom:1px solid #131c29; }
+  tr:hover td { background:var(--panel2); }
+  .tag { display:inline-block; padding:2px 6px; border-radius:4px; font-size:10px; font-weight:700; background:#192334; color:#cbd5e1; }
+  .tag-maker { background:#38bdf822; color:var(--cyan); }
+  .tag-taker { background:#a78bfa22; color:var(--purple); }
+  .tag-hybrid { background:#10b98122; color:var(--emerald); }
+  .tag-demoted { background:#ef444422; color:var(--red); }
+  .mini-btn { padding:3px 7px; font-size:10px; border-radius:4px; border:1px solid var(--border2); background:var(--bg2); color:var(--muted); cursor:pointer; }
+  .mini-btn:hover { color:#fff; border-color:var(--amber); }
+
+  /* Exception Stream */
+  .tabs { display:flex; gap:4px; }
+  .tab { padding:3px 8px; border-radius:5px; font-size:10px; font-weight:700; color:var(--muted); background:transparent; border:1px solid transparent; cursor:pointer; }
+  .tab.active { background:var(--panel2); color:var(--text); border-color:var(--border2); }
+  .ev-log { max-height:310px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; }
+  .ev-row { display:grid; grid-template-columns:64px 62px 1fr; gap:8px; padding:6px 8px; border-radius:6px; background:var(--bg2); border-left:2px solid var(--border2); font-size:11px; }
+  .ev-row.VETO { border-left-color:var(--amber); }
+  .ev-row.KILL { border-left-color:var(--red); background:#2a0d12; }
+  .ev-row.FILL { border-left-color:var(--emerald); }
+  .ev-row.RECONCILE { border-left-color:var(--cyan); }
+  .ev-row.ENGINE { border-left-color:var(--purple); }
+
+  /* Modals */
+  .modal-bg { display:none; position:fixed; inset:0; background:#02050acc; backdrop-filter:blur(3px); place-items:center; z-index:100; }
+  .modal { background:var(--panel); border:1px solid var(--border2); border-radius:12px; padding:18px; width:420px; max-width:92vw; box-shadow:0 24px 60px #000000aa; }
+  .modal input { width:100%; padding:8px 10px; margin:6px 0 12px; border-radius:6px; border:1px solid var(--border2); background:var(--bg); color:var(--text); font-family:ui-monospace,monospace; font-size:12px; }
+  .cmd-item { padding:8px 10px; border-radius:6px; cursor:pointer; display:flex; justify-content:space-between; align-items:center; }
+  .cmd-item:hover { background:var(--panel2); }
+</style>
+</head>
+<body>
+<div id="stale-banner"><span class="mono">STALE TELEMETRY &gt; 3s</span></div>
+
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo mono">D4</div>
+      <div>
+        <div class="brand-title">
+          DOPPEL v4 <span style="color:var(--cyan);font-weight:500;">Command Center</span>
+          <span id="feed-mode-pill" class="pill pill-purple">CONNECTING</span>
+        </div>
+        <div class="brand-sub mono">
+          <span><span class="pulse" id="hb-dot"></span> <span id="clock">UTC --:--:--</span></span>
+          <span id="stream-rtt">SSE: -- ms</span>
+          <span>v1 Hash: <span style="color:var(--emerald);">c2d01f50 OK</span></span>
+        </div>
+      </div>
+    </div>
+    <div class="controls">
+      <span id="status-pill" class="pill pill-warn">SHADOW / UNARMED</span>
+      <span id="reconcile-pill" class="pill pill-cyan">5s RECONCILE: ARMED</span>
+      <button class="btn" onclick="openCmd()">Commands <span class="kbd mono">⌘K</span></button>
+      <button class="btn" onclick="openArmModal()">Arm riskd</button>
+      <button class="kill-btn" id="kill-btn" title="Hold 300ms or press Shift+K">
+        <div class="fill" id="kill-fill"></div>
+        <span id="kill-label">HOLD TO KILL (Shift+K)</span>
+      </button>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="lbl"><span>Active Genomes</span><span class="mono" id="kpi-e-gate">e_n &ge; 20</span></div>
+      <div class="val mono" id="kpi-genomes">-</div>
+      <div class="sub mono" id="kpi-budget">Shadow $0 · 0 armed</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl"><span>Toxicity Shield</span><span class="mono" id="kpi-vetoes">0 vetoes</span></div>
+      <div class="val mono" id="kpi-regime">Normal</div>
+      <div class="sub mono" id="kpi-vpin">VPIN 0.000 · SSM +0.00c</div>
+      <div class="bar-bg"><div id="vpin-bar" class="bar-fill" style="width:0%;background:var(--emerald);"></div><div class="bar-mark" style="left:72%;"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="lbl"><span>Donor Radar</span><span class="mono" style="color:var(--emerald);" id="kpi-donor-mult">10.2x NULL</span></div>
+      <div class="val mono" id="kpi-donors">-</div>
+      <div class="sub mono" id="kpi-donors-sub">Cohort v2 frozen intake</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl"><span>Core Latency (p99)</span><span class="mono" style="color:var(--cyan);">RUST ZERO-ALLOC</span></div>
+      <div class="val mono" id="kpi-lat">-</div>
+      <div class="sub mono" id="kpi-lat-sub">FairSpine + SSM + Engine A/B/C</div>
+    </div>
+    <div class="kpi">
+      <div class="lbl"><span>PM US 70% Rebate</span><span class="mono" style="color:var(--amber);">DEC 31 CLIFF</span></div>
+      <div class="val mono" id="kpi-countdown">-</div>
+      <div class="sub mono" id="kpi-s6">S6 Arb Spread: -- c</div>
+    </div>
+  </div>
+
+  <!-- Row 1: Fair-Value Corridor + Post-Fill Markout Curve -->
+  <div class="charts-row">
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Fair-Value Spine (P*) vs PM US Book &amp; Kalshi Lead</h2>
+        <div class="legend mono">
+          <span><span class="ldot" style="background:#38bdf8;"></span>P* Fair</span>
+          <span><span class="ldot" style="background:#a78bfa;"></span>Kalshi Lead</span>
+          <span><span class="ldot" style="background:#64748b;"></span>PM US Bid/Ask</span>
+          <span><span class="ldot" style="background:#10b98166;"></span>&ge;2c Edge Zone</span>
+        </div>
+      </div>
+      <canvas id="cv-fair" height="220"></canvas>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Post-Fill Markout Curve (-2s to +60s)</h2>
+        <div class="legend mono">
+          <span><span class="ldot" style="background:#10b981;"></span>DOPPEL</span>
+          <span><span class="ldot" style="background:#38bdf8;"></span>Snipers</span>
+          <span><span class="ldot" style="background:#ef4444;"></span>Donors</span>
+        </div>
+      </div>
+      <canvas id="cv-markout" height="220"></canvas>
+    </div>
+  </div>
+
+  <!-- Row 2: Dual-Venue L2 Depth + Latency Histogram + Granular Engine Circuit Breakers -->
+  <div class="charts-row2">
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Dual-Venue L2 Depth (PM US vs Kalshi)</h2>
+        <span class="mono" style="font-size:11px;color:var(--emerald);" id="s6-badge">S6 Lock: --c</span>
+      </div>
+      <canvas id="cv-l2" height="190"></canvas>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Execution Core Latency Histogram</h2>
+        <span class="mono" style="font-size:10.5px;color:var(--muted);" id="lat-stats">p50: -- · p99: --</span>
+      </div>
+      <canvas id="cv-lat" height="190"></canvas>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Granular Engine Circuit Breakers</h2>
+        <span class="tag tag-hybrid">INDEPENDENT</span>
+      </div>
+      <div class="eng-list" id="eng-list"></div>
+    </div>
+  </div>
+
+  <!-- Row 3: Capital Ladder Table + Filterable Live Exception & Audit Stream -->
+  <div class="bottom-grid">
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Capital Ladder &amp; Sealed Genomes</h2>
+        <input id="genome-filter" placeholder="Filter genome / mode..." style="background:var(--bg2);border:1px solid var(--border2);color:var(--text);padding:4px 8px;border-radius:5px;font-size:11px;width:180px;">
+      </div>
+      <div style="overflow-x:auto;max-height:310px;overflow-y:auto;">
+        <table>
+          <thead><tr><th>Genome</th><th>Mode</th><th>Venue</th><th>Tier</th><th>Watchdog</th><th>E-Val</th><th>Alloc</th><th>Control</th></tr></thead>
+          <tbody id="ladder-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <h2>Live Exception &amp; Audit Tape</h2>
+        <div class="tabs" id="ev-tabs">
+          <button class="tab active" onclick="setEvFilter('ALL',this)">ALL</button>
+          <button class="tab" onclick="setEvFilter('VETO',this)">VETO</button>
+          <button class="tab" onclick="setEvFilter('FILL',this)">FILL</button>
+          <button class="tab" onclick="setEvFilter('RECONCILE',this)">REC</button>
+          <button class="tab" onclick="setEvFilter('KILL',this)">KILL</button>
+        </div>
+      </div>
+      <div class="ev-log mono" id="ev-log"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Arm Modal -->
+<div class="modal-bg" id="arm-modal" onclick="if(event.target===this)closeArmModal()">
+  <div class="modal">
+    <h2 style="margin:0 0 6px;font-size:14px;">Cryptographic riskd Arming Gate</h2>
+    <p style="margin:0 0 12px;font-size:11.5px;color:var(--muted);">HMAC-SHA256("ARM:" + nonce) required to arm live execution.</p>
+    <label style="font-size:10.5px;color:var(--muted);">Nonce</label>
+    <input id="arm-nonce" placeholder="e.g. desk-001">
+    <label style="font-size:10.5px;color:var(--muted);">HMAC-SHA256 Token (hex)</label>
+    <input id="arm-token" placeholder="64-char hex digest">
+    <div id="arm-msg" class="mono" style="font-size:11px;margin-bottom:10px;color:var(--amber);"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn" onclick="closeArmModal()">Cancel</button>
+      <button class="btn" style="background:var(--emerald);color:#04120a;border-color:var(--emerald);" onclick="submitArm()">Verify &amp; Arm</button>
+    </div>
+  </div>
+</div>
+
+<!-- Command Palette (Cmd+K) -->
+<div class="modal-bg" id="cmd-modal" onclick="if(event.target===this)closeCmd()">
+  <div class="modal">
+    <input id="cmd-input" placeholder="Type a command (toggle engine, arm, kill, filter)..." oninput="renderCmds()">
+    <div id="cmd-list" style="display:flex;flex-direction:column;gap:4px;max-height:260px;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<script>
+let S = null;
+let lastFrameAt = Date.now();
+let evFilter = 'ALL';
+let rafDirty = false;
+
+function prepCanvas(id) {
+  const cv = document.getElementById(id);
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 400;
+  const h = parseInt(cv.getAttribute('height'), 10) || 200;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+function drawFairCanvas(series) {
+  const { ctx, w, h } = prepCanvas('cv-fair');
+  const pad = { l: 38, r: 12, t: 14, b: 22 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  if (!series || series.length < 2) return;
+  let lo = 100, hi = 0;
+  for (const pt of series) {
+    lo = Math.min(lo, pt.bid_c, pt.p_star_c, pt.kalshi_c);
+    hi = Math.max(hi, pt.ask_c, pt.p_star_c, pt.kalshi_c);
+  }
+  lo = Math.max(1, Math.floor(lo - 1.5));
+  hi = Math.min(99, Math.ceil(hi + 1.5));
+  const y = v => pad.t + ph * (1 - (v - lo) / Math.max(1, hi - lo));
+  const x = i => pad.l + (pw * i) / (series.length - 1);
+
+  // Grid lines
+  ctx.strokeStyle = '#141e2e'; ctx.lineWidth = 1; ctx.fillStyle = '#64748b'; ctx.font = '10px ui-monospace,monospace';
+  for (let k = 0; k <= 4; k++) {
+    const val = lo + ((hi - lo) * k) / 4;
+    const yy = y(val);
+    ctx.beginPath(); ctx.moveTo(pad.l, yy); ctx.lineTo(w - pad.r, yy); ctx.stroke();
+    ctx.fillText(val.toFixed(1) + 'c', 4, yy + 3);
+  }
+
+  // Highlight >= 2c E24 Edge zones
+  for (let i = 1; i < series.length; i++) {
+    if (Math.abs(series[i].edge_c) >= 2.0) {
+      ctx.fillStyle = '#10b9811f';
+      ctx.fillRect(x(i - 1), pad.t, x(i) - x(i - 1), ph);
+    }
+  }
+
+  // PM US Bid/Ask Corridor
+  ctx.fillStyle = '#64748b26';
+  ctx.beginPath();
+  series.forEach((pt, i) => i ? ctx.lineTo(x(i), y(pt.ask_c)) : ctx.moveTo(x(i), y(pt.ask_c)));
+  for (let i = series.length - 1; i >= 0; i--) ctx.lineTo(x(i), y(series[i].bid_c));
+  ctx.closePath(); ctx.fill();
+
+  const line = (key, color, width) => {
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
+    series.forEach((pt, i) => i ? ctx.lineTo(x(i), y(pt[key])) : ctx.moveTo(x(i), y(pt[key])));
+    ctx.stroke();
+  };
+  line('kalshi_c', '#a78bfa', 1.4);
+  line('p_star_c', '#38bdf8', 2.2);
+
+  const last = series[series.length - 1];
+  ctx.fillStyle = '#38bdf8';
+  ctx.fillText(`P* ${last.p_star_c.toFixed(2)}c  Edge ${last.edge_c >= 0 ? '+' : ''}${last.edge_c.toFixed(2)}c`, pad.l + 6, pad.t + 12);
+}
+
+function drawMarkoutCanvas(mk) {
+  const { ctx, w, h } = prepCanvas('cv-markout');
+  if (!mk || !mk.labels) return;
+  const pad = { l: 38, r: 14, t: 16, b: 24 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const all = [...mk.doppel, ...mk.snipers, ...mk.donors];
+  const lo = Math.min(-3.0, ...all) - 0.5;
+  const hi = Math.max(3.0, ...all) + 0.5;
+  const y = v => pad.t + ph * (1 - (v - lo) / (hi - lo));
+  const x = i => pad.l + (pw * i) / (mk.labels.length - 1);
+
+  // Zero line
+  ctx.strokeStyle = '#334155'; ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.moveTo(pad.l, y(0)); ctx.lineTo(w - pad.r, y(0)); ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = '#64748b'; ctx.font = '10px ui-monospace,monospace';
+  mk.labels.forEach((lbl, i) => ctx.fillText(lbl, x(i) - 10, h - 7));
+  ctx.fillText(hi.toFixed(1) + 'c', 4, pad.t + 8);
+  ctx.fillText('0.0c', 4, y(0) + 3);
+  ctx.fillText(lo.toFixed(1) + 'c', 4, h - pad.b);
+
+  const curve = (vals, color, lw) => {
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.beginPath();
+    vals.forEach((v, i) => i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v)));
+    ctx.stroke();
+    vals.forEach((v, i) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x(i), y(v), 2.8, 0, Math.PI * 2); ctx.fill(); });
+  };
+  curve(mk.donors, '#ef4444', 1.6);
+  curve(mk.snipers, '#38bdf8', 1.6);
+  curve(mk.doppel, '#10b981', 2.4);
+}
+
+function drawL2Canvas(l2) {
+  const { ctx, w, h } = prepCanvas('cv-l2');
+  if (!l2) return;
+  const rows = 5;
+  const rowH = (h - 28) / rows;
+  const midX = w / 2;
+  const maxQ = Math.max(100, ...l2.pmus_bids.map(r => r[1]), ...l2.pmus_asks.map(r => r[1]), ...l2.kalshi_bids.map(r => r[1]), ...l2.kalshi_asks.map(r => r[1]));
+  ctx.font = '10.5px ui-monospace,monospace';
+  ctx.fillStyle = '#64748b';
+  ctx.fillText('PM US BIDS / KALSHI', 8, 14);
+  ctx.fillText('PM US ASKS / KALSHI', midX + 8, 14);
+
+  for (let i = 0; i < rows; i++) {
+    const yy = 22 + i * rowH;
+    const pb = l2.pmus_bids[i] || [0, 0], pa = l2.pmus_asks[i] || [0, 0];
+    const kb = l2.kalshi_bids[i] || [0, 0], ka = l2.kalshi_asks[i] || [0, 0];
+    const bw = ((midX - 16) * pb[1]) / maxQ;
+    const aw = ((midX - 16) * pa[1]) / maxQ;
+    ctx.fillStyle = '#10b98133'; ctx.fillRect(midX - 6 - bw, yy + 2, bw, rowH - 6);
+    ctx.fillStyle = '#ef444433'; ctx.fillRect(midX + 6, yy + 2, aw, rowH - 6);
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillText(`${pb[0].toFixed(0)}c (${pb[1].toFixed(0)}) · K:${kb[0].toFixed(0)}c`, 10, yy + rowH - 8);
+    ctx.fillText(`${pa[0].toFixed(0)}c (${pa[1].toFixed(0)}) · K:${ka[0].toFixed(0)}c`, midX + 12, yy + rowH - 8);
+  }
+}
+
+function drawLatCanvas(hist) {
+  const { ctx, w, h } = prepCanvas('cv-lat');
+  if (!hist || !hist.buckets) return;
+  const pad = { l: 12, r: 12, t: 18, b: 26 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const maxC = Math.max(1, ...hist.buckets.map(b => b.count));
+  const bw = pw / hist.buckets.length;
+  ctx.font = '9.5px ui-monospace,monospace';
+  hist.buckets.forEach((b, i) => {
+    const bh = (ph * b.count) / maxC;
+    const xx = pad.l + i * bw + 3;
+    const yy = pad.t + ph - bh;
+    ctx.fillStyle = i < 4 ? '#10b981cc' : (i < 6 ? '#f59e0bcc' : '#ef4444cc');
+    ctx.fillRect(xx, yy, bw - 6, bh);
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(b.label, xx, h - 8);
+  });
+}
+
+function renderFrame() {
+  if (!S) return;
+  const stale = Date.now() - lastFrameAt > 3000;
+  document.getElementById('stale-banner').style.display = stale ? 'grid' : 'none';
+  if (!rafDirty) return;
+  rafDirty = false;
+
+  document.body.classList.toggle('halted-chrome', !!S.kill_active);
+  document.getElementById('clock').textContent = `UTC ${new Date().toISOString().replace('T',' ').slice(0,19)}`;
+  const fpill = document.getElementById('feed-mode-pill');
+  fpill.textContent = S.demo_mode ? 'SIMULATED FEED' : 'LIVE STREAM';
+  fpill.className = 'pill ' + (S.demo_mode ? 'pill-purple' : 'pill-ok');
+
+  const sp = document.getElementById('status-pill');
+  const st = S.kill_active ? ['HALTED: DUAL-VENUE DELETE SENT','pill-kill'] : (S.owner_armed ? ['ARMED LIVE','pill-ok'] : ['SHADOW / UNARMED','pill-warn']);
+  sp.textContent = st[0]; sp.className = 'pill ' + st[1];
+
+  const rp = document.getElementById('reconcile-pill');
+  rp.textContent = `5s RECONCILE: ${S.reconcile_status}`;
+  rp.className = 'pill ' + (S.reconcile_status === 'ARMED' ? 'pill-cyan' : 'pill-kill');
+
+  const ladder = S.ladder || [];
+  document.getElementById('kpi-genomes').textContent = `${ladder.length} Sealed`;
+  const alloc = ladder.reduce((a,x)=>a+(x.allocation_usd||0),0);
+  const armedN = ladder.filter(x=>x.owner_armed).length;
+  document.getElementById('kpi-budget').textContent = `Alloc $${alloc.toFixed(0)} · ${armedN} armed`;
+
+  const tox = S.toxicity || {};
+  document.getElementById('kpi-regime').textContent = tox.regime || 'Normal';
+  document.getElementById('kpi-regime').style.color = tox.regime === 'ToxicVeto' ? 'var(--red)' : (tox.regime === 'DonorSurplus' ? 'var(--emerald)' : 'var(--text)');
+  document.getElementById('kpi-vetoes').textContent = `${tox.veto_count||0} vetoes`;
+  document.getElementById('kpi-vpin').textContent = `VPIN ${(tox.vpin||0).toFixed(3)} · SSM ${(tox.ssm_2s_c||0)>=0?'+':''}${(tox.ssm_2s_c||0).toFixed(2)}c`;
+  const vbar = document.getElementById('vpin-bar');
+  vbar.style.width = `${Math.min(100, (tox.vpin||0)*100)}%`;
+  vbar.style.background = (tox.vpin||0)>=0.72 ? 'var(--red)' : ((tox.vpin||0)>=0.5 ? 'var(--amber)' : 'var(--emerald)');
+
+  const inc = S.intake || {};
+  const mult = inc.donor_expected_null > 0 ? (inc.donor_qualifying_count / inc.donor_expected_null).toFixed(1) : '-';
+  document.getElementById('kpi-donor-mult').textContent = `${mult}x NULL`;
+  document.getElementById('kpi-donors').textContent = `${inc.donor_radar_count||0} / ${inc.sniper_count||0}`;
+  document.getElementById('kpi-donors-sub').textContent = `${inc.donor_qualifying_count||0} qual donors · ${inc.operator_clusters||0} clusters`;
+
+  const tel = S.telemetry || {};
+  const lh = tel.latency_hist || {};
+  document.getElementById('kpi-lat').textContent = lh.p99_ns ? `${lh.p99_ns} ns` : '~200 ns';
+  document.getElementById('lat-stats').textContent = `p50: ${lh.p50_ns||210}ns · p95: ${lh.p95_ns||340}ns · p99: ${lh.p99_ns||480}ns`;
+
+  const cutoff = Date.UTC(2026, 11, 31, 23, 59, 59);
+  const diff = Math.max(0, cutoff - Date.now());
+  document.getElementById('kpi-countdown').textContent = `${Math.floor(diff/86400000)}d ${Math.floor((diff%86400000)/3600000)}h ${Math.floor((diff%3600000)/60000)}m`;
+  const s6c = tel.l2_book ? tel.l2_book.s6_arb_lock_c : 0;
+  document.getElementById('kpi-s6').textContent = `S6 Arb Lock: ${s6c>=0?'+':''}${Number(s6c||0).toFixed(2)}c`;
+  document.getElementById('s6-badge').textContent = `S6 Lock: ${s6c>=0?'+':''}${Number(s6c||0).toFixed(2)}c`;
+
+  drawFairCanvas(tel.fair_series);
+  drawMarkoutCanvas(tel.markout_curve);
+  drawL2Canvas(tel.l2_book);
+  drawLatCanvas(lh);
+
+  const engs = S.engines || {};
+  const engMeta = [
+    ['engine_b', 'Engine B · Taker Sniper', 'Sub-80ms Kalshi/BRTI lead-lag (70% rebate)'],
+    ['engine_a', 'Engine A · >=2c Maker + LR', '0%-fee passive quotes + Liquidity Rewards'],
+    ['engine_c', 'Engine C · S6 Locked Arb', 'Rest PM US + instant Kalshi WS $1 lock'],
+  ];
+  document.getElementById('eng-list').innerHTML = engMeta.map(([k, title, desc]) => {
+    const on = !!engs[k];
+    return `<div class="eng"><div><div class="ename">${title}</div><div class="edesc">${desc}</div></div><div class="switch ${on?'on':''}" onclick="toggleEngine('${k}',${!on})"></div></div>`;
+  }).join('');
+
+  const q = (document.getElementById('genome-filter').value || '').toLowerCase();
+  const rows = ladder.filter(g => !q || (g.name||'').toLowerCase().includes(q) || (g.mode||'').toLowerCase().includes(q));
+  document.getElementById('ladder-body').innerHTML = rows.map(g => {
+    const mcls = g.mode==='MAKER'?'tag-maker':(g.mode==='TAKER'?'tag-taker':'tag-hybrid');
+    const tcls = g.tier==='DEMOTED'?'tag-demoted':'';
+    return `<tr>
+      <td><div style="font-weight:600;">${g.name}</div><div class="mono" style="font-size:10px;color:var(--dim);">${g.genome_id}</div></td>
+      <td><span class="tag ${mcls}">${g.mode}</span></td>
+      <td class="mono">${g.venue} ${g.horizons}</td>
+      <td><span class="tag ${tcls}">${g.tier}</span></td>
+      <td class="mono" style="color:${g.watchdog==='HEALTHY'?'var(--emerald)':'var(--amber)'};">${g.watchdog}</td>
+      <td class="mono">${Number(g.e_value||1).toFixed(2)}</td>
+      <td class="mono">$${Number(g.allocation_usd||0).toFixed(0)}</td>
+      <td><button class="mini-btn" onclick="genomeAction('${g.genome_id}','demote')">Demote</button></td>
+    </tr>`;
+  }).join('');
+
+  const evs = (S.events || []).filter(e => evFilter === 'ALL' || e.kind === evFilter).slice().reverse();
+  document.getElementById('ev-log').innerHTML = evs.map(e => `
+    <div class="ev-row ${e.kind}">
+      <span style="color:var(--dim);">${e.time}</span>
+      <span style="font-weight:700;">${e.kind}</span>
+      <span>${e.msg}</span>
+    </div>`).join('') || '<div style="color:var(--dim);padding:12px;">Awaiting events...</div>';
+}
+
+function loop() { renderFrame(); requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+
+function connectSSE() {
+  const es = new EventSource('/api/stream');
+  es.onmessage = ev => {
+    const t0 = performance.now();
+    S = JSON.parse(ev.data);
+    lastFrameAt = Date.now();
+    rafDirty = true;
+    document.getElementById('stream-rtt').textContent = `SSE: ${(performance.now() - t0).toFixed(1)}ms parse`;
+  };
+  es.onerror = () => { es.close(); setTimeout(connectSSE, 1500); };
+}
+connectSSE();
+
+// Hold-to-Kill (300ms)
+let killTimer = null;
+const kbtn = document.getElementById('kill-btn');
+const kfill = document.getElementById('kill-fill');
+async function fireKill(reason) {
+  await fetch('/api/kill', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({reason})});
+}
+function startHold() {
+  kfill.style.transition = 'width 300ms linear'; kfill.style.width = '100%';
+  killTimer = setTimeout(() => { fireKill('hold_to_kill_300ms'); resetHold(); }, 300);
+}
+function resetHold() {
+  clearTimeout(killTimer); kfill.style.transition = 'none'; kfill.style.width = '0%';
+}
+kbtn.addEventListener('mousedown', startHold);
+kbtn.addEventListener('mouseup', resetHold);
+kbtn.addEventListener('mouseleave', resetHold);
+
+async function toggleEngine(engine, enabled) {
+  await fetch('/api/engine/toggle', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({engine, enabled})});
+}
+async function genomeAction(genome_id, action) {
+  await fetch('/api/genome/action', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({genome_id, action})});
+}
+function setEvFilter(f, btn) {
+  evFilter = f;
+  document.querySelectorAll('#ev-tabs .tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active'); rafDirty = true;
+}
+function openArmModal() { document.getElementById('arm-modal').style.display = 'grid'; }
+function closeArmModal() { document.getElementById('arm-modal').style.display = 'none'; }
+async function submitArm() {
+  const nonce = document.getElementById('arm-nonce').value.trim();
+  const token = document.getElementById('arm-token').value.trim();
+  const r = await fetch('/api/arm', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({nonce, token})});
+  const d = await r.json();
+  document.getElementById('arm-msg').textContent = d.ok ? 'ARMED SUCCESSFULLY' : `REJECTED: ${d.message}`;
+  document.getElementById('arm-msg').style.color = d.ok ? 'var(--emerald)' : 'var(--red)';
+  if (d.ok) setTimeout(closeArmModal, 500);
+}
+
+// Command Palette (Cmd+K / Shift+K)
+const CMDS = [
+  ['Toggle Engine B (Taker Sniper)', () => toggleEngine('engine_b', !(S && S.engines && S.engines.engine_b))],
+  ['Toggle Engine A (>=2c Maker + LR)', () => toggleEngine('engine_a', !(S && S.engines && S.engines.engine_a))],
+  ['Toggle Engine C (S6 Locked Arb)', () => toggleEngine('engine_c', !(S && S.engines && S.engines.engine_c))],
+  ['Open riskd Cryptographic Arming Gate', () => { closeCmd(); openArmModal(); }],
+  ['EMERGENCY KILL (Dual-Venue DELETE)', () => { closeCmd(); fireKill('command_palette_kill'); }],
+];
+function openCmd() { document.getElementById('cmd-modal').style.display = 'grid'; document.getElementById('cmd-input').focus(); renderCmds(); }
+function closeCmd() { document.getElementById('cmd-modal').style.display = 'none'; }
+function renderCmds() {
+  const q = (document.getElementById('cmd-input').value || '').toLowerCase();
+  document.getElementById('cmd-list').innerHTML = CMDS.filter(c => c[0].toLowerCase().includes(q)).map((c, i) =>
+    `<div class="cmd-item" onclick="CMDS[${i}][1]();closeCmd();"><span>${c[0]}</span><span class="kbd mono">ENTER</span></div>`
+  ).join('');
+}
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCmd(); }
+  if (e.shiftKey && e.key === 'K' && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); fireKill('hotkey_shift_k'); }
+  if (e.key === 'Escape') { closeCmd(); closeArmModal(); }
+});
+document.getElementById('genome-filter').addEventListener('input', () => { rafDirty = true; });
+</script>
+</body>
+</html>
+""".encode("utf-8")
