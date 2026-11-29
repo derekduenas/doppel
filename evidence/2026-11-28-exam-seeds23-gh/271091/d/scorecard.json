@@ -1,0 +1,398 @@
+{
+  "range": [
+    1795672800,
+    1795683600,
+    1795694400
+  ],
+  "stream": "clob_btc_5m",
+  "seed": 271091,
+  "input_preflight": {
+    "range": [
+      1795672800,
+      1795683600,
+      1795694400
+    ],
+    "stream": "clob_btc_5m",
+    "train": {
+      "expected": 36,
+      "mapped": 36,
+      "resolved": 36,
+      "book_pairs": 36
+    },
+    "holdout": {
+      "expected": 36,
+      "mapped": 36,
+      "resolved": 36,
+      "book_pairs": 36
+    },
+    "tokens_sha256": "7f4e995fa7f11f9a2f326170967076161016272dd0b60e6795f7108ca03e3809",
+    "segment_sha256": {
+      "20261126/06.dtape.zst": "6f32f771011ac3c96dfda1ca615bf7d660ccae9d28077fbbd99bc3cc4048a398",
+      "20261126/07.dtape.zst": "44207aafd4579a90489abbcd0e1c4421ad17fbeddbc886f7f0006d411331a749",
+      "20261126/08.dtape.zst": "bdd5184849ec69d3fded6717f5acff8876c69011770786bd0bce35676605e671",
+      "20261126/09.dtape.zst": "439be5cb5e82304fa2bd5827120752e814cc3845b305b4a711be5fb6da6f7f1b",
+      "20261126/10.dtape.zst": "d039678d81326687943d22ffce1fc57af00264dc3d9989279b148c913e8bdd18",
+      "20261126/11.dtape.zst": "4c7b7a6bc2df62e9da4ce8c1c9427570a429d0d1d73cc210c4990d479c365a1c"
+    }
+  },
+  "policy_params_sha256": "e6a7faf116359eb7a70e270421be80a5595135d1e9d03fc5256c95af9b273f3f",
+  "scorecard_schema": 2,
+  "holdout_window_starts": 36,
+  "fidelity_readable": false,
+  "strategies": {
+    "d": {
+      "policy": "touch_ladder",
+      "params": {
+        "levels_c": [
+          0,
+          2,
+          4
+        ],
+        "sizes": [
+          83,
+          86,
+          89
+        ]
+      },
+      "wallet": "0xa66ab1c8119df23cb6acdaf18c772635b226e438",
+      "truth": {
+        "orders": 84115,
+        "landed": 77193,
+        "maker_landed": 77193,
+        "skew_c_per_contract": 0.0,
+        "maker_filled": 16454,
+        "fill_ratio": 0.21315404246499034,
+        "status": {
+          "filled": 14534,
+          "cancelled": 62659,
+          "rejected:post_only": 4903,
+          "rejected:cancelled_in_flight": 1440,
+          "rejected:own_level_taken": 579
+        },
+        "fills": 56742,
+        "fill_via": {
+          "book_cross": 39902,
+          "trade": 16840
+        },
+        "repost_gap_s_p50": 0.107,
+        "cancel_life_ms_p50": 607.0,
+        "unfilled_cancel_life_ms_p50": 605.0,
+        "rest_ms_p50": {
+          "filled": 605.0,
+          "cancelled_after_fill": 650.0
+        },
+        "offset_c_p50": {
+          "bid": -2.0,
+          "ask": 2.0
+        },
+        "taker_share_of_shares": 0.0,
+        "pnl_usd": -29494.5193,
+        "fills_unsettled": 0,
+        "inventory_end": {
+          "btc-updown-5m-1795672800": 1032.0,
+          "btc-updown-5m-1795673100": 238.19,
+          "btc-updown-5m-1795673400": 2224.42,
+          "btc-updown-5m-1795673700": 1167.88,
+          "btc-updown-5m-1795674000": -2137.85,
+          "btc-updown-5m-1795674300": -1855.33,
+          "btc-updown-5m-1795674600": -3454.4,
+          "btc-updown-5m-1795674900": 369.22,
+          "btc-updown-5m-1795675200": 1299.3,
+          "btc-updown-5m-1795675500": 1178.0,
+          "btc-updown-5m-1795675800": -4059.57,
+          "btc-updown-5m-1795676100": -1529.31,
+          "btc-updown-5m-1795676400": 2341.38,
+          "btc-updown-5m-1795676700": 3013.74,
+          "btc-updown-5m-1795677000": -4512.8,
+          "btc-updown-5m-1795677300": -3535.28,
+          "btc-updown-5m-1795677600": -3130.43,
+          "btc-updown-5m-1795677900": 1776.24,
+          "btc-updown-5m-1795678200": 3271.39,
+          "btc-updown-5m-1795678500": -1582.68,
+          "btc-updown-5m-1795678800": -1604.29,
+          "btc-updown-5m-1795679100": 2359.42,
+          "btc-updown-5m-1795679400": 1606.94,
+          "btc-updown-5m-1795679700": 2403.35,
+          "btc-updown-5m-1795680000": -1977.8,
+          "btc-updown-5m-1795680300": -3478.29,
+          "btc-updown-5m-1795680600": 2588.24,
+          "btc-updown-5m-1795680900": -3870.73,
+          "btc-updown-5m-1795681200": -2477.05,
+          "btc-updown-5m-1795681500": 2892.69,
+          "btc-updown-5m-1795681800": 1329.67,
+          "btc-updown-5m-1795682100": -2102.73,
+          "btc-updown-5m-1795682400": -1744.16,
+          "btc-updown-5m-1795682700": -2848.5,
+          "btc-updown-5m-1795683000": 3212.48,
+          "btc-updown-5m-1795683300": 2930.79,
+          "btc-updown-5m-1795683600": 3125.65,
+          "btc-updown-5m-1795683900": -1680.29,
+          "btc-updown-5m-1795684200": -2690.46,
+          "btc-updown-5m-1795684500": 3877.31,
+          "btc-updown-5m-1795684800": 2107.19,
+          "btc-updown-5m-1795685100": 3035.29,
+          "btc-updown-5m-1795685400": -2274.66,
+          "btc-updown-5m-1795685700": -3442.81,
+          "btc-updown-5m-1795686000": -1974.23,
+          "btc-updown-5m-1795686300": -2610.17,
+          "btc-updown-5m-1795686600": 5021.83,
+          "btc-updown-5m-1795686900": 2517.16,
+          "btc-updown-5m-1795687200": 2056.13,
+          "btc-updown-5m-1795687500": -3992.53,
+          "btc-updown-5m-1795687800": -2452.03,
+          "btc-updown-5m-1795688100": 3139.63,
+          "btc-updown-5m-1795688400": 1781.52,
+          "btc-updown-5m-1795688700": 1668.75,
+          "btc-updown-5m-1795689000": 2418.41,
+          "btc-updown-5m-1795689300": 1976.97,
+          "btc-updown-5m-1795689600": 2818.02,
+          "btc-updown-5m-1795689900": 1560.34,
+          "btc-updown-5m-1795690200": -5937.68,
+          "btc-updown-5m-1795690500": -4016.09,
+          "btc-updown-5m-1795690800": 968.65,
+          "btc-updown-5m-1795691100": -269.15,
+          "btc-updown-5m-1795691400": -3816.77,
+          "btc-updown-5m-1795691700": -3768.4,
+          "btc-updown-5m-1795692000": -1070.8,
+          "btc-updown-5m-1795692300": 1643.15,
+          "btc-updown-5m-1795692600": -3145.52,
+          "btc-updown-5m-1795692900": -1562.59,
+          "btc-updown-5m-1795693200": -2042.77,
+          "btc-updown-5m-1795693500": 1797.04,
+          "btc-updown-5m-1795693800": 3532.95,
+          "btc-updown-5m-1795694100": -294.87
+        },
+        "sizes": [
+          83.0,
+          86.0,
+          89.0
+        ]
+      },
+      "sim_s": 1164.7,
+      "train_visible_maker_orders": 8571,
+      "sim_cpu_s": 1164.3,
+      "rss_mb_after_sim": 651.3,
+      "tools": {
+        "exit": {
+          "ordermatch": 0,
+          "orderreplay": 0,
+          "profile": 0,
+          "ordermatch-train": 0,
+          "rulefit": 1
+        },
+        "rss_mb": {
+          "ordermatch": 651.3,
+          "orderreplay": 651.3,
+          "profile": 651.3,
+          "ordermatch-train": 651.3,
+          "rulefit": 651.3
+        }
+      },
+      "pipeline": {
+        "visible_maker_orders": 16454,
+        "truth_outcomes_of_visible": {
+          "filled": 14534,
+          "cancelled": 1920
+        },
+        "ordermatch_observable": 2,
+        "ordermatch_matched": 1,
+        "ordermatch_match_rate": 0.5,
+        "ordermatch_placebo_rate": 0.0,
+        "ordermatch_outcomes": {
+          "unknown:censored": 1,
+          "filled:chain": 4
+        },
+        "orderreplay_pessimistic_ratio": 1.0,
+        "orderreplay_n": 4,
+        "bracket_violations": {
+          "pessimistic_overfilled": 0,
+          "optimistic_underfilled": 0
+        },
+        "pessimistic_overfill_causes": {}
+      },
+      "fidelity_reason": null
+    }
+  },
+  "cells": {
+    "touch_ladder": {
+      "size_rule": {
+        "truth": [
+          83.0,
+          86.0,
+          89.0
+        ],
+        "recovered": [
+          83.0,
+          86.0,
+          89.0
+        ],
+        "status": "claim",
+        "ci_covers_truth": null,
+        "category": "correct",
+        "tool": "profile"
+      },
+      "price_reference": {
+        "truth": "touch",
+        "recovered": null,
+        "status": "claim",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "tie_with": {
+          "bid": null,
+          "ask": null
+        }
+      },
+      "price_offset": {
+        "truth": {
+          "bid": -2.0,
+          "ask": 2.0
+        },
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "complete_sides": false
+      },
+      "skew": {
+        "truth": 0.0,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "complete_sides": false
+      },
+      "cadence": {
+        "truth": 0.107,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit+profile",
+        "stated": "UNKNOWN",
+        "method": "gap between filled orders",
+        "interval": null,
+        "upper_bound": null,
+        "bound_holds": null,
+        "bias": "fill-conditional upper bound"
+      },
+      "cancel_rule": {
+        "truth": 607.0,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit+profile",
+        "stated": null,
+        "method": null,
+        "interval": null,
+        "upper_bound": null,
+        "bound_holds": null,
+        "bias": null
+      },
+      "ladder": {
+        "truth": true,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "stated": "unknown",
+        "ladder_share": 0.0,
+        "floor_ms": 1000.0
+      },
+      "fill_footprint": {
+        "truth": 0.21315404246499034,
+        "recovered": 0.9188,
+        "status": "hedged",
+        "ci_covers_truth": null,
+        "category": "wrong",
+        "tool": "profile"
+      },
+      "copyability": {
+        "truth": null,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "correctly_unknown",
+        "tool": "profile"
+      },
+      "fidelity_verdict": {
+        "truth": "n/a",
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "not_scored",
+        "tool": "fidelity",
+        "decision": null,
+        "by_gate": false,
+        "state": "not_run"
+      },
+      "explained_by_observed_inputs": {
+        "truth": true,
+        "recovered": null,
+        "status": "hedged",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit+fidelity",
+        "genome_emitted": false,
+        "fidelity": null,
+        "fidelity_state": "not_run",
+        "reasons": [
+          "incomplete controlled fill state prevents checking executable inventory and risk limits",
+          "side: undetermined, fewer than 3 windows with >= 4 visible orders (balanced accuracy None, interval None)",
+          "price: held-out skill interval must exceed zero (skill None, CI None)",
+          "the executable draft lacks positive held-out quote-price skill against training side medians",
+          "timing: held-out participation skill interval must exceed 0.05 (skill None, CI None)",
+          "placement clock lacks a passing real and shifted-placebo comparison for the fit interval"
+        ],
+        "side": {
+          "windows": 1,
+          "windows_judged": 0,
+          "min_orders_per_window": 4,
+          "null": "balanced accuracy 0.5",
+          "kind": "undetermined",
+          "explained": null,
+          "reason": "fewer than 3 windows with >= 4 visible orders"
+        },
+        "timing": {
+          "value": null,
+          "n": 0,
+          "clusters": null,
+          "ci95": null,
+          "oos": null,
+          "null": "one presence rate for every cell (the pre-test windows' rate)",
+          "reason": "no grid cell with a known book",
+          "explained": null,
+          "skill_min": 0.05
+        }
+      }
+    }
+  },
+  "subjects_with_fidelity_verdict": [],
+  "totals": {
+    "categories": {
+      "correct": 1,
+      "missed": 7,
+      "wrong": 1,
+      "correctly_unknown": 1,
+      "not_scored": 1
+    },
+    "cells_with_true_value": 9,
+    "confident_claims": 1,
+    "fidelity_states": {
+      "not_run": 1
+    },
+    "recovery_accuracy": 0.1111,
+    "false_confidence_rate": 0.0,
+    "ci_coverage": null,
+    "ci_cells": 0
+  },
+  "hidden_and_decoy": {},
+  "peak_rss_mb": {
+    "self": 651.3,
+    "tools_max": 651.3
+  }
+}

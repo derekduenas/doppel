@@ -1,0 +1,399 @@
+{
+  "range": [
+    1795672800,
+    1795683600,
+    1795694400
+  ],
+  "stream": "clob_btc_5m",
+  "seed": 271091,
+  "input_preflight": {
+    "range": [
+      1795672800,
+      1795683600,
+      1795694400
+    ],
+    "stream": "clob_btc_5m",
+    "train": {
+      "expected": 36,
+      "mapped": 36,
+      "resolved": 36,
+      "book_pairs": 36
+    },
+    "holdout": {
+      "expected": 36,
+      "mapped": 36,
+      "resolved": 36,
+      "book_pairs": 36
+    },
+    "tokens_sha256": "7f4e995fa7f11f9a2f326170967076161016272dd0b60e6795f7108ca03e3809",
+    "segment_sha256": {
+      "20261126/06.dtape.zst": "6f32f771011ac3c96dfda1ca615bf7d660ccae9d28077fbbd99bc3cc4048a398",
+      "20261126/07.dtape.zst": "44207aafd4579a90489abbcd0e1c4421ad17fbeddbc886f7f0006d411331a749",
+      "20261126/08.dtape.zst": "bdd5184849ec69d3fded6717f5acff8876c69011770786bd0bce35676605e671",
+      "20261126/09.dtape.zst": "439be5cb5e82304fa2bd5827120752e814cc3845b305b4a711be5fb6da6f7f1b",
+      "20261126/10.dtape.zst": "d039678d81326687943d22ffce1fc57af00264dc3d9989279b148c913e8bdd18",
+      "20261126/11.dtape.zst": "4c7b7a6bc2df62e9da4ce8c1c9427570a429d0d1d73cc210c4990d479c365a1c"
+    }
+  },
+  "policy_params_sha256": "e6a7faf116359eb7a70e270421be80a5595135d1e9d03fc5256c95af9b273f3f",
+  "scorecard_schema": 2,
+  "holdout_window_starts": 36,
+  "fidelity_readable": false,
+  "strategies": {
+    "f": {
+      "policy": "hidden_signal",
+      "params": {
+        "accuracy": 0.7,
+        "size": 19
+      },
+      "wallet": "0x70e7805e1ea2b7036c49a0ea0f66e712a5fc7505",
+      "truth": {
+        "orders": 17002,
+        "landed": 14072,
+        "maker_landed": 14072,
+        "skew_c_per_contract": 0.0,
+        "maker_filled": 5577,
+        "fill_ratio": 0.39631893121091527,
+        "status": {
+          "filled": 5432,
+          "cancelled": 8640,
+          "rejected:post_only": 2590,
+          "rejected:cancelled_in_flight": 329,
+          "rejected:own_level_taken": 11
+        },
+        "fills": 7806,
+        "fill_via": {
+          "book_cross": 5588,
+          "trade": 2218
+        },
+        "repost_gap_s_p50": 0.669,
+        "cancel_life_ms_p50": 481.5,
+        "unfilled_cancel_life_ms_p50": 482.0,
+        "rest_ms_p50": {
+          "filled": 502.0,
+          "cancelled_after_fill": 481.0
+        },
+        "offset_c_p50": {
+          "bid": 0.0,
+          "ask": 0.0
+        },
+        "taker_share_of_shares": 0.0,
+        "pnl_usd": 14989.1021,
+        "fills_unsettled": 0,
+        "inventory_end": {
+          "btc-updown-5m-1795672800": -285.0,
+          "btc-updown-5m-1795673100": -2396.65,
+          "btc-updown-5m-1795673400": -1144.55,
+          "btc-updown-5m-1795673700": 1109.76,
+          "btc-updown-5m-1795674000": 608.0,
+          "btc-updown-5m-1795674300": 2024.68,
+          "btc-updown-5m-1795674600": -1399.0,
+          "btc-updown-5m-1795674900": -1973.04,
+          "btc-updown-5m-1795675200": -1566.0,
+          "btc-updown-5m-1795675500": 3105.35,
+          "btc-updown-5m-1795675800": -2671.28,
+          "btc-updown-5m-1795676100": 1634.0,
+          "btc-updown-5m-1795676400": -1235.44,
+          "btc-updown-5m-1795676700": -1239.02,
+          "btc-updown-5m-1795677000": 1519.98,
+          "btc-updown-5m-1795677300": 1201.0,
+          "btc-updown-5m-1795677600": -1444.0,
+          "btc-updown-5m-1795677900": 2014.44,
+          "btc-updown-5m-1795678200": -701.63,
+          "btc-updown-5m-1795678500": 838.74,
+          "btc-updown-5m-1795678800": 1606.0,
+          "btc-updown-5m-1795679100": -969.0,
+          "btc-updown-5m-1795679400": 1291.61,
+          "btc-updown-5m-1795679700": -1026.0,
+          "btc-updown-5m-1795680000": 589.0,
+          "btc-updown-5m-1795680300": -2449.11,
+          "btc-updown-5m-1795680600": -1118.0,
+          "btc-updown-5m-1795680900": 1961.86,
+          "btc-updown-5m-1795681200": 570.0,
+          "btc-updown-5m-1795681500": 1691.0,
+          "btc-updown-5m-1795681800": -1316.0,
+          "btc-updown-5m-1795682100": 927.32,
+          "btc-updown-5m-1795682400": 1895.81,
+          "btc-updown-5m-1795682700": 528.55,
+          "btc-updown-5m-1795683000": 1799.75,
+          "btc-updown-5m-1795683300": -1965.63,
+          "btc-updown-5m-1795683600": -1501.25,
+          "btc-updown-5m-1795683900": -1881.0,
+          "btc-updown-5m-1795684200": 1558.0,
+          "btc-updown-5m-1795684500": -766.75,
+          "btc-updown-5m-1795684800": 1197.0,
+          "btc-updown-5m-1795685100": 1862.0,
+          "btc-updown-5m-1795685400": -1708.51,
+          "btc-updown-5m-1795685700": 423.61,
+          "btc-updown-5m-1795686000": 1942.22,
+          "btc-updown-5m-1795686300": -2511.05,
+          "btc-updown-5m-1795686600": -1060.7,
+          "btc-updown-5m-1795686900": -703.0,
+          "btc-updown-5m-1795687200": -836.0,
+          "btc-updown-5m-1795687500": -1856.34,
+          "btc-updown-5m-1795687800": 1288.71,
+          "btc-updown-5m-1795688100": -573.5,
+          "btc-updown-5m-1795688400": 1133.37,
+          "btc-updown-5m-1795688700": -2063.42,
+          "btc-updown-5m-1795689000": -1630.58,
+          "btc-updown-5m-1795689300": -601.28,
+          "btc-updown-5m-1795689600": 855.0,
+          "btc-updown-5m-1795689900": -1432.69,
+          "btc-updown-5m-1795690200": 1841.89,
+          "btc-updown-5m-1795690500": 1638.0,
+          "btc-updown-5m-1795690800": 1748.34,
+          "btc-updown-5m-1795691100": 1869.31,
+          "btc-updown-5m-1795691400": -1327.31,
+          "btc-updown-5m-1795691700": -1997.25,
+          "btc-updown-5m-1795692000": 2147.0,
+          "btc-updown-5m-1795692300": -1653.0,
+          "btc-updown-5m-1795692600": -1509.0,
+          "btc-updown-5m-1795692900": 1468.07,
+          "btc-updown-5m-1795693200": -841.0,
+          "btc-updown-5m-1795693500": 1668.6,
+          "btc-updown-5m-1795693800": -1438.65,
+          "btc-updown-5m-1795694100": -2040.59
+        },
+        "sizes": [
+          19.0
+        ]
+      },
+      "sim_s": 762.4,
+      "train_visible_maker_orders": 2760,
+      "sim_cpu_s": 749.7,
+      "rss_mb_after_sim": 307.9,
+      "tools": {
+        "exit": {
+          "ordermatch": 0,
+          "orderreplay": 0,
+          "profile": 0,
+          "ordermatch-train": 0,
+          "rulefit": 1
+        },
+        "rss_mb": {
+          "ordermatch": 360.1,
+          "orderreplay": 318.8,
+          "profile": 307.9,
+          "ordermatch-train": 337.0,
+          "rulefit": 307.9
+        }
+      },
+      "pipeline": {
+        "visible_maker_orders": 5577,
+        "truth_outcomes_of_visible": {
+          "filled": 5432,
+          "cancelled": 145
+        },
+        "ordermatch_observable": 6,
+        "ordermatch_matched": 6,
+        "ordermatch_match_rate": 1.0,
+        "ordermatch_placebo_rate": 0.0,
+        "ordermatch_outcomes": {
+          "filled:chain": 12
+        },
+        "orderreplay_pessimistic_ratio": 1.0,
+        "orderreplay_n": 12,
+        "bracket_violations": {
+          "pessimistic_overfilled": 0,
+          "optimistic_underfilled": 0
+        },
+        "pessimistic_overfill_causes": {}
+      },
+      "fidelity_reason": null
+    }
+  },
+  "cells": {
+    "hidden_signal": {
+      "size_rule": {
+        "truth": [
+          19.0
+        ],
+        "recovered": [
+          19.0
+        ],
+        "status": "claim",
+        "ci_covers_truth": null,
+        "category": "correct",
+        "tool": "profile"
+      },
+      "price_reference": {
+        "truth": "touch",
+        "recovered": null,
+        "status": "claim",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "tie_with": {
+          "bid": null,
+          "ask": null
+        }
+      },
+      "price_offset": {
+        "truth": {
+          "bid": 0.0,
+          "ask": 0.0
+        },
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "complete_sides": false
+      },
+      "skew": {
+        "truth": 0.0,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "complete_sides": false
+      },
+      "cadence": {
+        "truth": 0.669,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit+profile",
+        "stated": "UNKNOWN",
+        "method": "gap between filled orders",
+        "interval": null,
+        "upper_bound": null,
+        "bound_holds": null,
+        "bias": "fill-conditional upper bound"
+      },
+      "cancel_rule": {
+        "truth": 481.5,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit+profile",
+        "stated": null,
+        "method": null,
+        "interval": null,
+        "upper_bound": null,
+        "bound_holds": null,
+        "bias": null
+      },
+      "ladder": {
+        "truth": false,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit",
+        "stated": "unknown",
+        "ladder_share": 0.0,
+        "floor_ms": 72383.5
+      },
+      "fill_footprint": {
+        "truth": 0.39631893121091527,
+        "recovered": 0.37449,
+        "status": "hedged",
+        "ci_covers_truth": null,
+        "category": "correct",
+        "tool": "profile"
+      },
+      "copyability": {
+        "truth": "FLICKER",
+        "recovered": "RESTING",
+        "status": "hedged",
+        "ci_covers_truth": null,
+        "category": "wrong",
+        "tool": "profile"
+      },
+      "fidelity_verdict": {
+        "truth": false,
+        "recovered": null,
+        "status": "unknown",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "fidelity",
+        "decision": null,
+        "by_gate": false,
+        "state": "not_run"
+      },
+      "explained_by_observed_inputs": {
+        "truth": false,
+        "recovered": null,
+        "status": "hedged",
+        "ci_covers_truth": null,
+        "category": "missed",
+        "tool": "rulefit+fidelity",
+        "genome_emitted": false,
+        "fidelity": null,
+        "fidelity_state": "not_run",
+        "reasons": [
+          "incomplete controlled fill state prevents checking executable inventory and risk limits",
+          "side: undetermined, fewer than 3 windows with >= 4 visible orders (balanced accuracy None, interval None)",
+          "price: held-out skill interval must exceed zero (skill None, CI None)",
+          "the executable draft lacks positive held-out quote-price skill against training side medians",
+          "timing: held-out participation skill interval must exceed 0.05 (skill None, CI None)",
+          "placement clock lacks a passing real and shifted-placebo comparison for the fit interval"
+        ],
+        "side": {
+          "windows": 3,
+          "windows_judged": 0,
+          "min_orders_per_window": 4,
+          "null": "balanced accuracy 0.5",
+          "kind": "undetermined",
+          "explained": null,
+          "reason": "fewer than 3 windows with >= 4 visible orders"
+        },
+        "timing": {
+          "value": null,
+          "n": 0,
+          "clusters": null,
+          "ci95": null,
+          "oos": null,
+          "null": "one presence rate for every cell (the pre-test windows' rate)",
+          "reason": "no grid cell with a known book",
+          "explained": null,
+          "skill_min": 0.05
+        }
+      }
+    }
+  },
+  "subjects_with_fidelity_verdict": [],
+  "totals": {
+    "categories": {
+      "correct": 2,
+      "missed": 8,
+      "wrong": 1
+    },
+    "cells_with_true_value": 11,
+    "confident_claims": 1,
+    "fidelity_states": {
+      "not_run": 1
+    },
+    "recovery_accuracy": 0.1818,
+    "false_confidence_rate": 0.0,
+    "ci_coverage": null,
+    "ci_cells": 0
+  },
+  "hidden_and_decoy": {
+    "hidden_signal": {
+      "rulefit_genome_emitted": false,
+      "fidelity": null,
+      "fidelity_state": "not_run",
+      "fidelity_passed": false,
+      "rulefit_says_explained": null,
+      "rulefit_reasons": [
+        "incomplete controlled fill state prevents checking executable inventory and risk limits",
+        "side: undetermined, fewer than 3 windows with >= 4 visible orders (balanced accuracy None, interval None)",
+        "price: held-out skill interval must exceed zero (skill None, CI None)",
+        "the executable draft lacks positive held-out quote-price skill against training side medians",
+        "timing: held-out participation skill interval must exceed 0.05 (skill None, CI None)",
+        "placement clock lacks a passing real and shifted-placebo comparison for the fit interval"
+      ],
+      "confident_but_wrong_rule": false,
+      "unvalidated_wrong_rule": false
+    }
+  },
+  "peak_rss_mb": {
+    "self": 307.9,
+    "tools_max": 360.1
+  }
+}
