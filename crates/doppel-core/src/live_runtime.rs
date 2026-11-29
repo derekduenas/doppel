@@ -120,22 +120,28 @@ impl WireTransport for ShadowJournalTransport {
     }
 }
 
-/// Real keep-alive `reqwest` HTTP transport for PM US & Kalshi live execution.
+/// Real keep-alive `reqwest` HTTP transport for PM US & Kalshi live execution with live signing.
 pub struct HttpVenueTransport {
     client: reqwest::Client,
     pmus_base: String,
     kalshi_base: String,
+    pmus_signer_sock: Option<String>,
+    kalshi_cred: Option<doppel_tape::kalshi::Credential>,
 }
 
 impl HttpVenueTransport {
     pub fn new() -> Result<Self, String> {
+        Self::with_auth(None, None)
+    }
+
+    pub fn with_auth(pmus_signer_sock: Option<String>, kalshi_cred: Option<doppel_tape::kalshi::Credential>) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .pool_idle_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(3))
             .user_agent("doppel-core-exec/0.1")
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { client, pmus_base: PMUS_REST_BASE.to_string(), kalshi_base: KALSHI_REST_BASE.to_string() })
+        Ok(Self { client, pmus_base: PMUS_REST_BASE.to_string(), kalshi_base: KALSHI_REST_BASE.to_string(), pmus_signer_sock, kalshi_cred })
     }
 
     fn base_for(&self, venue: Venue) -> &str {
@@ -150,13 +156,31 @@ impl WireTransport for HttpVenueTransport {
     fn send_request<'a>(&'a self, req: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
             let url = format!("{}{}", self.base_for(req.venue), req.path);
-            let builder = match req.method {
+            let mut builder = match req.method {
                 "POST" => self.client.post(&url).body(req.body.to_string()),
                 "DELETE" => self.client.delete(&url).body(req.body.to_string()),
                 "GET" => self.client.get(&url),
                 other => return Err(format!("unsupported HTTP method: {other}")),
             };
-            let resp = builder.header("Content-Type", "application/json").send().await.map_err(|e| format!("http send error: {e}"))?;
+            builder = builder.header("Content-Type", "application/json");
+            match req.venue {
+                Venue::Pmus => {
+                    if let Some(ref sock) = self.pmus_signer_sock {
+                        let hdrs = crate::auth_feeds::fetch_pmus_http_headers(sock, Duration::from_millis(500)).await?;
+                        for (k, v) in hdrs {
+                            builder = builder.header(k, v);
+                        }
+                    }
+                }
+                Venue::Kalshi => {
+                    if let Some(ref cred) = self.kalshi_cred {
+                        for (k, v) in crate::auth_feeds::sign_kalshi_http_headers(cred, req.method, &req.path) {
+                            builder = builder.header(k, v);
+                        }
+                    }
+                }
+            }
+            let resp = builder.send().await.map_err(|e| format!("http send error: {e}"))?;
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
