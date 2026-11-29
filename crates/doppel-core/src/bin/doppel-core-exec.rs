@@ -1,27 +1,24 @@
-//! Runnable DOPPEL v4 Execution Plane binary (`doppel-core-exec`).
+//! Runnable DOPPEL v4 Async Execution Plane binary (`doppel-core-exec`).
 //!
-//! Wires `ExecutionCore` -> `venue_oms::translate_action` -> `transport::encode_wire_request`
-//! and `transport::parse_reconcile_snapshot`, with a built-in `--self-test` mode that
-//! verifies end-to-end order submission encoding, reconciliation rejection of malformed
-//! snapshots, and kill-to-cancel dual-venue `DELETE` generation.
+//! Supports:
+//! - `--self-test` : runs full end-to-end order-submit, malformed-reconcile rejection,
+//!   and dual-venue `DELETE` kill-to-cancel verification.
+//! - `--mode shadow` (default): `$0` risk live loop logging every encoded wire command to JSONL.
+//! - `--mode live --armed`: explicit owner-armed live execution via `HttpVenueTransport`.
 
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use doppel_core::engines::BookTop;
 use doppel_core::fair_spine::{SpineInput, REBATE_CUTOFF_NS};
+use doppel_core::live_runtime::{run_event_loop, wall_ns, HttpVenueTransport, RunMode, RuntimeConfig, ShadowJournalTransport};
 use doppel_core::oms::RiskLatch;
 use doppel_core::runner::{CoreAction, CoreConfig, ExecutionCore, MarketEvent};
 use doppel_core::transport::{encode_wire_request, parse_reconcile_snapshot};
 use doppel_core::venue_oms::{translate_action, ClientOrderIdGen, Venue};
 use serde_json::json;
-
-fn now_ns() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
-}
+use tokio::sync::mpsc;
 
 fn run_self_test() -> Result<(), String> {
     let t0 = REBATE_CUTOFF_NS - 10_000_000_000;
@@ -29,7 +26,6 @@ fn run_self_test() -> Result<(), String> {
     let mut core = ExecutionCore::new(CoreConfig::default(), t0);
     let mut id_gen = ClientOrderIdGen::new(0x42);
 
-    // 1. Feed book + FairTick -> verify order submission wire encoding.
     let book = BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 100.0, ask_size: 100.0 };
     core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 100, seq: 1, book });
     let action = core.on_event(MarketEvent::FairTick {
@@ -52,12 +48,10 @@ fn run_self_test() -> Result<(), String> {
         return Err(format!("unexpected order wire request: {req:?}"));
     }
 
-    // 2. Malformed reconciliation payload must fail (never masquerade as 0 position).
     if parse_reconcile_snapshot(Venue::Pmus, ticker, t0 + 500, &json!({}), &json!({"availableUsd": 100.0})).is_ok() {
         return Err("malformed reconciliation snapshot was accepted".into());
     }
 
-    // 3. Position drift triggers EmergencyKill -> dual-venue DELETE cancel-all wire requests.
     let snap = parse_reconcile_snapshot(
         Venue::Pmus,
         ticker,
@@ -73,7 +67,7 @@ fn run_self_test() -> Result<(), String> {
     }
     let kill_batch = translate_action(kill_action, &mut id_gen);
     if kill_batch.len() != 2 {
-        return Err(format!("expected 2 dual-venue cancel-all commands on kill, got {}", kill_batch.len()));
+        return Err("expected 2 dual-venue cancel-all commands on kill".into());
     }
     let pmus_cancel = encode_wire_request(ticker, kill_batch.get(0).unwrap());
     let kalshi_cancel = encode_wire_request(ticker, kill_batch.get(1).unwrap());
@@ -85,7 +79,12 @@ fn run_self_test() -> Result<(), String> {
     Ok(())
 }
 
-fn main() -> ExitCode {
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--self-test") {
         return match run_self_test() {
@@ -97,25 +96,51 @@ fn main() -> ExitCode {
         };
     }
 
-    let kill_file = args
-        .windows(2)
-        .find(|w| w[0] == "--kill-file")
-        .map(|w| PathBuf::from(&w[1]))
-        .unwrap_or_else(|| PathBuf::from("/var/lib/doppel-core/KILL"));
-
-    eprintln!("doppel-core-exec armed in shadow/standby mode (kill_file={})", kill_file.display());
-    let mut id_gen = ClientOrderIdGen::new(now_ns() as u64);
-    loop {
-        if kill_file.exists() {
-            let kill_batch = translate_action(CoreAction::EmergencyKill { latch: RiskLatch::KilledReconcileTimeout }, &mut id_gen);
-            for i in 0..kill_batch.len() {
-                if let Some(cmd) = kill_batch.get(i) {
-                    let req = encode_wire_request("*", cmd);
-                    eprintln!("KILL_LATCH_DETECTED -> {} {}", req.method, req.path);
-                }
+    let mode_str = flag_value(&args, "--mode").unwrap_or_else(|| "shadow".to_string());
+    let armed = args.iter().any(|a| a == "--armed");
+    let mode = match mode_str.as_str() {
+        "shadow" => RunMode::Shadow,
+        "live" => {
+            if !armed {
+                eprintln!("REFUSED: --mode live requires explicit --armed owner authorization");
+                return ExitCode::FAILURE;
             }
-            return ExitCode::SUCCESS;
+            RunMode::Live
         }
-        thread::sleep(Duration::from_millis(250));
-    }
+        other => {
+            eprintln!("invalid --mode {other:?}; expected 'shadow' or 'live'");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let ticker = flag_value(&args, "--ticker").unwrap_or_else(|| "btc-updown-5m".to_string());
+    let kill_file = flag_value(&args, "--kill-file").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib/doppel-core/KILL"));
+    let journal_path = flag_value(&args, "--journal").map(PathBuf::from);
+
+    let mut cfg = RuntimeConfig::shadow_default(ticker, kill_file);
+    cfg.mode = mode;
+    cfg.journal_path = journal_path.clone();
+
+    let (_tx, rx) = mpsc::channel::<MarketEvent>(1024);
+    let start = wall_ns();
+    eprintln!("doppel-core-exec starting (mode={:?}, ticker={}, kill_file={})", cfg.mode, cfg.market_ticker, cfg.kill_file.display());
+
+    let halt = match mode {
+        RunMode::Shadow => match ShadowJournalTransport::new(journal_path.as_ref()) {
+            Ok(transport) => run_event_loop(cfg, &transport, rx, start).await,
+            Err(err) => {
+                eprintln!("failed to open shadow journal: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        RunMode::Live => match HttpVenueTransport::new() {
+            Ok(transport) => run_event_loop(cfg, &transport, rx, start).await,
+            Err(err) => {
+                eprintln!("failed to build HTTP transport: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    eprintln!("doppel-core-exec halted: {halt:?}");
+    ExitCode::SUCCESS
 }

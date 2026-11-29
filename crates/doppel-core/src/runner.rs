@@ -97,6 +97,18 @@ impl ExecutionCore {
         self.reconcile.status()
     }
 
+    /// Check the 5-second reconciliation heartbeat without invoking any trading engines.
+    #[inline]
+    pub fn check_reconcile_heartbeat(&mut self, now_ns: i64) -> CoreAction {
+        let hb = self.reconcile.check_heartbeat(now_ns);
+        if hb != RiskLatch::Armed {
+            let _ = self.tb.allow_cancel(now_ns);
+            CoreAction::EmergencyKill { latch: hb }
+        } else {
+            CoreAction::None
+        }
+    }
+
     #[inline]
     pub fn on_event(&mut self, ev: MarketEvent) -> CoreAction {
         if self.reconcile.status() != RiskLatch::Armed {
