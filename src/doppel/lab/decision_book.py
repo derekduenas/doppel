@@ -10,6 +10,18 @@ from .dossier import MAX_AGE_S
 from .intlbook import NS, IntlBook, LevelEvent, Print, Reset, _records
 
 GRID_S = 10
+MAX_PRINT_DELAY_NS = 3 * NS
+
+
+def taker_cell_second(take: dict) -> int | None:
+    """Cell labels use the bounded native execution clock. Books still join on strict receipt time."""
+    stamp, seen = take.get("execution_ns"), take.get("tw")
+    if type(stamp) is not int or type(seen) is not int or stamp <= 0 or not 0 <= seen - stamp <= MAX_PRINT_DELAY_NS:
+        return None
+    second = stamp // NS
+    return second - second % GRID_S
+
+
 DEPTH_AGE_NS = int(MAX_AGE_S * NS)
 STREAM_STALL_NS = int(IntlClobMarket.stall_s * NS)
 

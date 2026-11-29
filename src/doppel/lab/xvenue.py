@@ -25,6 +25,8 @@ import bisect
 import math
 import sys
 import time
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_EVEN
 from datetime import datetime
 from pathlib import Path
 
@@ -51,15 +53,40 @@ def _iso(s: str) -> int:
     return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
 
 
+API_COEF = 0.0695
+API_REBATE = 0.70
+CENT = Decimal("0.01")
+
+
+@dataclass
+class PmusOrderFees:
+    """Per-order cap on rounded fill fees: https://docs.polymarket.us/fees#standard-fee-rules."""
+
+    exact: Decimal = Decimal(0)
+    gross: Decimal = Decimal(0)
+
+    def charge(self, p: float, n: float, *, coef: float, rebate: float) -> float:
+        price, quantity, coefficient, fraction = map(lambda x: Decimal(str(x)), (p, n, coef, rebate))
+        if not (0 <= price <= 1 and quantity >= 0 and coefficient >= 0 and 0 <= fraction <= 1):
+            raise ValueError("invalid fill or fee schedule")
+        exact = coefficient * quantity * price * (1 - price)
+        self.exact += exact
+        charge = min(exact.quantize(CENT, rounding=ROUND_HALF_EVEN),
+                     self.exact.quantize(CENT, rounding=ROUND_HALF_EVEN) - self.gross)
+        self.gross += charge
+        return float(charge * (1 - fraction))
+
+
 def pmus_fee(p: float, n: float = 1.0, *, coef: float = PMUS_COEF, rebate: float = PMUS_REBATE) -> float:
-    """Dollars for n contracts at price p, cent half-even (Python round = banker's)."""
-    from ..twin.engine import fee_usd
-    return round(fee_usd(coef, p, n) * (1 - rebate), 4)
+    return PmusOrderFees().charge(p, n, coef=coef, rebate=rebate)
 
 
-def kalshi_fee(p: float, n: float = 1.0) -> float:
-    """Dollars for an n-contract taker order at p: ceil to the cent of 0.07*n*p*(1-p)."""
-    return math.ceil(KALSHI_COEF * n * p * (1 - p) * 100 - 1e-9) / 100
+def kalshi_fee(p: float, n: float = 1.0, *, multiplier: float = 1.0) -> float:
+    """The existing whole-cent Kalshi taker schedule with a per-market multiplier."""
+    price, quantity, mult = (Decimal(str(v)) for v in (p, n, multiplier))
+    if not (0 <= price <= 1 and quantity >= 0 and mult >= 0):
+        raise ValueError("invalid Kalshi fill or multiplier")
+    return float((Decimal(str(KALSHI_COEF)) * mult * quantity * price * (1 - price)).quantize(CENT, rounding=ROUND_CEILING))
 
 
 def load_books(root: Path, stream: str, key_filter: str) -> dict[str, list]:

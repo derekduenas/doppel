@@ -15,7 +15,7 @@ from doppel.paper.inputs import LiveWindow, RefLive
 from doppel.paper.journal import Journal, JournalError, iter_records
 from doppel.paper.probability_log import ProbabilityLog
 from doppel.paper.shadow import ShadowSession
-from doppel.paper.watchdog import MARKETS_PER_BLOCK, HEALTHY, KILL, WARN, DecayBlocks, ShadowWatchdog, paper_marks
+from doppel.paper.watchdog import MARKETS_PER_BLOCK, UNARMED, KILL, WARN, DecayBlocks, ShadowWatchdog, paper_marks
 from doppel.strategy.genome import Condition, Risk
 from doppel.strategy.shadow_probability import ShadowProbability, load_probability
 from doppel.tape.universe import pmus_slug
@@ -150,7 +150,7 @@ def test_sixty_market_shadow_stream_seals_resumes_and_stays_in_warmup(tmp_path, 
     assert len(settlements) == 60
     assert not any(row["stage"] == "watchdog" for row in scores)
     settled_journal = [r for r in iter_records(folder) if r["k"] == "settle"]
-    assert all(r["shadow_monitor"]["decay_watchdog"]["status"] == HEALTHY for r in settled_journal)
+    assert all(r["shadow_monitor"]["decay_watchdog"]["status"] == UNARMED for r in settled_journal)
     assert not settled_journal[-1]["shadow_monitor"]["decay_watchdog"]["log_loss_measured"]
 
 
@@ -306,17 +306,18 @@ def test_maker_live_e_value_requires_exact_volume_receipts():
     w.wt.books = [_book(t) for t in range(start - NS, end, NS)]
     w.vbooks = [replace(_book(start - 1), shares_traded=10), replace(_book(end + 1), shares_traded=15)]
     w.wt.trades = [Trade(start + NS, start + NS, .5, 5., "sell", "actual")]
-    measured = ShadowEpochs.start(g, S, 3).settle(w, {"net_c": 25.}, inactive=False)
+    w.sim.cash = 0.25
+    measured = ShadowEpochs.start(g, S, 3).settle(w, {"outcome": 1, "net_c": 25.}, inactive=False)
     assert measured["e_value"]["n_windows"] == 1
     assert measured["epoch_net_c"] == 25.
     for trades in ([], [replace(w.wt.trades[0], id="inferred:fixture")]):
         w.wt.trades = trades
-        blocked = ShadowEpochs.start(g, S, 3).settle(w, {"net_c": 25.}, inactive=False)
+        blocked = ShadowEpochs.start(g, S, 3).settle(w, {"outcome": 1, "net_c": 25.}, inactive=False)
         assert blocked["e_value"]["n_windows"] == 0
         assert blocked["e_value"]["reason"] == "maker_trade_coverage_unmeasured"
     w.wt.trades = [Trade(start + NS, start + NS, .5, 5., "sell", "actual")]
     w.wt.stats["trade_gap_events"] = 1
-    assert ShadowEpochs.start(g, S, 3).settle(w, {"net_c": 25.}, inactive=False)["epoch_net_c"] is None
+    assert ShadowEpochs.start(g, S, 3).settle(w, {"outcome": 1, "net_c": 25.}, inactive=False)["epoch_net_c"] is None
 
 
 def test_positive_markouts_decline_to_zero_and_independently_trip_watchdog():

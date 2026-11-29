@@ -1098,7 +1098,7 @@ def taker_world(rule, windows=30, seed=2):
             grid[(s, b, 0)] = ((mid - 1) / 100, 100.0, (mid + 1) / 100, 100.0)
             fair[(s, b)] = f
             for j, (side, idx) in enumerate(rule(mid, f, (start + L - b) / L, rng)):
-                takes.append({"tw": (b + 1 + j % 9) * NS, "token": f"{'UD'[idx]}{k}", "idx": idx, "side": side,
+                takes.append({"execution_ns": (b + 1 + j % 9) * NS, "tw": (b + 1 + j % 9) * NS, "token": f"{'UD'[idx]}{k}", "idx": idx, "side": side,
                               "slug": s, "located": True})
     panel = rulefit.opportunity_panel(T0, T0 + windows * L, [("btc", "5m")], tok, grid, dict.fromkeys(grid, "covered"))
     return {"takes": takes, "tok": tok, "res": {"grid": grid}, "fair": FlatFair(fair), "opportunity_panel": panel}

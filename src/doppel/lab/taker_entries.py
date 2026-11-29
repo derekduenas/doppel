@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import os
 from pathlib import Path
@@ -20,6 +21,8 @@ import tempfile
 from typing import Iterator
 
 import orjson
+
+from .xvenue import API_COEF, API_REBATE
 
 SCHEMA = "doppel.taker-entries/v1"
 PUBLIC_FIELDS = {"ts_ns", "market_id", "book", "fair", "lead"}
@@ -30,7 +33,9 @@ LEAD_FIELDS = {"tw_ns", "p_up", "binance_tw_ns", "hyperliquid_tw_ns"}
 SOURCES = ("lead", "fair")
 SIDES = ("BUY_UP", "BUY_DOWN")
 THRESHOLDS = (0.0, 0.005, 0.01, 0.02, 0.03, 0.05)
-FEE_COEFFICIENT = 0.02085
+
+# Layer 5b preregisters an unrounded per-contract intent threshold, not a realized fill fee.
+FEE_COEFFICIENT = float(Decimal(str(API_COEF)) * (1 - Decimal(str(API_REBATE))))
 FAIR_SPREAD_MAX = 0.06
 MAX_AGE_NS = 3_000_000_000
 MIN_LABELED_MARKETS = 3

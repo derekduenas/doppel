@@ -78,6 +78,7 @@ class PaperSim(WindowSim):
         self._intents = 0
         self._cur_oid: str | None = None
         self.stale_book_s = 0
+        self.fill_order_ids: list[str | None] = []
         self.order_scale = 1.0
 
     def rec(self, k: str, t: int, **kw) -> None:
@@ -235,6 +236,7 @@ class PaperSim(WindowSim):
     def _fill(self, t: int, role: str, side: str, px: float, qty: float, via: str, ref_qty: float) -> None:
         super()._fill(t, role, side, px, qty, via, ref_qty)
         f = self.fills[-1]
+        self.fill_order_ids.append(self._cur_oid)
         self.rec("fill", t, role=role, side=side, px=px, qty=qty, fee=f["fee"], via=via, oid=self._cur_oid,
                  inv=round(self.inv, 6), cash=round(self.cash, 6), fees=round(self.fees, 6))
 

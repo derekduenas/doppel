@@ -40,6 +40,7 @@ fair_v1 and market mid, both scored against the same fee-adjusted thresholds).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
 from pathlib import Path
 
@@ -216,21 +217,30 @@ def invert(rows: list[dict], *, venue: str, fee_coef: float | None = None, ratio
     allm = [moment(r) for r in rows]
     posts = [m for m in allm if m["kind"].startswith("post")]
     ms_all = [m for m in allm if not m["kind"].startswith("post")]
-    present = [f for f in (features or FEATURES)
-               if ms_all and all(m["x"].get(f) is not None for m in ms_all)]
+    order = {}
+    for m in ms_all:
+        key = m["window"]
+        order[key] = min(m["order"], order.get(key, m["order"]))
+    wins = sorted(order, key=lambda w: (order[w], str(w)))
+    n_fit = int(round(FIT_SHARE * len(wins)))
+    fit_w = set(wins[:n_fit])
+    dev = [m for m in ms_all if m["window"] in fit_w]
+    present = [f for f in (features or FEATURES) if dev and all(m["x"].get(f) is not None for m in dev)]
     missing = [f for f in ("action", "fair_c", "ba_c", "bb_c", "depth_ask", "depth_bid", "tte_s", "inv")
                if not any(f in r for r in rows)]
     out: dict = {"schema": "inversion/1", "venue": venue, "fee_coef": coef, "features": present,
                  "never_claimed": list(MATCHED), "confounds": list(CONFOUNDS), "missing_fields": missing,
                  "inputs": {"rows": len(rows), "maker_posts_censored": len(posts), "moments": len(ms_all)}}
     reasons = []
-    sample, info = sample_passes(ms_all, ratio, seed)
-    out["sampling"] = info | {"ratio": ratio, "seed": seed, "tte_bucket_s": TTE_BUCKET_S}
-    wins = sorted({m["window"] for m in sample}, key=lambda w: (min(m["order"] for m in sample if m["window"] == w), str(w)))
-    n_fit = int(round(FIT_SHARE * len(wins)))
-    fit_w = set(wins[:n_fit])
+    training, dev_info = sample_passes(dev, ratio, seed)
+    holdout, test_info = sample_passes([m for m in ms_all if m["window"] not in fit_w], ratio, seed)
+    incomplete = sum(any(m["x"].get(f) is None for f in present) for m in holdout)
+    sample = training + [m for m in holdout if all(m["x"].get(f) is not None for f in present)]
+    out["sampling"] = {k: v + test_info[k] for k, v in dev_info.items()} | {
+        "ratio": ratio, "seed": seed, "tte_bucket_s": TTE_BUCKET_S, "unscorable_holdout_moments": incomplete,
+        "development_sample_sha256": hashlib.sha256(orjson.dumps(training, option=orjson.OPT_SORT_KEYS)).hexdigest()}
     widx = {w: j for j, w in enumerate(wins)}
-    sizes = [m["size"] for m in sample if m["kind"].startswith("take") and m["size"]]
+    sizes = [m["size"] for m in training if m["kind"].startswith("take") and m["size"]]
     ref_q = float(np.median(sizes)) if sizes else 1.0
     # observed max position per side on fit windows, from the inventory path (post-decision)
     post_inv = [(m["inv"] or 0.0) + {"take_up": m["size"] or ref_q, "take_down": -(m["size"] or ref_q)}.get(m["kind"], 0.0)
@@ -249,7 +259,7 @@ def invert(rows: list[dict], *, venue: str, fee_coef: float | None = None, ratio
         reasons.append(f"fewer than {MIN_TAKES} taker decisions with state in fit windows")
     if n_pass < MIN_PASSES:
         reasons.append(f"fewer than {MIN_PASSES} certified pass rows (executable depth, fair known) in fit windows")
-    if reasons or not test_rows:
+    if reasons:
         out |= {"verdict": "NOT_IDENTIFIED", "reasons": reasons or ["no held-out rows"], "claimed_features": []}
         out["maker_posts"] = {"n": len(posts), "censored": True, "fitted": False}
         return out
@@ -281,6 +291,10 @@ def invert(rows: list[dict], *, venue: str, fee_coef: float | None = None, ratio
     out["margin_slope"] = {"value": float(g[0]), "ci95": _ci(G[:, 0])}
     out["sampling_intercept"] = float(g[1])
     # held-out margin accuracy: belief only (no sampling intercept), same thresholds for all
+    if not test_rows:
+        return out | {"verdict": "NOT_IDENTIFIED", "reasons": ["no scorable held-out rows"], "claimed_features": []}
+    if incomplete:
+        reasons.append("required development feature missing from held-out observations")
     Xt, yt, ti, st, tthr = design(sample, test_rows, present, mu, sd)
     tm = [sample[k] for k in ti]
     belief = Xt[:, 0] + Xt[:, 2:] @ g[2:] / g[0]  # columns 2: already carry the side sign s

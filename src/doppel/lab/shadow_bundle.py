@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 import sys
 
-from ..strategy.genome import Genome, from_dict
+from ..strategy.genome import Genome, from_dict, to_dict
 from ..strategy.registry import Registry
 from ..strategy.shadow_admission import (
     OFFSHORE_ROLES, SIGNATURE_DOMAIN, AdmissionRejected, AdmissionTrust, _canon,
@@ -18,6 +18,7 @@ from ..strategy.shadow_admission import (
 from ..strategy.shadow_archetypes import archetype
 from ..strategy.shadow_probability import MAX_BYTES as MAX_MODEL_BYTES
 from ..twin.cli import code_sha256
+from .promotion import ABSTENTION_LEDGER_SCHEMA
 
 COMPUTED_GATES = ("dsr", "pbo", "fdr", "hac", "bootstrap", "promo_edge")
 
@@ -121,13 +122,14 @@ def build_shadow_bundle(promotion_dir: Path, replay_artifact: Path, trial_ledger
     """
     paths = {"promotion.json": promotion_dir / "promotion.json", "plan.json": promotion_dir / "plan.json",
              "replay.json": replay_artifact, "trials.json": trial_ledger}
-    specific = ("layer5b.json", "taker-measurements.json") if genome.mode == "taker" else ("maker.json",)
+    specific = ("layer5b.json", "taker-measurements.json", "wallet-timing.json") if genome.mode == "taker" else ("maker.json",)
     for name in (*specific, "binance.json", "hyperliquid.json", "probability.json"):
         source = gate_results.parent / name
         if source.exists():
             paths[name] = source
     files = {name: _read(path, MAX_MODEL_BYTES) if name == "probability.json" else _read(path)
              for name, path in paths.items()}
+    files["genome.json"] = _canon(to_dict(genome))
     evidence = {name: _decode_evidence(name, raw) for name, raw in files.items()}
     gates = _fill_gates(genome, _decode_evidence("gates.json", _read(gate_results)), files, evidence)
     evidence["gates.json"], files["gates.json"] = gates, _canon(gates)
@@ -150,6 +152,8 @@ def build_shadow_bundle(promotion_dir: Path, replay_artifact: Path, trial_ledger
                 "valid_from_ns": start, "valid_until_ns": end, "n_trials": len(trials),
                 "candidate_trial_id": matches[0]["trial_id"], "trial_head_sha256": trials[-1]["sha256"],
                 "files": {name: _sha(raw) for name, raw in files.items()}}
+    if ledger.get("schema") == ABSTENTION_LEDGER_SCHEMA:
+        approval["trial_ledger_schema"] = ABSTENTION_LEDGER_SCHEMA
     _verify_approval_metadata(approval, trust, genome, require_current=False)
     simulation = replay["verdict"]["evaluation"]["simulation"]
     _, _, _, stats = _verified_evidence(genome, trust, approval, evidence, _sha(_canon(simulation)))

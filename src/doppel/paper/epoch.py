@@ -12,6 +12,7 @@ from ..strategy.sequential import (
 from ..tape.universe import HORIZONS
 from ..twin.tape import NS, WindowTape, _is_inferred
 from .inputs import LiveWindow
+from .watchdog import realized_promo_net
 
 
 def _book_complete(wt: WindowTape, max_age_ns: int) -> bool:
@@ -99,7 +100,7 @@ class ShadowEpochs:
         complete = (result is not None and self.max_age_ns > 0 and not w.late
                     and not w.sim.stale_book_s and not inactive and trade_complete
                     and _book_complete(w.wt, self.max_age_ns))
-        value = result["net_c"] if result is not None else None
+        value = round(100 * realized_promo_net(w, result["outcome"]), 4) if result is not None else None
         marks = _markouts(w, complete)
         if self.blocked is None:
             if inactive:
