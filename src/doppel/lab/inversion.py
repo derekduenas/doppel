@@ -189,19 +189,42 @@ def design(ms, rows, feats, mu, sd):
 
 
 def fit(X, y, w):
-    """Weighted L2 logistic regression by Newton. Columns: [u, intercept, features..., bias]."""
+    """Weighted L2 logistic regression by damped Newton (Armijo backtracking).
+
+    Columns: [u, intercept, features..., bias].
+    """
     k = X.shape[1]
     pen = np.full(k, L2)
     pen[0], pen[1] = 1e-6, 0.0
     g = np.zeros(k)
     g[0] = 1.0
+
+    def _loss(gv):
+        z = np.clip(X @ gv, -500.0, 500.0)
+        # Stable weighted negative log-likelihood + L2 penalty.
+        nll = np.sum(w * (np.logaddexp(0.0, z) - y * z))
+        return float(nll + 0.5 * np.sum(pen * gv * gv))
+
+    cur_loss = _loss(g)
     for _ in range(100):
         p = sigmoid(X @ g)
         grad = X.T @ (w * (p - y)) + pen * g
         H = (X * (w * p * (1 - p))[:, None]).T @ X + np.diag(pen + 1e-9)
         step = np.linalg.solve(H, grad)
-        g -= step
-        if np.max(np.abs(step)) < 1e-8:
+        slope = float(np.dot(grad, step))
+        alpha = 1.0
+        while alpha > 1e-6:
+            cand = g - alpha * step
+            cand_loss = _loss(cand)
+            if cand_loss <= cur_loss - 1e-4 * alpha * max(slope, 0.0) + 1e-12:
+                g = cand
+                cur_loss = cand_loss
+                break
+            alpha *= 0.5
+        else:
+            g = g - alpha * step
+            cur_loss = _loss(g)
+        if np.max(np.abs(alpha * step)) < 1e-8:
             break
     return g
 
