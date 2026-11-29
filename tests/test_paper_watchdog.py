@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import math
-
-import numpy as np
+from copy import deepcopy
 from dataclasses import replace
 
+import numpy as np
 import orjson
 import pytest
 
@@ -15,7 +15,9 @@ from doppel.paper.inputs import LiveWindow, RefLive
 from doppel.paper.journal import Journal, JournalError, iter_records
 from doppel.paper.probability_log import ProbabilityLog
 from doppel.paper.shadow import ShadowSession
-from doppel.paper.watchdog import MARKETS_PER_BLOCK, UNARMED, KILL, WARN, DecayBlocks, ShadowWatchdog, paper_marks
+from doppel.paper.watchdog import (
+    HEALTHY, KILL, MARKETS_PER_BLOCK, UNARMED, WARN, DecayBlocks, ShadowWatchdog, _adverse_markout, paper_marks,
+)
 from doppel.strategy.genome import Condition, Risk
 from doppel.strategy.shadow_probability import ShadowProbability, load_probability
 from doppel.tape.universe import pmus_slug
@@ -182,7 +184,7 @@ def test_paper_kill_persists_outside_journal_and_stops_runtime(tmp_path, monkeyp
     drive(rt, tape, clock, clock.t, (S + 615) * NS, 5 * NS)
     tape.close()
     rows = _rows(folder / "shadow_probs.jsonl")
-    assert [row["state"] for row in rows if row["stage"] == "watchdog"] == [WARN, KILL]
+    assert [row["state"] for row in rows if row.get("event") == "transition"] == [WARN, KILL]
     assert rt.finished
     assert orjson.loads(demotion.read_bytes())["receipt_sha256"] == active.receipt_sha256
 
@@ -246,19 +248,99 @@ def test_noisy_steady_and_lost_edge_on_independent_block_sequences(metric):
     assert hit >= 180
 
 
-def test_detector_uses_complete_market_blocks_and_floors_constant_variance():
+def _monitor_row(**changes):
+    return {"monitor_eligible": True, "p_hat": .8, "p_mkt_mid": .5, "realized_y": 1,
+            "markout_2s": .4, "markout_10s": .4, "window_id": "fixture", **changes}
+
+
+def _block(wd, observed=100, *, missing_row=None, **changes):
+    row = _monitor_row(**changes)
+    events = []
+    for idx in range(MARKETS_PER_BLOCK):
+        part = row if idx < observed else row | (missing_row or {"monitor_eligible": False})
+        events += wd.consume(part)
+        if idx + 1 < MARKETS_PER_BLOCK:
+            assert not events
+    return events
+
+
+def _armed_watchdog():
     wd = ShadowWatchdog(model(), "fixture")
-    row = {"monitor_eligible": True, "p_hat": .8, "p_mkt_mid": .5, "realized_y": 1,
-           "markout_2s": .2, "markout_10s": .2, "window_id": "fixture"}
-    for _ in range(MARKETS_PER_BLOCK - 1):
-        assert wd.consume(row) == []
-    assert wd.detectors["delta_log_loss"].completed == 0
-    assert wd.consume(row | {"monitor_eligible": False}) == []
-    assert wd.detectors["delta_log_loss"].completed == 0
-    for _ in range(20 * MARKETS_PER_BLOCK):
-        assert wd.consume(row) == []
+    for _ in range(20):
+        _block(wd, 95)
+    assert wd.state == HEALTHY
+    return wd
+
+
+@pytest.mark.parametrize("observed", [95, 99, 100])
+def test_sufficient_blocks_update_all_detectors_and_use_observed_calibration(observed):
+    wd = _armed_watchdog()
+    event, = _block(wd, observed)
+    assert event["state"] == HEALTHY
+    assert set(event["coverage"].values()) == {observed}
+    assert set(event["missing"].values()) == {100 - observed}
+    assert set(event["insufficient_streak"].values()) == {0}
+    assert all(metric.completed == 21 for metric in wd.detectors.values())
+    for name in ("markout_2s", "markout_10s"):
+        assert wd.detectors[name].mean == pytest.approx(.4)
+        assert event["observed_means"][name] == pytest.approx(.4)
+        assert event["adverse_means"][name] == pytest.approx((observed * .4 - (100 - observed) * 100.) / 100)
     assert wd.detectors["delta_log_loss"].sigma == .01
     assert wd.detectors["markout_2s"].sigma == .10
+
+
+def test_insufficient_blocks_preserve_affected_detector_history_and_recover():
+    wd = _armed_watchdog()
+    _block(wd)
+    prior = deepcopy(wd.detectors["markout_2s"])
+    for streak in (1, 2):
+        event, = _block(wd, 94, missing_row={"markout_2s": float("nan")})
+        assert event["state"] == UNARMED
+        assert event["coverage"] == {"delta_log_loss": 100, "markout_2s": 94, "markout_10s": 100}
+        assert event["missing"]["markout_2s"] == 6
+        assert event["insufficient_streak"]["markout_2s"] == streak
+        assert event["observed_means"]["markout_2s"] is None
+        assert wd.detectors["markout_2s"] == prior
+    event, = _block(wd, 95, missing_row={"markout_2s": None})
+    assert event["state"] == HEALTHY
+    assert event["insufficient_streak"]["markout_2s"] == 0
+    assert wd.detectors["markout_2s"].completed == prior.completed + 1
+    assert wd.detectors["markout_10s"].completed == prior.completed + 3
+
+
+def test_adverse_missing_marks_can_kill_while_the_observed_stream_stays_healthy():
+    wd = _armed_watchdog()
+    for _ in range(19):
+        event, = _block(wd, 95, missing_row={"markout_2s": None}, adverse_markout_c=-50.)
+        assert event["event"] == "block" and event["state"] == HEALTHY
+    event, = _block(wd, 95, missing_row={"markout_2s": None}, adverse_markout_c=-50.)
+    assert event["event"] == "transition" and event["state"] == KILL
+    assert event["metrics"] == ["markout_2s"]
+    assert event["observed_means"]["markout_2s"] == pytest.approx(.4)
+    assert event["adverse_means"]["markout_2s"] == pytest.approx(-2.12)
+    assert wd.consume(_monitor_row(monitor_eligible=False)) == []
+    assert wd.state == KILL
+
+
+def test_insufficient_data_cannot_downgrade_warn():
+    wd = _armed_watchdog()
+    for _ in range(20):
+        event, = _block(wd, markout_2s=.02)
+    assert event["event"] == "transition" and event["state"] == WARN
+    event, = _block(wd, 94)
+    assert event["event"] == "block" and event["state"] == WARN
+
+
+def test_adverse_values_use_fill_side_and_opposite_forecast_outcome():
+    w = LiveWindow("btc", "5m", S, _taker(), SimConfig(), RefLive())
+    assert _adverse_markout(w) == -100.
+    w.sim.fills = [{"px": .20, "side": "buy", "qty": 2.}, {"px": .65, "side": "sell", "qty": 3.}]
+    assert _adverse_markout(w) == -29.
+    wd = _armed_watchdog()
+    event, = _block(wd, 95, p_hat=.2, p_mkt_mid=.5, realized_y=0, missing_row={"realized_y": None})
+    assert event["observed_means"]["delta_log_loss"] == pytest.approx(math.log(.8 / .5))
+    assert event["adverse_means"]["delta_log_loss"] == pytest.approx(
+        (95 * math.log(.8 / .5) + 5 * math.log(.2 / .5)) / 100)
 
 
 def test_late_fsync_aborts_forecast_batch_and_projection_refuses_tampering(tmp_path):
@@ -329,6 +411,7 @@ def test_positive_markouts_decline_to_zero_and_independently_trip_watchdog():
         events.extend(monitor.consume({"window_id": str(i + 1), "monitor_eligible": True,
                                        "p_hat": None, "p_mkt_mid": None, "realized_y": None,
                                        "markout_2s": value, "markout_10s": value}))
+    events = [event for event in events if event["event"] == "transition"]
     assert [r["state"] for r in events] == [WARN, KILL]
     assert all(int(r["window_id"]) % MARKETS_PER_BLOCK == 0 for r in events)
     assert 30 < int(events[-1]["window_id"]) // MARKETS_PER_BLOCK <= 60

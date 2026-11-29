@@ -48,28 +48,34 @@ bytes refuse recovery.
 
 The watchdog scores `ΔLL = LL(market) − LL(candidate)` and monitors +2 s and
 +10 s markouts separately. It groups consecutive settled markets into
-nonoverlapping blocks of 100 before feeding any detector. Each metric needs
-all 100 valid observations for its block. An incomplete block clears that
-metric's recent confirmation and Page–Hinkley count. The existing baseline
-survives gaps.
+nonoverlapping blocks of 100. Each metric needs at least 95 eligible, finite
+observations in a block. Watchdog records report coverage, missing count, and
+insufficient streak per metric. A metric with fewer than 95 observations
+keeps its baseline and confirmation history. The watchdog reports `UNARMED`
+until coverage recovers and every detector is armed. Existing WARN and KILL
+states latch through gaps.
 
-The first 20 complete metric blocks establish its baseline. Standard
-deviations are floored at 0.01 in log-loss units and 0.10 cents per contract
-for markouts. A metric arms only if its baseline mean less 2.86 baseline
-standard errors exceeds its metric's resolution floor. Weak or unresolved
-baselines remain visible in the journal with `armed: false`.
+The first 20 sufficient blocks establish each metric's observed baseline.
+Standard deviations are floored at 0.01 in log-loss units and 0.10 cents per
+contract for markouts. A metric arms only if its baseline mean less 2.86
+baseline standard errors exceeds its metric's resolution floor. Weak or
+unresolved baselines remain visible in the journal with `armed: false`.
 
 The Page–Hinkley screen uses δ=0.5 and λ=8. Action also requires the most
-recent 20 complete blocks to average no more than half the baseline and to
+recent 20 sufficient blocks to average no more than half the baseline and to
 fall at least 3.5 combined standard errors below it. Measured false-demotion
 rates apply to the held-out synthetic sequences. Shadow can collect E-values during warmup. A complete
 38-detector-block validation horizon represents 3,800 observed markets.
 
-A confirmed score above half the detector threshold emits
+A confirmed observed-only score above half the detector threshold emits
 `WARN_THROTTLE_50`. The runtime halves new entry and quote sizes, replaces
 working quote sizes through cancellation, and preserves exits. A confirmed
-score above the full threshold latches `KILL_DEMOTE_SHADOW`. The runtime
-cancels quotes, stops new simulated decisions and reconciles existing
+score above the full threshold latches `KILL_DEMOTE_SHADOW`. The KILL stream
+includes all 100 markets. Missing marks use 0 against buys and 1 against sells.
+Missing log-loss observations use the outcome that is worse for the candidate
+relative to the market. When the inputs needed to compute a value are also
+missing, the detector uses the worst value allowed by the metric's bounds.
+The runtime cancels quotes, stops new simulated decisions and reconciles existing
 positions. In-flight fills follow the simulator's ordinary latency rules.
 
 ## Deployment and recovery
