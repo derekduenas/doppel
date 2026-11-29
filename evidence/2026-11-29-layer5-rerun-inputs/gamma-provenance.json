@@ -1,0 +1,519 @@
+{
+  "from_epoch": 1795759200,
+  "markets": [
+    {
+      "closed_time": "2026-11-27 06:05:17+00",
+      "event_start_time": "2026-11-27T06:00:00Z",
+      "market_id": "7364876",
+      "sha256_response": "d35bdff17b6633ff91379d8d95541bdbd60b720b06c842574b02948865970e14",
+      "slug": "btc-updown-5m-1795759200"
+    },
+    {
+      "closed_time": "2026-11-27 06:10:17+00",
+      "event_start_time": "2026-11-27T06:05:00Z",
+      "market_id": "7364929",
+      "sha256_response": "efa4126d817e42693ef1cbc41b58946333ea19cb897638dd14e0c1355a477fb6",
+      "slug": "btc-updown-5m-1795759500"
+    },
+    {
+      "closed_time": "2026-11-27 06:15:45+00",
+      "event_start_time": "2026-11-27T06:10:00Z",
+      "market_id": "7364948",
+      "sha256_response": "f0b52dd4ea3a09d1e95f105def1a364396d4f0625339f38f430e4a55df5e4819",
+      "slug": "btc-updown-5m-1795759800"
+    },
+    {
+      "closed_time": "2026-11-27 06:20:21+00",
+      "event_start_time": "2026-11-27T06:15:00Z",
+      "market_id": "7364960",
+      "sha256_response": "0278ea2a0450cddc5f5a07e7dd64b8c0be2f041812ef4bcd336b262203d48337",
+      "slug": "btc-updown-5m-1795760100"
+    },
+    {
+      "closed_time": "2026-11-27 06:25:20+00",
+      "event_start_time": "2026-11-27T06:20:00Z",
+      "market_id": "7365029",
+      "sha256_response": "827df3967606d12856da2aad201180783c863eb62cbebfb5f47fb06aeefaa336",
+      "slug": "btc-updown-5m-1795760400"
+    },
+    {
+      "closed_time": "2026-11-27 06:30:17+00",
+      "event_start_time": "2026-11-27T06:25:00Z",
+      "market_id": "7365046",
+      "sha256_response": "2970a540432caf12b965d733e2580f76de90b5b8ad6144de47bc01c408245172",
+      "slug": "btc-updown-5m-1795760700"
+    },
+    {
+      "closed_time": "2026-11-27 06:35:17+00",
+      "event_start_time": "2026-11-27T06:30:00Z",
+      "market_id": "7365056",
+      "sha256_response": "a62e5cdd0f3a0883b8975fcc394e0070dcca564dd165fb0b62507bb8dd2c85cf",
+      "slug": "btc-updown-5m-1795761000"
+    },
+    {
+      "closed_time": "2026-11-27 06:40:14+00",
+      "event_start_time": "2026-11-27T06:35:00Z",
+      "market_id": "7365070",
+      "sha256_response": "39bad087164c3bbc57b23c8f90f1274b64f0f3f14533a668497c549cc6450b4e",
+      "slug": "btc-updown-5m-1795761300"
+    },
+    {
+      "closed_time": "2026-11-27 06:45:15+00",
+      "event_start_time": "2026-11-27T06:40:00Z",
+      "market_id": "7365097",
+      "sha256_response": "125e030ed1ef64ea7731de451c8a0da92c9c8cbbc17d6f574d582de5edb6358c",
+      "slug": "btc-updown-5m-1795761600"
+    },
+    {
+      "closed_time": "2026-11-27 06:50:21+00",
+      "event_start_time": "2026-11-27T06:45:00Z",
+      "market_id": "7365109",
+      "sha256_response": "9cfe289fe34ddec8ea3d7ce8be62560a9d5034a989be3d7035eb98128911b24e",
+      "slug": "btc-updown-5m-1795761900"
+    },
+    {
+      "closed_time": "2026-11-27 06:55:20+00",
+      "event_start_time": "2026-11-27T06:50:00Z",
+      "market_id": "7365117",
+      "sha256_response": "fd3b8702d5d0dd4f71c2459d859592e25a5d3c7aca9c2ed393711667f400175c",
+      "slug": "btc-updown-5m-1795762200"
+    },
+    {
+      "closed_time": "2026-11-27 07:00:21+00",
+      "event_start_time": "2026-11-27T06:55:00Z",
+      "market_id": "7365199",
+      "sha256_response": "b12c5a6a7b0089c6d9ff4aaa58a66500a8cb4d81e6a87dd5821d5d9571300895",
+      "slug": "btc-updown-5m-1795762500"
+    },
+    {
+      "closed_time": "2026-11-27 07:05:14+00",
+      "event_start_time": "2026-11-27T07:00:00Z",
+      "market_id": "7365222",
+      "sha256_response": "5e6d689bd857c1f97f15d36617bf0c601b7c17af2dfa28da00d0ce65fa570941",
+      "slug": "btc-updown-5m-1795762800"
+    },
+    {
+      "closed_time": "2026-11-27 07:10:15+00",
+      "event_start_time": "2026-11-27T07:05:00Z",
+      "market_id": "7365322",
+      "sha256_response": "a1fe382758e435293510dfd29ca46790f8e1eb112bb057e3aa6dbdd4644f6478",
+      "slug": "btc-updown-5m-1795763100"
+    },
+    {
+      "closed_time": "2026-11-27 07:15:17+00",
+      "event_start_time": "2026-11-27T07:10:00Z",
+      "market_id": "7365363",
+      "sha256_response": "ae0148cc8bdd02e1e224232476310c1b6bc62f84310c85b39a169fc2af8ff537",
+      "slug": "btc-updown-5m-1795763400"
+    },
+    {
+      "closed_time": "2026-11-27 07:20:21+00",
+      "event_start_time": "2026-11-27T07:15:00Z",
+      "market_id": "7365372",
+      "sha256_response": "4d3378dcbf49dc8df45ab2068c88f9b81c6657627f31c18cc938a4a596e504c6",
+      "slug": "btc-updown-5m-1795763700"
+    },
+    {
+      "closed_time": "2026-11-27 07:25:15+00",
+      "event_start_time": "2026-11-27T07:20:00Z",
+      "market_id": "7365442",
+      "sha256_response": "84ee6460417c4df012c8b2a25405eb9cd392c7da5d65b67da26f90de046422e1",
+      "slug": "btc-updown-5m-1795764000"
+    },
+    {
+      "closed_time": "2026-11-27 07:30:17+00",
+      "event_start_time": "2026-11-27T07:25:00Z",
+      "market_id": "7365459",
+      "sha256_response": "8f7263180e2685587a7ddfff9d3f25ceb9237c0c66cf5904912eee2d350cc912",
+      "slug": "btc-updown-5m-1795764300"
+    },
+    {
+      "closed_time": "2026-11-27 07:35:21+00",
+      "event_start_time": "2026-11-27T07:30:00Z",
+      "market_id": "7365475",
+      "sha256_response": "22ba29791b5204cf786e859e1e16fd64ba9e6ce973945f1f1eef8adce7f6d395",
+      "slug": "btc-updown-5m-1795764600"
+    },
+    {
+      "closed_time": "2026-11-27 07:40:21+00",
+      "event_start_time": "2026-11-27T07:35:00Z",
+      "market_id": "7365547",
+      "sha256_response": "2e36aeaab353b92cb93cdc9cc19847413690b322be8036b31b004958945109ce",
+      "slug": "btc-updown-5m-1795764900"
+    },
+    {
+      "closed_time": "2026-11-27 07:45:14+00",
+      "event_start_time": "2026-11-27T07:40:00Z",
+      "market_id": "7365563",
+      "sha256_response": "3dff9ab1a2187beb82956036715fd79284e38ba0ffb368a987ef3514ad7be9a3",
+      "slug": "btc-updown-5m-1795765200"
+    },
+    {
+      "closed_time": "2026-11-27 07:50:29+00",
+      "event_start_time": "2026-11-27T07:45:00Z",
+      "market_id": "7365573",
+      "sha256_response": "ce7b4b54f85583877179406bf1036f782555dbff78cfc230ea5b02a15f23292b",
+      "slug": "btc-updown-5m-1795765500"
+    },
+    {
+      "closed_time": "2026-11-27 07:55:15+00",
+      "event_start_time": "2026-11-27T07:50:00Z",
+      "market_id": "7365641",
+      "sha256_response": "2454a0227914d92a2ce4371ebd21343c1db6166fcb2a63c0edc990dfc026ff8a",
+      "slug": "btc-updown-5m-1795765800"
+    },
+    {
+      "closed_time": "2026-11-27 08:00:20+00",
+      "event_start_time": "2026-11-27T07:55:00Z",
+      "market_id": "7365662",
+      "sha256_response": "691a1bcf6b3444a30509eaacea9c27c3187188cb0a6a93bb9b300f59f8d6eaff",
+      "slug": "btc-updown-5m-1795766100"
+    },
+    {
+      "closed_time": "2026-11-27 08:05:17+00",
+      "event_start_time": "2026-11-27T08:00:00Z",
+      "market_id": "7365676",
+      "sha256_response": "1556c2ee4492d28cdcf14efe3e19d630edb41b7000310986c7e0d417c5ef2864",
+      "slug": "btc-updown-5m-1795766400"
+    },
+    {
+      "closed_time": "2026-11-27 08:10:17+00",
+      "event_start_time": "2026-11-27T08:05:00Z",
+      "market_id": "7365728",
+      "sha256_response": "f7bf7e1fdb719ac6664429af8c2d9e0bdea02536dbd4ee6b07489e10acfce33e",
+      "slug": "btc-updown-5m-1795766700"
+    },
+    {
+      "closed_time": "2026-11-27 08:15:15+00",
+      "event_start_time": "2026-11-27T08:10:00Z",
+      "market_id": "7365768",
+      "sha256_response": "a473074ff4b314e62d7b958541ec947a7f6e0c9eeff848e297ff821f0dd09d4f",
+      "slug": "btc-updown-5m-1795767000"
+    },
+    {
+      "closed_time": "2026-11-27 08:20:17+00",
+      "event_start_time": "2026-11-27T08:15:00Z",
+      "market_id": "7365781",
+      "sha256_response": "6b783c5ab2783ad3ec55b4a9f87e22bb92df3c3bc48b46c8cddd6460809cd4ea",
+      "slug": "btc-updown-5m-1795767300"
+    },
+    {
+      "closed_time": "2026-11-27 08:25:21+00",
+      "event_start_time": "2026-11-27T08:20:00Z",
+      "market_id": "7365790",
+      "sha256_response": "fefcc608bcbc9c5249113db81eadc265ce7b498e03f709132a035a20a2716751",
+      "slug": "btc-updown-5m-1795767600"
+    },
+    {
+      "closed_time": "2026-11-27 08:30:45+00",
+      "event_start_time": "2026-11-27T08:25:00Z",
+      "market_id": "7365807",
+      "sha256_response": "0cf4e488843ebfe29130519630610e6049b65fbc8608d0ddd3e9577316d25328",
+      "slug": "btc-updown-5m-1795767900"
+    },
+    {
+      "closed_time": "2026-11-27 08:35:17+00",
+      "event_start_time": "2026-11-27T08:30:00Z",
+      "market_id": "7365823",
+      "sha256_response": "69be98117e498dcd902a01ebb8f87b4270e2ac5a76872056d39a62f948ab2b91",
+      "slug": "btc-updown-5m-1795768200"
+    },
+    {
+      "closed_time": "2026-11-27 08:40:20+00",
+      "event_start_time": "2026-11-27T08:35:00Z",
+      "market_id": "7365832",
+      "sha256_response": "8dac2afa062574e0281dcb31328acef3a9e51d081bf61b66df3644b3b571b991",
+      "slug": "btc-updown-5m-1795768500"
+    },
+    {
+      "closed_time": "2026-11-27 08:45:15+00",
+      "event_start_time": "2026-11-27T08:40:00Z",
+      "market_id": "7365884",
+      "sha256_response": "26abd04aa35530df2d2d5672aa2d2871d44681304b2b270c3bf5efea300eeea0",
+      "slug": "btc-updown-5m-1795768800"
+    },
+    {
+      "closed_time": "2026-11-27 08:50:45+00",
+      "event_start_time": "2026-11-27T08:45:00Z",
+      "market_id": "7365896",
+      "sha256_response": "655a955ab6f4f781d046c6acdfe86a4ad5f245700b1f1b00f502789bbd11d2bb",
+      "slug": "btc-updown-5m-1795769100"
+    },
+    {
+      "closed_time": "2026-11-27 08:55:21+00",
+      "event_start_time": "2026-11-27T08:50:00Z",
+      "market_id": "7365903",
+      "sha256_response": "8c6c7b727970f2c85c1cd186063ee399d5a6f2cc623a5dcd0ee28131bc40c942",
+      "slug": "btc-updown-5m-1795769400"
+    },
+    {
+      "closed_time": "2026-11-27 09:00:17+00",
+      "event_start_time": "2026-11-27T08:55:00Z",
+      "market_id": "7365927",
+      "sha256_response": "93476b6f78408d8309c2411f6dbaef50e7fde57d70eccbdd7243da9f1160f83a",
+      "slug": "btc-updown-5m-1795769700"
+    },
+    {
+      "closed_time": "2026-11-27 09:05:21+00",
+      "event_start_time": "2026-11-27T09:00:00Z",
+      "market_id": "7365959",
+      "sha256_response": "950eadacbdf59a52e0cb686e64b50af19ae87094e707d6a018105285e83acbef",
+      "slug": "btc-updown-5m-1795770000"
+    },
+    {
+      "closed_time": "2026-11-27 09:10:45+00",
+      "event_start_time": "2026-11-27T09:05:00Z",
+      "market_id": "7366018",
+      "sha256_response": "83523cd623de4af5dbf8a8561690cb2abdd9bcf355714ea3fea1d7ba2e467415",
+      "slug": "btc-updown-5m-1795770300"
+    },
+    {
+      "closed_time": "2026-11-27 09:15:14+00",
+      "event_start_time": "2026-11-27T09:10:00Z",
+      "market_id": "7366102",
+      "sha256_response": "dc35c4edd776d6e244e1ec9b582ad413d09aecff96b287607cf979b9b6d44a0c",
+      "slug": "btc-updown-5m-1795770600"
+    },
+    {
+      "closed_time": "2026-11-27 09:20:22+00",
+      "event_start_time": "2026-11-27T09:15:00Z",
+      "market_id": "7366113",
+      "sha256_response": "97306accabee9d6bbeabfffc250fd0f7669890bc5c5a8554c3b05726cfd50048",
+      "slug": "btc-updown-5m-1795770900"
+    },
+    {
+      "closed_time": "2026-11-27 09:25:17+00",
+      "event_start_time": "2026-11-27T09:20:00Z",
+      "market_id": "7366125",
+      "sha256_response": "3ae69d11bcc84ecf4d5d51001ec90e560a5abfafdd51f8a39970ace19c1b826d",
+      "slug": "btc-updown-5m-1795771200"
+    },
+    {
+      "closed_time": "2026-11-27 09:30:22+00",
+      "event_start_time": "2026-11-27T09:25:00Z",
+      "market_id": "7366143",
+      "sha256_response": "ec98237972d667c4c9d5a2e9e24d6d1071a331e693d6afbabbd1d917bd88539e",
+      "slug": "btc-updown-5m-1795771500"
+    },
+    {
+      "closed_time": "2026-11-27 09:35:17+00",
+      "event_start_time": "2026-11-27T09:30:00Z",
+      "market_id": "7366157",
+      "sha256_response": "b209c5dbd0c728321a40cab2e14acc17f6e2ca675418a9636f52704d0cb6227f",
+      "slug": "btc-updown-5m-1795771800"
+    },
+    {
+      "closed_time": "2026-11-27 09:40:17+00",
+      "event_start_time": "2026-11-27T09:35:00Z",
+      "market_id": "7366163",
+      "sha256_response": "4d2634d5852c55d9d59fbde1dbfe2c021e2bb5a10b9586736e6b007478312270",
+      "slug": "btc-updown-5m-1795772100"
+    },
+    {
+      "closed_time": "2026-11-27 09:45:17+00",
+      "event_start_time": "2026-11-27T09:40:00Z",
+      "market_id": "7366297",
+      "sha256_response": "b8902a8ed5785c6c21de3d3de3074430730072182776cd335ba7b4539741c08c",
+      "slug": "btc-updown-5m-1795772400"
+    },
+    {
+      "closed_time": "2026-11-27 09:50:14+00",
+      "event_start_time": "2026-11-27T09:45:00Z",
+      "market_id": "7366362",
+      "sha256_response": "c7d4ce3c9308855e779560d4cccecab24bc7cb47d5eff3572cea9bee0eef0a33",
+      "slug": "btc-updown-5m-1795772700"
+    },
+    {
+      "closed_time": "2026-11-27 09:55:17+00",
+      "event_start_time": "2026-11-27T09:50:00Z",
+      "market_id": "7366434",
+      "sha256_response": "52dfeb32086112fe4155ee18572fc11e851b0654d3ee9fe9bbd26dafd44ea0d0",
+      "slug": "btc-updown-5m-1795773000"
+    },
+    {
+      "closed_time": "2026-11-27 10:00:22+00",
+      "event_start_time": "2026-11-27T09:55:00Z",
+      "market_id": "7366489",
+      "sha256_response": "6368403ad2f0ed6cb365fff5d70e2c2f090222102eb45a9013fef4c7eeb9e818",
+      "slug": "btc-updown-5m-1795773300"
+    },
+    {
+      "closed_time": "2026-11-27 10:05:46+00",
+      "event_start_time": "2026-11-27T10:00:00Z",
+      "market_id": "7366499",
+      "sha256_response": "35fe5b049613bdff731d0496aa32d339f0b800fdc78ab8af682e1e3b5c1e05b5",
+      "slug": "btc-updown-5m-1795773600"
+    },
+    {
+      "closed_time": "2026-11-27 10:10:14+00",
+      "event_start_time": "2026-11-27T10:05:00Z",
+      "market_id": "7366562",
+      "sha256_response": "b34844a25fc642378e3922d5f8841a6599babd36ba82a1960b60e5a5fff3ca62",
+      "slug": "btc-updown-5m-1795773900"
+    },
+    {
+      "closed_time": "2026-11-27 10:15:17+00",
+      "event_start_time": "2026-11-27T10:10:00Z",
+      "market_id": "7366585",
+      "sha256_response": "3bf2b4025fe01f465302cac36579fcf5fc96fd1becb4fb7829f10a5e41f958a1",
+      "slug": "btc-updown-5m-1795774200"
+    },
+    {
+      "closed_time": "2026-11-27 10:20:17+00",
+      "event_start_time": "2026-11-27T10:15:00Z",
+      "market_id": "7366599",
+      "sha256_response": "de2713fa24a08569dfcaaf726b816923082bacacfb90724786ddbb456edc18a1",
+      "slug": "btc-updown-5m-1795774500"
+    },
+    {
+      "closed_time": "2026-11-27 10:25:22+00",
+      "event_start_time": "2026-11-27T10:20:00Z",
+      "market_id": "7366788",
+      "sha256_response": "e40dca6c06d3f6a55b698c21d0977910f257f16fb3051d49b40f845a106654a6",
+      "slug": "btc-updown-5m-1795774800"
+    },
+    {
+      "closed_time": "2026-11-27 10:30:22+00",
+      "event_start_time": "2026-11-27T10:25:00Z",
+      "market_id": "7366859",
+      "sha256_response": "42ea90521b2a1b5db0c9a4f08b6f2cc766eda018e134db58ada9d4fde856c8b4",
+      "slug": "btc-updown-5m-1795775100"
+    },
+    {
+      "closed_time": "2026-11-27 10:35:22+00",
+      "event_start_time": "2026-11-27T10:30:00Z",
+      "market_id": "7366870",
+      "sha256_response": "c02ac3fc6970530605665641b0b6edde57a86f660a7cf261e99c31b8c3b288b0",
+      "slug": "btc-updown-5m-1795775400"
+    },
+    {
+      "closed_time": "2026-11-27 10:40:17+00",
+      "event_start_time": "2026-11-27T10:35:00Z",
+      "market_id": "7366992",
+      "sha256_response": "517c69e20d2744b694bd1b09d2c5280b316d55cd617c6603f254db6508f2d871",
+      "slug": "btc-updown-5m-1795775700"
+    },
+    {
+      "closed_time": "2026-11-27 10:45:22+00",
+      "event_start_time": "2026-11-27T10:40:00Z",
+      "market_id": "7367082",
+      "sha256_response": "46d1938c2b8d4bf9f24476c92ce8038997c81cf4737929c30883597e0cec3b89",
+      "slug": "btc-updown-5m-1795776000"
+    },
+    {
+      "closed_time": "2026-11-27 10:50:22+00",
+      "event_start_time": "2026-11-27T10:45:00Z",
+      "market_id": "7367103",
+      "sha256_response": "d0bb23b8aaf5683bb96f04b78a5d19a4e1a84cd9ec249934fc622c6367e10304",
+      "slug": "btc-updown-5m-1795776300"
+    },
+    {
+      "closed_time": "2026-11-27 10:55:20+00",
+      "event_start_time": "2026-11-27T10:50:00Z",
+      "market_id": "7367262",
+      "sha256_response": "a658099b1c956e62aee748cdf72634d32ac92d75f196674401f4bf4fc852ea78",
+      "slug": "btc-updown-5m-1795776600"
+    },
+    {
+      "closed_time": "2026-11-27 11:00:23+00",
+      "event_start_time": "2026-11-27T10:55:00Z",
+      "market_id": "7367361",
+      "sha256_response": "674a30a166b3c254aa54e6f9d60447fd94b1641d42e36354acca2d2b9c0f2e9b",
+      "slug": "btc-updown-5m-1795776900"
+    },
+    {
+      "closed_time": "2026-11-27 11:05:14+00",
+      "event_start_time": "2026-11-27T11:00:00Z",
+      "market_id": "7367412",
+      "sha256_response": "5542e18b9746b5bc2b88c6ae2c852e1d6531206ef878de531a54b424f97e42c8",
+      "slug": "btc-updown-5m-1795777200"
+    },
+    {
+      "closed_time": "2026-11-27 11:10:22+00",
+      "event_start_time": "2026-11-27T11:05:00Z",
+      "market_id": "7367593",
+      "sha256_response": "45162e3730dab58fbd135442c0a34229ec422bb9750b58013440fa43e7ee46c0",
+      "slug": "btc-updown-5m-1795777500"
+    },
+    {
+      "closed_time": "2026-11-27 11:15:44+00",
+      "event_start_time": "2026-11-27T11:10:00Z",
+      "market_id": "7367649",
+      "sha256_response": "785070e1dc3920663a61ff78fbe29a5b58b6324b9e58043d0ad48f32c0cd0476",
+      "slug": "btc-updown-5m-1795777800"
+    },
+    {
+      "closed_time": "2026-11-27 11:20:17+00",
+      "event_start_time": "2026-11-27T11:15:00Z",
+      "market_id": "7367657",
+      "sha256_response": "9758a91f578a900083d08acfb1c5fd864764cb78eda35615ef12dc48f546d6a4",
+      "slug": "btc-updown-5m-1795778100"
+    },
+    {
+      "closed_time": "2026-11-27 11:25:46+00",
+      "event_start_time": "2026-11-27T11:20:00Z",
+      "market_id": "7367832",
+      "sha256_response": "099a02a89b5881d17e8043a604922c280689b30c3f7a6c34d8e5b4fc06f4a5d7",
+      "slug": "btc-updown-5m-1795778400"
+    },
+    {
+      "closed_time": "2026-11-27 11:30:20+00",
+      "event_start_time": "2026-11-27T11:25:00Z",
+      "market_id": "7367968",
+      "sha256_response": "f7c3122de724c31c178e2beca95e7fb72e0a4249ac836653725d229051b51493",
+      "slug": "btc-updown-5m-1795778700"
+    },
+    {
+      "closed_time": "2026-11-27 11:35:22+00",
+      "event_start_time": "2026-11-27T11:30:00Z",
+      "market_id": "7368026",
+      "sha256_response": "e03ca6e6e1d20c669f22a8a40811fd040d7b62cf13b844556d1e81a218986826",
+      "slug": "btc-updown-5m-1795779000"
+    },
+    {
+      "closed_time": "2026-11-27 11:40:22+00",
+      "event_start_time": "2026-11-27T11:35:00Z",
+      "market_id": "7368114",
+      "sha256_response": "4a5d29b652b32c487302bd347e12ae243bf850f0594ceb3f07817b0e467ac982",
+      "slug": "btc-updown-5m-1795779300"
+    },
+    {
+      "closed_time": "2026-11-27 11:45:17+00",
+      "event_start_time": "2026-11-27T11:40:00Z",
+      "market_id": "7368141",
+      "sha256_response": "286cb6493fd952c4dba7aaec7bde38fc38c83673a7288bc69cccaf09c5134883",
+      "slug": "btc-updown-5m-1795779600"
+    },
+    {
+      "closed_time": "2026-11-27 11:50:20+00",
+      "event_start_time": "2026-11-27T11:45:00Z",
+      "market_id": "7368150",
+      "sha256_response": "d685aa14b21b2bd23550560b08dad3e44bf5a244e21d43ecf0df51688220bbf8",
+      "slug": "btc-updown-5m-1795779900"
+    },
+    {
+      "closed_time": "2026-11-27 11:55:22+00",
+      "event_start_time": "2026-11-27T11:50:00Z",
+      "market_id": "7368175",
+      "sha256_response": "7d8ac0caeef3715d7c792b793c9d8ff9a945c6ef531ee54017170991cec4b5e7",
+      "slug": "btc-updown-5m-1795780200"
+    },
+    {
+      "closed_time": "2026-11-27 12:00:47+00",
+      "event_start_time": "2026-11-27T11:55:00Z",
+      "market_id": "7368237",
+      "sha256_response": "811b4cf959bdd7af8f1107f16da4489a3d3e16a28f65ac2ad6029b3017a5106b",
+      "slug": "btc-updown-5m-1795780500"
+    }
+  ],
+  "resolution_policy": "Closed market with UMA status resolved. Up and Down have complementary binary outcome prices.",
+  "retrieved_end_utc": "2026-11-29T01:59:03.486954+00:00",
+  "retrieved_start_utc": "2026-11-29T01:58:20.255571+00:00",
+  "scope": "Answer-key laboratory only",
+  "source_url_template": "https://gamma-api.polymarket.com/markets/slug/{slug}",
+  "stream": "clob_btc_5m",
+  "through_epoch_exclusive": 1795780800,
+  "token_map_file": "tokens.jsonl",
+  "tokens_sha256": "563397f14dcfed456448f39f9442d9aafe3b4c431b0082569e8b5bdbf4189ff4",
+  "verified_markets": 72
+}
