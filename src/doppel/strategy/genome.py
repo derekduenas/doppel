@@ -28,7 +28,6 @@ from typing import Literal
 import orjson
 
 SCHEMA_VERSION = 1
-SCHEMA_VERSION_V2 = 2
 
 # Per-second decision features (computed as of the decision second, never after). Units in comments.
 FEATURES = {
@@ -66,7 +65,7 @@ FEATURES = {
 }
 
 Venue = Literal["pmus", "kalshi", "intl_sim"]
-Mode = Literal["maker", "taker", "hybrid"]
+Mode = Literal["maker", "taker"]
 Op = Literal["<", "<=", ">", ">=", "between"]
 Status = Literal["candidate", "twin_pass", "twin_fail", "shadow", "live", "retired"]
 
@@ -106,13 +105,9 @@ class Universe:
 
 @dataclass(frozen=True)
 class FairModel:
-    name: Literal["fair-v1", "meta-oracle-v2"] = "fair-v1"
+    name: Literal["fair-v1"] = "fair-v1"
     vol_window_s: int = 300
     note: str = "raw BRTI accrued-average model; settlement = A(E-1) vs A(S-1)"
-    probability_sha256: str | None = None
-    w_meta: float = 1.0
-    w_kalshi: float = 0.35
-    w_perp: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -127,7 +122,7 @@ class TakerRule:
 
 @dataclass(frozen=True)
 class MakerRule:
-    quote_ref: Literal["fair", "mid", "meta_oracle"] = "fair"
+    quote_ref: Literal["fair", "mid"] = "fair"
     half_spread_c: float = 2.0            # bid = ref - h - skew, ask = ref + h - skew (Up/YES cents)
     size: float = 10.0                    # contracts per side
     sides: Literal["both", "bid_only", "ask_only"] = "both"
@@ -140,8 +135,6 @@ class MakerRule:
     # at 50c and narrowing toward 0/1 like the p (1 - p) fees. Omitted from the id when "cents", so
     # genomes sealed before this field existed keep their ids.
     spread_mode: Literal["cents", "logit"] = "cents"
-    liquidity_reward_optimize: bool = False
-    cancel_on_toxic_lead_c: float | None = None
 
 
 @dataclass(frozen=True)
@@ -227,7 +220,7 @@ class Genome:
     # ------------------------------------------------------------------ evaluation helpers
     def taker_actions(self, x: dict[str, float]) -> list[TakerRule]:
         """Taker rules whose conditions all hold for feature vector ``x`` (universe checked)."""
-        if self.mode not in ("taker", "hybrid") or not self._in_universe(x):
+        if self.mode != "taker" or not self._in_universe(x):
             return []
         return [r for r in self.taker if all(c.holds(x) for c in r.when)]
 
@@ -241,12 +234,7 @@ class Genome:
         m = self.maker
         if m is None or self.maker_paused(x):
             return None, None
-        if m.quote_ref == "meta_oracle" and "meta_fair_up" in x:
-            ref = 100 * x["meta_fair_up"]
-        elif m.quote_ref in ("fair", "meta_oracle"):
-            ref = 100 * x["fair_up"]
-        else:
-            ref = x.get("mid_up_c")
+        ref = 100 * x["fair_up"] if m.quote_ref == "fair" else x.get("mid_up_c")
         if ref is None or ref != ref:
             return None, None
         skew = m.skew_c_per_contract * x.get("inventory_up", 0.0)
@@ -287,23 +275,13 @@ def _conds(xs) -> tuple[Condition, ...]:
 
 
 # (parent key or None, field, default): schema additions that must not change pre-existing ids
-_LATE_FIELDS = (
-    ("maker", "spread_mode", "cents"),
-    ("maker", "liquidity_reward_optimize", False),
-    ("maker", "cancel_on_toxic_lead_c", None),
-    ("fair", "probability_sha256", None),
-    ("fair", "w_meta", 1.0),
-    ("fair", "w_kalshi", 0.35),
-    ("fair", "w_perp", 0.15),
-    ("source", "parents", ()),
-    ("source", "parents", []),
-    ("source", "operator", None),
-)
+_LATE_FIELDS = (("maker", "spread_mode", "cents"), ("source", "parents", ()), ("source", "parents", []),
+                ("source", "operator", None))
 
 
 def from_dict(d: dict) -> Genome:
     d = dict(d)
-    if d.get("schema_version", SCHEMA_VERSION) not in (SCHEMA_VERSION, SCHEMA_VERSION_V2):
+    if d.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
         raise ValueError(f"unsupported genome schema {d.get('schema_version')}")
     taker = tuple(TakerRule(**{**t, "when": _conds(t["when"])}) for t in d.pop("taker", ()))
     mk = d.pop("maker", None)
@@ -323,10 +301,10 @@ def from_dict(d: dict) -> Genome:
 def validate(g: Genome) -> list[str]:
     """Problems that make a genome non-executable or non-falsifiable (empty list = valid)."""
     errs = []
-    if g.mode in ("taker", "hybrid") and not g.taker:
-        errs.append(f"{g.mode} genome without taker rules")
-    if g.mode in ("maker", "hybrid") and g.maker is None:
-        errs.append(f"{g.mode} genome without maker rule")
+    if g.mode == "taker" and not g.taker:
+        errs.append("taker genome without taker rules")
+    if g.mode == "maker" and g.maker is None:
+        errs.append("maker genome without maker rule")
     for r in g.taker:
         if not r.when:
             errs.append(f"taker rule {r.side} has no conditions (would fire every second)")

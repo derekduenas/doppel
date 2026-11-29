@@ -111,27 +111,37 @@ pub fn parse_reconcile_snapshot(
     balance_json: &Value,
 ) -> Result<MarketEvent, &'static str> {
     let venue_cash_usd = match venue {
-        Venue::Pmus => balance_json.get("availableUsd").and_then(|v| v.as_f64()).ok_or("missing pmus availableUsd")?,
-        Venue::Kalshi => balance_json.get("balance").and_then(|v| v.as_f64()).map(|cents| cents / 100.0).ok_or("missing kalshi balance")?,
+        Venue::Pmus => balance_json
+            .get("availableUsd")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .ok_or("missing or non-finite pmus availableUsd")?,
+        Venue::Kalshi => balance_json
+            .get("balance")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .map(|cents| cents / 100.0)
+            .ok_or("missing or non-finite kalshi balance")?,
     };
 
     let mut venue_pos = 0.0f64;
     match venue {
         Venue::Pmus => {
-            if let Some(arr) = positions_json.get("positions").and_then(|v| v.as_array()) {
-                for row in arr {
-                    if row.get("marketSlug").and_then(|v| v.as_str()) == Some(market_ticker) {
-                        venue_pos += row.get("netQuantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    }
+            let arr = positions_json.get("positions").and_then(|v| v.as_array()).ok_or("missing pmus positions array")?;
+            for row in arr {
+                if row.get("marketSlug").and_then(|v| v.as_str()) == Some(market_ticker) {
+                    let qty =
+                        row.get("netQuantity").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or("malformed pmus netQuantity")?;
+                    venue_pos += qty;
                 }
             }
         }
         Venue::Kalshi => {
-            if let Some(arr) = positions_json.get("market_positions").and_then(|v| v.as_array()) {
-                for row in arr {
-                    if row.get("ticker").and_then(|v| v.as_str()) == Some(market_ticker) {
-                        venue_pos += row.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    }
+            let arr = positions_json.get("market_positions").and_then(|v| v.as_array()).ok_or("missing kalshi market_positions array")?;
+            for row in arr {
+                if row.get("ticker").and_then(|v| v.as_str()) == Some(market_ticker) {
+                    let qty = row.get("position").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or("malformed kalshi position")?;
+                    venue_pos += qty;
                 }
             }
         }

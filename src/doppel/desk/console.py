@@ -219,3 +219,52 @@ def make_console_server(
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
     return ThreadingHTTPServer((host, port), Handler)
+
+
+def _load_arm_secret(secret_file: Path | None) -> bytes:
+    import os
+
+    if secret_file is not None and secret_file.exists():
+        return secret_file.read_bytes().strip()
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        cred_path = Path(cred_dir) / "arm-secret"
+        if cred_path.exists():
+            return cred_path.read_bytes().strip()
+    env_val = os.environ.get("DOPPEL_ARM_SECRET", "")
+    if env_val:
+        return env_val.encode("utf-8")
+    raise RuntimeError(
+        "arm secret missing: provide --arm-secret-file, CREDENTIALS_DIRECTORY/arm-secret, or DOPPEL_ARM_SECRET"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import signal
+
+    parser = argparse.ArgumentParser(description="DOPPEL v4 Unified Control Plane & Live Ops Console")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--kill-file", type=Path, default=Path("/var/lib/doppel-console/KILL"))
+    parser.add_argument("--arm-secret-file", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    secret = _load_arm_secret(args.arm_secret_file)
+    state = ControlPlaneState(kill_file=args.kill_file, arm_secret=secret)
+    server = make_console_server(state, host=args.host, port=args.port)
+
+    def _stop(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

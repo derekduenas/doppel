@@ -38,6 +38,7 @@ def fit_capacity_curve(
     *,
     max_cap_qty: float = 500.0,
     min_obs: int = 10,
+    min_unique_sizes: int = 3,
 ) -> CapacityEstimate:
     """Fit concave impact curve ``total_net_c(q) = alpha * q - beta * q^1.5`` via OLS."""
     pairs = [
@@ -60,10 +61,22 @@ def fit_capacity_curve(
 
     q_arr = np.array([p[0] for p in pairs], dtype=float)
     y_arr = np.array([p[1] for p in pairs], dtype=float)
+    sq = np.sqrt(q_arr)
+    unique_sizes = len({round(float(q), 6) for q in q_arr})
+    if unique_sizes < min_unique_sizes or float(np.std(sq)) <= 1e-6:
+        return CapacityEstimate(
+            market_family=market_family,
+            n_obs=n,
+            alpha_edge_c=round(float(np.mean(y_arr / q_arr)), 6),
+            beta_impact_c=0.0,
+            q_star=0.0,
+            q_max=0.0,
+            expected_net_c_at_q_star=0.0,
+            status="INSUFFICIENT_SIZE_VARIATION",
+        )
 
     # Fit per-contract edge rate: y / q = alpha - beta * sqrt(q)
     rate = y_arr / q_arr
-    sq = np.sqrt(q_arr)
     X = np.column_stack([np.ones(n, dtype=float), -sq])
     coef, *_ = np.linalg.lstsq(X, rate, rcond=None)
     alpha = float(coef[0])

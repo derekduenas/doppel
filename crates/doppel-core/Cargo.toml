@@ -3,7 +3,11 @@ name = "doppel-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "DOPPEL v4 sub-millisecond Rust execution core: FairSpine, Stage-1 ToxicityShield, Engines A/B/C, and OMS/riskd primitives"
+description = "DOPPEL v4 sub-millisecond Rust execution core: FairSpine, Stage-1/2 ToxicityShield, Engines A/B/C, OMS/riskd & live transport"
+
+[[bin]]
+name = "doppel-core-exec"
+path = "src/bin/doppel-core-exec.rs"
 
 [dependencies]
 doppel-fair = { path = "../doppel-fair" }
