@@ -41,7 +41,8 @@ THE PUBLIC EVIDENCE (``public/``), in the formats the tools read, and nothing mo
   tape/      the stream rewritten: every original frame that touches a level where the subject
              rests carries the subject's remaining size added (price_change sizes and book
              snapshot levels are absolute totals, so this is an overlay, not an append), on the
-             token and its mirror. Placement = one injected price_change (both views) at landing;
+             token and its mirror. Placement adds both views at landing on the receipt clock.
+             Each injected depth update uses that token's last observed venue depth time;
              fill = the real print it came from shrunk by the filled shares (and its mirror
              copy), plus an injected last_trade_price with the subject's tx hash and a level
              decrease; cancel = one injected decrease of the remainder; taker = injected print +
@@ -50,7 +51,8 @@ THE PUBLIC EVIDENCE (``public/``), in the formats the tools read, and nothing mo
              omitted (the subject's RTDS rows are NOT injected).
   orders.jsonl  ordertape rows (``ordertape.SCHEMA`` keys) for orders that filled at least once:
              one row per fill tx, ``verified`` true for the subject, signed ``created_ms`` (the
-             decision time on the venue clock estimate), integer ``block_ts`` 1-2 s after the fill.
+             last received depth timestamp for the token at the decision), integer
+             ``block_ts`` 1-2 s after the fill.
              Every tx is a complete call: maker fills carry the anonymous taker row, taker fills the
              anonymous maker row (``verified`` false, as a cohort tape has them).
   fills/     the fill store (``fillstore.compact`` of goldsky_activity frames of the subject's fills).
@@ -374,7 +376,8 @@ class Sim:
         self.rest: dict[tuple, float] = defaultdict(float)      # (asset, price, side) -> own resting size
         self.consumed: dict[tuple, float] = {}                  # taker depth taken, until the level's next update
         self.inv: dict[str, float] = defaultdict(float)         # window slug -> net Up shares
-        self.clock_off: float | None = None                     # EMA of venue ms - receive ms
+        self.clock_off: float | None = None                     # EMA used only by policy timers
+        self.depth_ms: dict[str, int] = {}                       # latest native depth clock by token
         self.open: dict[str, Order] = {}                        # oid -> order still pending or live
         self.dirty = False                                      # the current record was rewritten
         self.t_stop = 0
@@ -387,27 +390,29 @@ class Sim:
 
     # --- helpers
     def vms(self, tw: int) -> int:
+        """Policy timer estimate, independent of the timestamps published on the tape."""
         return int(tw // MS_NS + (self.clock_off or 0.0))
 
     def keys(self, token: str, price: float) -> list[tuple]:
         """The two book entries of a BUY order on ``token`` at ``price``: its bid and the mirror ask."""
         return [(token, px(price), "BUY"), (self.mate[token], px(1 - price), "SELL")]
 
-    def level_msg(self, keys: list[tuple], ms: int, deltas: dict[tuple, float] | None = None) -> dict | None:
-        """price_change with the overlaid totals of ``keys``; None when the real size is unknown."""
-        chs = []
+    def level_messages(self, keys: list[tuple]) -> list[dict]:
+        """Anchor synthetic depth to the last native depth observation of each token."""
+        # Extrapolating through a receive gap can overtake the next native delta.
+        # Preserve receive order through ties on the venue clock.
+        changes: dict[tuple[str, int], list[dict]] = defaultdict(list)
         for k in keys:
             real = self.book.size(k[0], k[1], k[2])
             if real is None:
                 continue
-            new = max(0.0, real + self.rest.get(k, 0.0) + self.consumed.get(k, 0.0) + (deltas or {}).get(k, 0.0))
-            chs.append({"asset_id": k[0], "price": fpx(k[1]), "size": fmt(new), "side": k[2],
-                        "hash": _h("lvl", self.n, k)[:40]})
+            new = max(0.0, real + self.rest.get(k, 0.0) + self.consumed.get(k, 0.0))
+            changes[(self.book.market_of[k[0]], self.depth_ms[k[0]])].append(
+                {"asset_id": k[0], "price": fpx(k[1]), "size": fmt(new), "side": k[2],
+                 "hash": _h("lvl", self.n, k)[:40]})
         self.n += 1
-        if not chs:
-            return None
-        return {"market": self.book.market_of.get(keys[0][0], ""), "price_changes": chs,
-                "timestamp": str(ms), "event_type": "price_change"}
+        return [{"market": market, "price_changes": chs, "timestamp": str(ms), "event_type": "price_change"}
+                for (market, ms), chs in changes.items()]
 
     def print_msg(self, token: str, price: float, size: float, side: str, ms: int, tx: str) -> dict:
         return {"market": self.book.market_of.get(token, ""), "asset_id": token, "price": fpx(price),
@@ -427,9 +432,7 @@ class Sim:
         if via == "book_cross":
             self.markers.add(tx)
         out = [self.print_msg(o.token, o.price, 0.0 if via == "book_cross" else q, "SELL", ms, tx)]
-        lv = self.level_msg(self.keys(o.token, o.price), ms)
-        if lv:
-            out.append(lv)
+        out.extend(self.level_messages(self.keys(o.token, o.price)))
         if o.remaining <= TOL:
             o.status, o.end_ms = "filled", ms
             self._drop(o)
@@ -452,7 +455,6 @@ class Sim:
         self.pending = [p for p in self.pending if p[0] > tw]
         out: list[dict] = []
         for t, _, act, o in due:
-            ms = self.vms(t)
             if act[0] == "cancel":
                 o = self.open.get(act[1])
                 if o is None:
@@ -461,16 +463,15 @@ class Sim:
                     o.status = "rejected:cancelled_in_flight"
                     self.open.pop(o.oid, None)
                     continue
-                o.status, o.end_ms = "cancelled", ms
+                o.status, o.end_ms = "cancelled", self.depth_ms[o.token]
                 lv_keys = self.keys(o.token, o.price)
                 self._drop(o)
-                lv = self.level_msg(lv_keys, ms)
-                if lv:
-                    out.append(lv)
+                out.extend(self.level_messages(lv_keys))
                 continue
             assert o is not None
             if o.status != "pending":   # its cancel landed first (cancelled in flight)
                 continue
+            ms = self.depth_ms[o.token]
             o.land_ms = ms
             bb, ba = _tops(self.book.levels.get(o.token))
             if not self.book.known(o.token) or not self.book.known(self.mate[o.token]):
@@ -495,9 +496,7 @@ class Sim:
                     self.live[o.token].append(o)
                     for k in self.keys(o.token, o.price):
                         self.rest[k] += o.size
-                    lv = self.level_msg(self.keys(o.token, o.price), ms)
-                    if lv:
-                        out.append(lv)
+                    out.extend(self.level_messages(self.keys(o.token, o.price)))
             else:  # FAK at the decision's best ask, up to the displayed size at that level
                 self.open.pop(o.oid, None)
                 key = (o.token, px(o.price), "SELL")
@@ -514,9 +513,7 @@ class Sim:
                 ks = [key, (self.mate[o.token], px(1 - o.price), "BUY")]
                 for k in ks:
                     self.consumed[k] = self.consumed.get(k, 0.0) - q
-                lv = self.level_msg(ks, ms)
-                if lv:
-                    out.append(lv)
+                out.extend(self.level_messages(ks))
         return out
 
     # --- one real message
@@ -555,6 +552,14 @@ class Sim:
             d = int(ts) - tw / MS_NS
             self.clock_off = d if self.clock_off is None else self.clock_off + 0.05 * (d - self.clock_off)
         items = self.book.apply(m, tw)
+        kind = m.get("event_type")
+        if kind == "book" or kind == "price_change":
+            ms = int(ts) if ts not in (None, "") else tw // MS_NS
+            assets = ([m["asset_id"]] if kind == "book"
+                      else [c.get("asset_id") for c in m.get("price_changes") or []])
+            for asset in assets:
+                if asset and self.book.known(asset):
+                    self.depth_ms[asset] = ms
         for it in items:
             if isinstance(it, LevelEvent):
                 self.consumed.pop((it.asset, it.price, it.side), None)
@@ -647,7 +652,7 @@ class Sim:
                     continue
                 tok, price, size, tag = a[1], a[2], a[3], a[4]
                 o = Order(_h("order", self.wallet, len(self.orders)), "taker" if a[0] == "take" else "maker",
-                          tok, tok == w.up, slug, price, size, tag, tw, self.vms(tw), tw + lat, refs,
+                          tok, tok == w.up, slug, price, size, tag, tw, self.depth_ms[tok], tw + lat, refs,
                           self.inv[slug])
                 self.orders.append(o)
                 self.open[o.oid] = o

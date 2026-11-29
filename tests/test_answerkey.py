@@ -164,7 +164,9 @@ def test_policy_is_deterministic_and_books_itself(tape, tmp_path, key):
             assert abs(filled - o["size"]) <= ak.TOL
         if o["status"].startswith("rejected") or o["status"] == "unfilled":
             assert not o["fills"]
-        assert o["created_ms"] < (o["land_ms"] or o["created_ms"] + 1)
+        assert o["land_tw"] > o["decided_tw"]
+        if o["land_ms"] is not None:
+            assert o["created_ms"] <= o["land_ms"]
     # inventory = Up bought - Down bought, per window
     inv: dict = {}
     for o in orders:
@@ -477,3 +479,58 @@ def test_selected_parameter_uses_the_matching_interval():
     args = ({"bid": -1, "ask": 1}, ["bid", "ask"], {"bid": 0}, [True])
     assert ak.price_parameter_cell(*args, [False])["category"] == "wrongly_confident"
     assert ak.price_parameter_cell(*args, [True])["category"] == "missed"
+
+
+def test_maker_placement_survives_native_depth_delays(tmp_path):
+    from doppel.lab.ordermatch import run_sliced
+
+    class PostOnce(ak.Policy):
+        posted = False
+
+        def decide(self, c):
+            if self.posted or c.tw < (T0 * 1000 + 1000) * ak.MS_NS:
+                return []
+            self.posted = True
+            return [ak.place(c.win.up, 45, 13)]
+
+    up, down = tok(0, True), tok(0, False)
+    stream = "clob_btc_5m"
+    start_ms = T0 * 1000
+    path = tmp_path / "original"
+    writer = SegmentWriter(path, stream)
+
+    def write(receive_ms, venue_ms, payload):
+        messages = [m | {"market": market(0), "timestamp": str(start_ms + venue_ms)} for m in payload]
+        writer.append(orjson.dumps(messages).decode(), tw=(start_ms + receive_ms) * ak.MS_NS)
+
+    write(0, 0, [{"event_type": "book", "asset_id": a, "bids": [{"price": ".4", "size": "50"}],
+                  "asks": [{"price": ".6", "size": "50"}]} for a in (up, down)])
+
+    def depth(size):
+        return [{"event_type": "price_change", "price_changes": [
+            {"asset_id": up, "price": ".4", "side": "BUY", "size": size},
+            {"asset_id": down, "price": ".6", "side": "SELL", "size": size}]}]
+
+    write(1000, 700, depth("49"))
+    # The mirror already has a newer depth observation when the bid lands.
+    write(1030, 710, [{"event_type": "book", "asset_id": down,
+                       "bids": [{"price": ".4", "size": "50"}],
+                       "asks": [{"price": ".6", "size": "49"}]}])
+    write(1500, 740, depth("48"))
+    write(2000, 1400, [{"event_type": "last_trade_price", "asset_id": up, "price": ".45",
+                       "side": "SELL", "size": "13", "transaction_hash": "0x" + "a" * 64}])
+    write(4500, 4000, depth("47"))
+    writer.close()
+
+    wallet = ak.addr("delayed-maker")
+    sim = ak.Sim(PostOnce(1), wallet, [ak.IntlWindow("btc", "5m", T0, up, down, 1)], None, 1)
+    output = tmp_path / "rewritten"
+    sim.run(path, stream, output, T0, T0 + L)
+    assert len(sim.orders) == 1 and sim.orders[0].filled == 13
+    signed = tmp_path / "orders.jsonl"
+    signed.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in ak.ordertape_rows(sim, {up: market(0)})))
+
+    report, rows, _ = run_sliced(output, signed, T0, T0 + L, [wallet], slice_s=1)
+    assert report["tape"].get("reset:asset_venue_time_reversal", 0) == 0
+    assert report["wallets"][wallet]["matched_all"] == 1
+    assert rows[0]["placed_tw_ns"] == sim.orders[0].land_tw
