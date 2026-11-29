@@ -82,6 +82,7 @@ import hashlib
 import math
 import os
 import resource
+import signal
 import subprocess
 import sys
 import time
@@ -1265,14 +1266,118 @@ def markdown(card: dict) -> str:
 
 
 # ---------------------------------------------------------------- tools
-def run_tool(mod: str, args: list[str], log: Path) -> tuple[int, float]:
-    """``python -m doppel.lab.<mod>`` in a child process; (exit code, peak RSS MB of the child)."""
+RSS_SAMPLE_S = 0.05
+RSS_METRIC = "sampled_process_group_sum"
+
+
+def _group_rss_bytes(group: int) -> int:
+    """Sum one snapshot of resident memory across a tool's process group."""
+    if sys.platform.startswith("linux"):
+        pages = 0
+        with os.scandir("/proc") as processes:
+            for process in processes:
+                if not process.name.isdecimal():
+                    continue
+                try:
+                    with open(f"{process.path}/stat", "rb") as fh:
+                        stat = fh.read()
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                # comm (field 2) can contain spaces and parentheses. The remaining
+                # fields start at state (3); pgrp and rss are fields 5 and 24.
+                fields = stat[stat.rfind(b")") + 1:].split()
+                if len(fields) > 21 and int(fields[2]) == group:
+                    pages += int(fields[21])
+        return pages * os.sysconf("SC_PAGE_SIZE")
+    rows = subprocess.check_output(["ps", "-axo", "pgid=,rss="])
+    return 1024 * sum(int(rss) for gid, rss in (row.split() for row in rows.splitlines()) if int(gid) == group)
+
+
+def run_measured(command: list[str], log: Path) -> tuple[int, float]:
+    """Run a tool and return its exit code and sampled concurrent peak tree RSS in MiB."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "wb") as fh:
-        p = subprocess.Popen([sys.executable, "-m", f"doppel.lab.{mod}", *args], stdout=fh, stderr=subprocess.STDOUT)
-        _, status, ru = os.wait4(p.pid, 0)
+        p = subprocess.Popen(command, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+        peak = 0
+        try:
+            while True:
+                pid, status, ru = os.wait4(p.pid, os.WNOHANG)
+                if pid:
+                    break
+                peak = max(peak, _group_rss_bytes(p.pid))
+                time.sleep(RSS_SAMPLE_S)
+        except BaseException:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+            raise
     p.returncode = os.waitstatus_to_exitcode(status)
-    return p.returncode, _mb(ru.ru_maxrss)
+    # wait4 supplies a single-process floor for a tool that exits between samples.
+    return p.returncode, max(_mb(ru.ru_maxrss), round(peak / (1 << 20), 1))
+
+
+def run_tool(mod: str, args: list[str], log: Path) -> tuple[int, float]:
+    return run_measured([sys.executable, "-m", f"doppel.lab.{mod}", *args], log)
+
+
+@dataclass(frozen=True)
+class ToolBackend:
+    requested: str
+    ordermatch: str
+    rulefit: str
+    book_cache: bool
+
+    def receipt(self) -> dict:
+        return {"requested": self.requested, "ordermatch": self.ordermatch, "orderreplay": "python",
+                "rulefit": self.rulefit,
+                "ordermatch_tape": "book-cache" if self.book_cache else "raw",
+                "orderreplay_tape": "book-cache" if self.book_cache else "raw", "rulefit_tape": "raw"}
+
+
+def _require_native(*, decision: bool, packed: bool, legacy: bool) -> None:
+    directory = os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR")
+    if not directory:
+        raise ValueError("Rust exam tools require DOPPEL_RUST_BOOKMATCH_DIR")
+    binary = Path(directory).resolve() / "intlbook_native"
+    probes = []
+    if decision:
+        probes.append(("--decision", {"queries": [], "cancels": [], "txs": [], "depth_age_ns": 1, "stall_ns": 1}))
+    if packed:
+        probes.append(("--packed", {"tokens": [], "sizes": [], "abs_tol": 0, "rel_tol": 0}))
+    try:
+        for mode, config in probes or [("", {})]:
+            # Empty, hour-aligned range. The binary does not open a tape file.
+            out = subprocess.run([str(binary), ".", "clob_btc_5m", "0", "0", *([mode] if mode else [])],
+                                 input=orjson.dumps(config), capture_output=True, check=True, timeout=10).stdout
+            if mode == "--decision" and "states" not in orjson.loads(out):
+                raise ValueError("incompatible decision protocol")
+            if mode == "--packed" and not out.endswith(b"DPL3BOOK"):
+                raise ValueError("incompatible packed protocol")
+        if packed or legacy:
+            from .ordermatch_native import matcher
+
+            matcher()
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        raise ValueError(f"incompatible native exam tools in {binary.parent}: {exc}") from exc
+
+
+def tool_backend(*, book_cache: bool, slice_s: int | None, stream_count: int) -> ToolBackend:
+    """Select and check the engines before creating any subject output."""
+    requested = os.environ.get("DOPPEL_ENGINE")
+    if requested not in (None, "python", "rust"):
+        raise ValueError("DOPPEL_ENGINE must be python or rust")
+    if slice_s is not None and slice_s < 0:
+        raise ValueError("--slice-s must be >= 0")
+    if requested == "rust":
+        packed = not book_cache and slice_s != 0 and stream_count == 1
+        _require_native(decision=True, packed=packed, legacy=False)
+        return ToolBackend("rust", "rust" if packed else "python", "rust", book_cache)
+    if requested is None and os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR"):
+        _require_native(decision=False, packed=False, legacy=True)
+        return ToolBackend("default", "legacy", "python", book_cache)
+    return ToolBackend(requested or "default", "python", "python", book_cache)
 
 
 def _mb(maxrss: int) -> float:
@@ -1290,15 +1395,24 @@ def documented_no_draft(report: dict) -> bool:
 
 
 def run_tools(pub: Path, out: Path, wallet: str, t_from: int, split: int, t_to: int, *,
-              slice_s: int | None = None, book_cache: Path | None = None) -> dict:
+              slice_s: int | None = None, book_cache: Path | None = None,
+              backend: ToolBackend | None = None) -> dict:
     """The five tools on ``pub`` only. Returns their parsed outputs, exit codes and peak RSS.
     ``slice_s`` is passed to both ordermatch runs as ``--slice-s`` (None: ordermatch's default)."""
     tape, orders = str(pub / "tape"), str(pub / "orders.jsonl")
     span = ["--from", str(t_from), "--to", str(t_to)]
     sl = [] if slice_s is None else ["--slice-s", str(slice_s)]
     cache = [] if book_cache is None else ["--book-cache", str(book_cache)]
+    if backend is None:
+        from .ordermatch import _streams
+
+        backend = tool_backend(book_cache=book_cache is not None, slice_s=slice_s, stream_count=len(_streams(Path(tape))))
+    if backend.book_cache != (book_cache is not None):
+        raise ValueError("exam cache differs from the resolved tool backend")
+    match_engine = [] if backend.ordermatch == "legacy" else ["--engine", backend.ordermatch]
     om = out / "ordermatch"
-    info: dict = {"exit": {}, "rss_mb": {}}
+    info: dict = {"exit": {}, "rss_mb": {}, "rss_metric": RSS_METRIC,
+                  "rss_sample_ms": int(RSS_SAMPLE_S * 1000), "backend": backend.receipt()}
 
     def go(mod, args, *, name=None):
         step = name or mod
@@ -1308,7 +1422,8 @@ def run_tools(pub: Path, out: Path, wallet: str, t_from: int, split: int, t_to: 
         if rc and not (mod == "rulefit" and rc == 1):
             raise ValueError(f"{step} exited {rc}, see {out / (step + '.log')}")
 
-    go("ordermatch", ["--data", tape, "--orders", orders, "--wallet", wallet, *span, *sl, *cache, "--out", str(om)])
+    go("ordermatch", ["--data", tape, "--orders", orders, "--wallet", wallet, *span, *sl, *cache,
+                      *match_engine, "--out", str(om)])
     go("orderreplay", ["--data", tape, "--ordermatch-dir", str(om), *span, "--orders", orders, *cache,
                        "--out", str(out / "orderreplay")])
     go("profile", ["--orders", orders, "--ordermatch", str(om / "ordermatch.json"), "--wallet", wallet,
@@ -1316,11 +1431,11 @@ def run_tools(pub: Path, out: Path, wallet: str, t_from: int, split: int, t_to: 
     train_om = out / "ordermatch-train"
     train_orders = str(pub / "train-orders.jsonl")
     go("ordermatch", ["--data", tape, "--orders", train_orders, "--wallet", wallet, "--from", str(t_from),
-                      "--to", str(split), *sl, *cache, "--out", str(train_om)], name="ordermatch-train")
+                      "--to", str(split), *sl, *cache, *match_engine, "--out", str(train_om)], name="ordermatch-train")
     brti = ["--brti-lab", tape] if (pub / "tape" / "ref_brti_raw").exists() else []
     go("rulefit", ["--data", tape, "--ordermatch-dir", str(train_om), "--orders", train_orders, "--wallet", wallet,
                    "--from", str(t_from), "--to", str(split), "--tokens", str(pub / "lab" / "tokens.jsonl"),
-                   *brti, "--out", str(out / "rulefit")])
+                   *brti, "--engine", backend.rulefit, "--out", str(out / "rulefit")])
     g = out / "rulefit" / "genome.json"
     report = _load(out / "rulefit" / "fit_report.json")
     if not report or "verdict" not in (report.get("explained_by_observed_inputs") or {}):
@@ -1420,9 +1535,19 @@ def _materialize_public(tape: Path, stream: str, cache: Path, materializer: Path
         subprocess.run([str(materializer), "materialize", str(segment), str(target)], check=True)
 
 
+def _strategy_backend(slice_s: int | None, materializer: Path | None) -> ToolBackend:
+    if materializer is not None and (not materializer.is_file() or not os.access(materializer, os.X_OK)):
+        raise ValueError(f"materializer must be an executable file: {materializer}")
+    # write_public deliberately stages only the rewritten CLOB stream.
+    return tool_backend(book_cache=materializer is not None, slice_s=slice_s, stream_count=1)
+
+
 def run_strategy(key: str, root: Path, tokens: Path, stream: str, t_from: int, split: int, t_to: int,
                  out: Path, seed: int, params: dict | None = None, tools: bool = True, *,
-                 slice_s: int | None = None, materializer: Path | None = None) -> dict:
+                 slice_s: int | None = None, materializer: Path | None = None,
+                 backend: ToolBackend | None = None) -> dict:
+    if tools and backend is None:
+        backend = _strategy_backend(slice_s, materializer)
     sim = _make_sim(key, root, tokens, stream, t_from, t_to, seed, params)
     pol, wallet = sim.pol, sim.wallet
     d = out / pol.name
@@ -1453,8 +1578,9 @@ def run_strategy(key: str, root: Path, tokens: Path, stream: str, t_from: int, s
         cache = d / "book-cache" if materializer is not None else None
         if materializer is not None and cache is not None:
             _materialize_public(pub / "tape", stream, cache, materializer)
-        tl = run_tools(pub, d / "tools", wallet, t_from, split, t_to, slice_s=slice_s, book_cache=cache)
-        res["tools"] = {k: tl[k] for k in ("exit", "rss_mb")}
+        tl = run_tools(pub, d / "tools", wallet, t_from, split, t_to, slice_s=slice_s, book_cache=cache,
+                       backend=backend)
+        res["tools"] = {k: tl[k] for k in ("exit", "rss_mb", "rss_metric", "rss_sample_ms", "backend")}
         res["cells"] = score(pol.name, truth, tl)
         res["pipeline"] = pipeline_checks(sim, tl, d / "tools")
         res["fidelity_reason"] = ((tl.get("fidelity") or {}).get("verdict") or {}).get("reason")
@@ -1522,10 +1648,13 @@ def main(argv=None) -> int:
     raw_params = a.policy_params.read_bytes() if a.policy_params else b"{}"
     try:
         params = policy_overrides(raw_params)
+        backend = _strategy_backend(a.slice_s, a.materializer) if not a.no_tools else None
         preflight = preflight_inputs(a.data, a.tokens, a.stream, a.t_from, split, a.t_to)
     except ValueError as exc:
         ap.error(str(exc))
     a.out.mkdir(parents=True, exist_ok=True)
+    if backend is not None:
+        preflight["tool_backend"] = backend.receipt()
     (a.out / "input-preflight.json").write_bytes(orjson.dumps(preflight, option=orjson.OPT_INDENT_2))
     length = LEN[a.stream.rsplit("_", 1)[-1]]
     starts = preflight["holdout"]["book_pairs"]
@@ -1539,7 +1668,7 @@ def main(argv=None) -> int:
         if k == "e" and "a" in res and "rate_per_s" not in subject_params:
             subject_params["rate_per_s"] = max(res["a"]["train_visible_maker_orders"], 1) / (split - a.t_from)
         res[k] = run_strategy(k, a.data, a.tokens, a.stream, a.t_from, split, a.t_to, a.out, a.seed, subject_params,
-                              not a.no_tools, slice_s=a.slice_s, materializer=a.materializer)
+                              not a.no_tools, slice_s=a.slice_s, materializer=a.materializer, backend=backend)
         print(f"{k} {res[k]['policy']}: {res[k]['truth']['status']} sim {res[k]['sim_s']} s", file=sys.stderr)
     card = {"range": [a.t_from, split, a.t_to], "stream": a.stream, "seed": a.seed, "input_preflight": preflight,
             "policy_params_sha256": hashlib.sha256(raw_params).hexdigest(), "scorecard_schema": 2,
@@ -1562,6 +1691,7 @@ def main(argv=None) -> int:
                                    "unvalidated_wrong_rule": c["genome_emitted"] and c["category"] == "wrong"}
         card["hidden_and_decoy"] = hd
         card["peak_rss_mb"] = {"self": _mb(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss),
+                               "tools_metric": RSS_METRIC, "tools_sample_ms": int(RSS_SAMPLE_S * 1000),
                                "tools_max": max((v for r in res.values() for v in r["tools"]["rss_mb"].values()),
                                                 default=None)}
         (a.out / "scorecard.md").write_text(markdown(card))

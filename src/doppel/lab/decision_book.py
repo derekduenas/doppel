@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 import math
+import os
 from pathlib import Path
+import subprocess
+
+import orjson
 
 from ..tape.sources.venues import IntlClobMarket
 from .dossier import MAX_AGE_S
@@ -237,3 +241,64 @@ def scan(root: Path, stream: str, t_from: int, t_to: int, queries: list[tuple],
             "state_bracket": state_bracket, "grid_bracket": grid_bracket,
             "grid_integrity": grid_integrity, "at_cancel": at_cancel, "cancel_tw": cancel_tw, "fill_tw": fill_tw,
             "fill_prints": dict(fill_prints), "mates": mates, "mate_known_tw": mate_known}
+
+
+def scan_native(root: Path, stream: str, t_from: int, t_to: int, queries: list[tuple],
+                cancels: dict[tuple, list], txs: set[str], by_start: dict[int, list[tuple[str, str, int]]],
+                length: int, *, grid_from: int | None = None) -> dict:
+    """Collect rulefit's sparse decision state in Rust, keeping the reference result types."""
+    directory = os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR")
+    if not directory:
+        raise ValueError("Rust rulefit requires DOPPEL_RUST_BOOKMATCH_DIR")
+    keys: list[tuple[str, object]] = []
+    requests: list[tuple[int, str, int]] = []
+    for cutoff, token, key in queries:
+        requests.append((cutoff, token, len(keys)))
+        keys.append(("state", key))
+    start = max(t_from, grid_from) if grid_from is not None else t_from
+    for second in range(-(-start // GRID_S) * GRID_S, t_to, GRID_S):
+        for token, slug, side in by_start.get(second - second % length, ()):
+            requests.append((second * NS, token, len(keys)))
+            keys.append(("grid", (slug, second, side)))
+    requests.sort(key=lambda row: row[0])
+    cancel_keys: list[object] = []
+    cancel_ids: dict[object, int] = {}
+    by_cancel = []
+    for level, pending in cancels.items():
+        requests_at_level = []
+        for key, remaining in pending:
+            if key not in cancel_ids:
+                cancel_ids[key] = len(cancel_keys)
+                cancel_keys.append(key)
+            requests_at_level.append((cancel_ids[key], remaining))
+        by_cancel.append((*level, requests_at_level))
+    config = {"queries": requests, "cancels": by_cancel, "txs": sorted(txs),
+              "depth_age_ns": DEPTH_AGE_NS, "stall_ns": STREAM_STALL_NS}
+    binary = Path(directory).resolve() / "intlbook_native"
+    try:
+        proc = subprocess.run([str(binary), str(root), stream, str(t_from), str(t_to), "--decision"],
+                              input=orjson.dumps(config), capture_output=True)
+    except OSError as exc:
+        raise ValueError(f"cannot start native rulefit scanner: {exc}") from exc
+    if proc.returncode:
+        raise ValueError(f"native rulefit scan failed: {proc.stderr.decode(errors='replace').strip()}")
+    doc = orjson.loads(proc.stdout)
+    result: dict[str, dict] = {key: {} for key in ("state", "detail", "state_integrity", "grid",
+        "state_bracket", "grid_bracket", "grid_integrity", "at_cancel", "cancel_tw", "fill_tw", "fill_prints")}
+    for index, top, integrity, bracket in doc["states"]:
+        table, key = keys[index]
+        result[table][key] = tuple(top) if top is not None else None
+        result[table + "_integrity"][key] = integrity
+        result[table + "_bracket"][key] = bracket
+    for index, receipt, top in doc["cancels"]:
+        key = cancel_keys[index]
+        result["cancel_tw"][key] = receipt
+        if top is None:
+            result["at_cancel"].pop(key, None)
+        else:
+            result["at_cancel"][key] = tuple(top)
+    for row in doc["prints"]:
+        event = Print(*row[1:])
+        result["fill_prints"].setdefault(event.tx, []).append(event)
+        result["fill_tw"].setdefault(event.tx, event.tw_ns)
+    return {**result, "mates": doc["mates"], "mate_known_tw": doc["mate_known_tw"]}

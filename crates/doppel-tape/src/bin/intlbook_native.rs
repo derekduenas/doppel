@@ -1,4 +1,5 @@
 //! Streaming adapter for strict, record-grouped International CLOB replay.
+mod intlbook_decision;
 mod intlbook_packed;
 
 use doppel_tape::segment::segment_path;
@@ -30,10 +31,25 @@ enum Event<'a> {
 #[derive(Default)]
 struct Book {
     levels: HashMap<String, Levels>,
-    spans: HashMap<String, Vec<[i64; 2]>>,
+    spans: HashMap<String, Vec<Span>>,
     market_of: Map<String, Value>,
     counts: Map<String, Value>,
     dropped: u64,
+    skip_depth_events: bool,
+    reversed_depth: bool,
+}
+
+// Retain the public pair shape for native JSON and packed replay metadata.
+struct Span {
+    opening: i64,
+    closing: i64,
+    receipt: i64,
+}
+
+impl Serialize for Span {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        [self.opening, self.closing].serialize(serializer)
+    }
 }
 
 /// Serde structs also accept positional sequences. The venue schema admits objects only.
@@ -232,9 +248,10 @@ impl Book {
     }
 
     fn check_time(&mut self, asset: &str, ms: i64) {
-        if self.levels.contains_key(asset) && ms < self.spans[asset].last().unwrap()[1] {
+        if self.levels.contains_key(asset) && ms < self.spans[asset].last().unwrap().closing {
             self.levels.remove(asset);
             self.count("reset:asset_venue_time_reversal");
+            self.reversed_depth = true;
         }
     }
 
@@ -297,7 +314,7 @@ impl Book {
             }
         }
         next.retain(|_, size| *size > 0.0);
-        if let Some(old) = self.levels.get(asset) {
+        if let Some(old) = self.levels.get(asset).filter(|_| !self.skip_depth_events) {
             // Both books already sort by price and then side, exactly like Python's
             // sorted union of keys. Diff directly without sorting and looking up again.
             let mut before = old.iter().peekable();
@@ -327,12 +344,14 @@ impl Book {
                     out.push(depth(ms, tw, asset, key, old_size, new_size, "book", market));
                 }
             }
-        } else {
-            self.spans.entry(asset.to_owned()).or_default().push([ms, ms]);
+        } else if !self.levels.contains_key(asset) {
+            self.spans.entry(asset.to_owned()).or_default().push(Span { opening: ms, closing: ms, receipt: tw });
         }
         self.levels.insert(asset.to_owned(), next);
         self.market_of.insert(asset.to_owned(), market.into());
-        self.spans.get_mut(asset).unwrap().last_mut().unwrap()[1] = ms;
+        let span = self.spans.get_mut(asset).unwrap().last_mut().unwrap();
+        span.closing = ms;
+        span.receipt = tw;
         Ok(())
     }
 
@@ -353,16 +372,18 @@ impl Book {
             return Ok(());
         };
         let span = self.spans.get_mut(asset).unwrap().last_mut().unwrap();
-        if ms < span[1] {
+        if ms < span.closing {
             self.levels.remove(asset);
             self.count("reset:asset_venue_time_reversal");
+            self.reversed_depth = true;
             self.dropped += 1;
             return Ok(());
         }
         let (key, new_size) = row()?;
         let old_size = if new_size == 0.0 { levels.remove(&key) } else { levels.insert(key, new_size) }.unwrap_or(0.0);
-        span[1] = ms;
-        if old_size != new_size {
+        span.closing = ms;
+        span.receipt = tw;
+        if !self.skip_depth_events && old_size != new_size {
             out.push(depth(ms, tw, asset, key, old_size, new_size, "price_change", market));
         }
         Ok(())
@@ -389,9 +410,9 @@ impl Book {
         Ok(())
     }
 
-    fn apply_typed<'a>(&mut self, m: &'a WireMessage<'_>, tw: i64, out: &mut Vec<Event<'a>>) -> Result<(), Invalid> {
+    fn apply_typed<'a>(&mut self, m: &'a WireMessage<'_>, ms: Option<i64>, tw: i64, out: &mut Vec<Event<'a>>) -> Result<(), Invalid> {
         let kind = m.event_type.as_ref();
-        let Some(ms) = m.timestamp.timestamp() else {
+        let Some(ms) = ms else {
             if kind == "last_trade_price" {
                 self.count("unclocked_prints");
             } else {
@@ -428,10 +449,6 @@ impl Book {
         Ok(())
     }
 
-    fn frame_typed<'a>(&mut self, m: &'a WireMessage<'_>, tw: i64, events: &mut Vec<Event<'a>>) {
-        self.apply_frame(Some(&m.event_type), tw, events, |book, events| book.apply_typed(m, tw, events));
-    }
-
     fn apply_frame<'a>(
         &mut self,
         kind: Option<&str>,
@@ -439,6 +456,7 @@ impl Book {
         events: &mut Vec<Event<'a>>,
         apply: impl FnOnce(&mut Self, &mut Vec<Event<'a>>) -> Result<(), Invalid>,
     ) {
+        self.reversed_depth = false;
         match kind {
             Some(kind @ ("book" | "price_change" | "last_trade_price")) => {
                 let before = events.len();
@@ -467,8 +485,30 @@ fn emit(writer: &mut impl Write, row: &impl Serialize) -> io::Result<()> {
 }
 
 trait Sink {
+    const DECISION: bool = false;
+    fn wants_depth_events(&self) -> bool {
+        true
+    }
+    fn before_record(&mut self, _book: &mut Book, _tw: i64, _seq: u64, _ctl: Option<&str>) -> io::Result<()> {
+        Ok(())
+    }
+    fn message(&mut self, _book: &Book, _frame: Frame<'_>, _items: &[Event<'_>]) -> io::Result<()> {
+        Ok(())
+    }
     fn batch(&mut self, events: &[Event<'_>]) -> io::Result<()>;
     fn finish(&mut self, book: Book) -> io::Result<()>;
+}
+
+struct Frame<'a> {
+    pub kind: &'a str,
+    pub tw: i64,
+    pub assets: &'a [&'a str],
+}
+
+impl Frame<'_> {
+    fn reset(tw: i64) -> Self {
+        Self { kind: "", tw, assets: &[] }
+    }
 }
 
 struct JsonSink<W>(W);
@@ -498,9 +538,74 @@ impl<W: Write> Sink for JsonSink<W> {
     }
 }
 
-fn reset(book: &mut Book, out: &mut impl Sink, tw: i64, why: &str) -> io::Result<()> {
+fn inert(kind: Option<&str>) -> bool {
+    matches!(kind, Some("tick_size_change" | "best_bid_ask" | "new_market" | "market_resolved"))
+}
+
+// The reference calls int(timestamp) for non-depth messages, even though the
+// resulting number is unused. Accept decimal digits, not other Unicode numerals.
+fn python_int_text(text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let text = text.trim();
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let mut digits = 0;
+    let mut previous_digit = false;
+    for ch in text.chars() {
+        if ch == '_' && previous_digit {
+            previous_digit = false;
+            continue;
+        }
+        if !decimal_digit(ch) {
+            return false;
+        }
+        previous_digit = true;
+        digits += 1;
+    }
+    previous_digit && digits <= 4300
+}
+
+fn decimal_digit(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_digit();
+    }
+    // Non-ASCII General_Category=Decimal_Number ranges, Unicode 15.
+    matches!(ch as u32,
+          0x660..=0x669 | 0x6f0..=0x6f9 | 0x7c0..=0x7c9 | 0x966..=0x96f | 0x9e6..=0x9ef
+        | 0xa66..=0xa6f | 0xae6..=0xaef | 0xb66..=0xb6f | 0xbe6..=0xbef | 0xc66..=0xc6f
+        | 0xce6..=0xcef | 0xd66..=0xd6f | 0xde6..=0xdef | 0xe50..=0xe59 | 0xed0..=0xed9
+        | 0xf20..=0xf29 | 0x1040..=0x1049 | 0x1090..=0x1099 | 0x17e0..=0x17e9 | 0x1810..=0x1819
+        | 0x1946..=0x194f | 0x19d0..=0x19d9 | 0x1a80..=0x1a89 | 0x1a90..=0x1a99 | 0x1b50..=0x1b59
+        | 0x1bb0..=0x1bb9 | 0x1c40..=0x1c49 | 0x1c50..=0x1c59 | 0xa620..=0xa629 | 0xa8d0..=0xa8d9
+        | 0xa900..=0xa909 | 0xa9d0..=0xa9d9 | 0xa9f0..=0xa9f9 | 0xaa50..=0xaa59 | 0xabf0..=0xabf9
+        | 0xff10..=0xff19 | 0x104a0..=0x104a9 | 0x10d30..=0x10d39 | 0x11066..=0x1106f | 0x110f0..=0x110f9
+        | 0x11136..=0x1113f | 0x111d0..=0x111d9 | 0x112f0..=0x112f9 | 0x11450..=0x11459 | 0x114d0..=0x114d9
+        | 0x11650..=0x11659 | 0x116c0..=0x116c9 | 0x11730..=0x11739 | 0x118e0..=0x118e9 | 0x11950..=0x11959
+        | 0x11c50..=0x11c59 | 0x11d50..=0x11d59 | 0x11da0..=0x11da9 | 0x11f50..=0x11f59 | 0x16a60..=0x16a69
+        | 0x16ac0..=0x16ac9 | 0x16b50..=0x16b59 | 0x1d7ce..=0x1d7ff | 0x1e140..=0x1e149 | 0x1e2f0..=0x1e2f9
+        | 0x1e4f0..=0x1e4f9 | 0x1e950..=0x1e959 | 0x1fbf0..=0x1fbf9
+    )
+}
+
+fn reset<S: Sink>(book: &mut Book, out: &mut S, tw: i64, why: &str) -> io::Result<()> {
     book.levels.clear();
-    out.batch(&[Event::Reset((2, tw, why))])
+    let events = [Event::Reset((2, tw, why))];
+    if S::DECISION {
+        out.message(book, Frame::reset(tw), &events)
+    } else {
+        out.batch(&events)
+    }
+}
+
+fn control<S: Sink>(book: &mut Book, out: &mut S, tw: i64, within: bool, why: &str) -> io::Result<()> {
+    if S::DECISION {
+        if !within {
+            return Ok(());
+        }
+        out.before_record(book, tw, 0, Some(why))?;
+    }
+    reset(book, out, tw, why)
 }
 
 fn read_unusual_record(line: &[u8], path: &Path) -> io::Result<TapeRecord<'static>> {
@@ -522,7 +627,56 @@ fn read_unusual_record(line: &[u8], path: &Path) -> io::Result<TapeRecord<'stati
     })
 }
 
-fn apply_raw(book: &mut Book, raw: &str, tw: i64, out: &mut impl Sink) -> io::Result<()> {
+fn typed_frame<'a, S: Sink>(book: &mut Book, m: &'a WireMessage<'_>, tw: i64, events: &mut Vec<Event<'a>>, out: &mut S) -> io::Result<()> {
+    if inert(Some(&m.event_type)) && matches!(&m.timestamp, WireNumber::Text(text) if !python_int_text(text)) {
+        if S::DECISION {
+            return reset(book, out, tw, "malformed_message");
+        }
+        book.levels.clear();
+        events.push(Event::Reset((2, tw, "malformed_message")));
+        return Ok(());
+    }
+    let ms = m.timestamp.timestamp();
+    book.apply_frame(Some(&m.event_type), tw, events, |book, events| book.apply_typed(m, ms, tw, events));
+    if S::DECISION {
+        let kind = m.event_type.as_ref();
+        let mut small = [""; 4];
+        let many;
+        let assets: &[&str] = match kind {
+            "book" => {
+                small[0] = &m.asset_id;
+                &small[..1]
+            }
+            "price_change" if out.wants_depth_events() => {
+                let changes = m.price_changes.as_deref().unwrap_or_default();
+                if changes.len() <= small.len() {
+                    for (slot, ch) in small.iter_mut().zip(changes) {
+                        *slot = &ch.0.asset_id;
+                    }
+                    &small[..changes.len()]
+                } else {
+                    many = changes.iter().map(|ch| ch.0.asset_id.as_ref()).collect::<Vec<_>>();
+                    &many
+                }
+            }
+            _ => &[],
+        };
+        observe_frame(book, Frame { kind, tw, assets }, ms.is_some(), events, out)?;
+    }
+    Ok(())
+}
+
+fn observe_frame<S: Sink>(book: &mut Book, frame: Frame<'_>, clock: bool, events: &mut Vec<Event<'_>>, out: &mut S) -> io::Result<()> {
+    if !clock && matches!(frame.kind, "book" | "price_change") {
+        reset(book, out, frame.tw, "invalid_depth_timestamp")?;
+    } else {
+        out.message(book, frame, events)?;
+    }
+    events.clear();
+    Ok(())
+}
+
+fn apply_raw<S: Sink>(book: &mut Book, raw: &str, tw: i64, out: &mut S) -> io::Result<()> {
     if matches!(raw, "" | "PING" | "PONG") {
         return Ok(());
     }
@@ -530,12 +684,12 @@ fn apply_raw(book: &mut Book, raw: &str, tw: i64, out: &mut impl Sink) -> io::Re
     if raw.trim_start().starts_with('[') {
         if let Ok(messages) = serde_json::from_str::<Vec<Object<WireMessage<'_>>>>(raw) {
             for Object(m) in &messages {
-                book.frame_typed(m, tw, &mut events);
+                typed_frame(book, m, tw, &mut events, out)?;
             }
             return out.batch(&events);
         }
     } else if let Ok(Object(m)) = serde_json::from_str::<Object<WireMessage<'_>>>(raw) {
-        book.frame_typed(&m, tw, &mut events);
+        typed_frame(book, &m, tw, &mut events, out)?;
         return out.batch(&events);
     }
     // Shapes the typed adapter cannot express keep the existing strict Value semantics.
@@ -544,69 +698,192 @@ fn apply_raw(book: &mut Book, raw: &str, tw: i64, out: &mut impl Sink) -> io::Re
     };
     for m in decoded.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&decoded)) {
         let kind = m["event_type"].as_str();
+        if inert(kind)
+            && match &m["timestamp"] {
+                Value::Null | Value::Number(_) | Value::Bool(_) => false,
+                Value::String(text) => !python_int_text(text),
+                _ => true,
+            }
+        {
+            if S::DECISION {
+                reset(book, out, tw, "malformed_message")?;
+            } else {
+                book.levels.clear();
+                events.push(Event::Reset((2, tw, "malformed_message")));
+            }
+            continue;
+        }
         book.apply_frame(kind, tw, &mut events, |book, events| book.apply(m, tw, kind.unwrap(), events));
+        if S::DECISION {
+            let assets: Vec<&str> = match kind {
+                Some("book") => m["asset_id"].as_str().into_iter().collect(),
+                Some("price_change") => {
+                    m["price_changes"].as_array().into_iter().flatten().filter_map(|ch| ch["asset_id"].as_str()).collect()
+                }
+                _ => Vec::new(),
+            };
+            observe_frame(
+                book,
+                Frame { kind: kind.unwrap_or(""), tw, assets: &assets },
+                timestamp(&m["timestamp"]).is_some(),
+                &mut events,
+                out,
+            )?;
+        }
     }
     out.batch(&events)
 }
 
-fn run(root: &Path, stream: &str, lo: i64, hi: i64, out: &mut impl Sink) -> io::Result<()> {
-    let mut book = Book::default();
+fn read_record<'a>(
+    reader: &mut impl BufRead,
+    line: &'a mut Vec<u8>,
+    path: &Path,
+    stream: &str,
+    hour: i64,
+) -> io::Result<Option<TapeRecord<'a>>> {
+    line.clear();
+    if reader.read_until(b'\n', line)? == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with(b"\n") {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("unterminated record in {}", path.display())));
+    }
+    let rec = match serde_json::from_slice::<Object<TapeRecord<'_>>>(line) {
+        Ok(Object(rec)) => rec,
+        Err(_) => read_unusual_record(line, path)?,
+    };
+    if u64::from(crc32fast::hash(rec.raw.as_bytes())) != rec.crc {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CRC mismatch in {}", path.display())));
+    }
+    if !(hour..hour + HOUR).contains(&rec.tw) || rec.seq == 0 || rec.stream != stream {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid record scope in {}", path.display())));
+    }
+    Ok(Some(rec))
+}
+
+#[derive(Default)]
+struct Sequence {
+    seq: Option<u64>,
+    tw: Option<i64>,
+}
+
+impl Sequence {
+    fn apply<S: Sink>(
+        &mut self,
+        book: &mut Book,
+        out: &mut S,
+        rec: TapeRecord<'_>,
+        range: &std::ops::Range<i64>,
+        path: &Path,
+    ) -> io::Result<()> {
+        let (tw, seq) = (rec.tw, rec.seq);
+        let within = range.contains(&tw);
+        if self.seq.is_some_and(|s| s.checked_add(1) != Some(seq)) {
+            control(book, out, tw, within, "sequence_discontinuity")?;
+        }
+        if self.tw.is_some_and(|t| t > tw) {
+            control(book, out, tw, within, "receive_time_reversal")?;
+        }
+        (self.seq, self.tw) = (Some(seq), Some(tw));
+        if !within {
+            return Ok(());
+        }
+        let ctl = rec.meta.and_then(|Object(meta)| meta.ctl);
+        if S::DECISION {
+            out.before_record(book, tw, seq, ctl.as_deref())?;
+        }
+        if let Some(ctl) = ctl {
+            if ctl != "subscribe_add" {
+                reset(book, out, tw, &ctl)?;
+            }
+            return Ok(());
+        }
+        if rec.invalid_raw {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid record scope in {}", path.display())));
+        }
+        apply_raw(book, &rec.raw, tw, out)
+    }
+}
+
+fn decision_segment(
+    file: File,
+    path: &Path,
+    stream: &str,
+    hour: i64,
+    mut apply: impl FnMut(TapeRecord<'static>) -> io::Result<()>,
+) -> io::Result<()> {
+    const BATCH: usize = 512;
+    // Bound in-flight raw bytes even if a batch contains unusually large snapshots.
+    const BYTES: usize = 2 * 1024 * 1024;
+    std::thread::scope(|scope| {
+        let (send, recv) = std::sync::mpsc::sync_channel(2);
+        let worker = scope.spawn(move || -> io::Result<()> {
+            let mut reader = BufReader::with_capacity(1 << 16, zstd::stream::read::Decoder::new(file)?);
+            let mut line = Vec::new();
+            let (mut batch, mut bytes) = (Vec::with_capacity(BATCH), 0);
+            while let Some(rec) = read_record(&mut reader, &mut line, path, stream, hour)? {
+                bytes += rec.raw.len();
+                batch.push(TapeRecord {
+                    stream: Cow::Borrowed(""),
+                    seq: rec.seq,
+                    tw: rec.tw,
+                    crc: rec.crc,
+                    raw: Cow::Owned(rec.raw.into_owned()),
+                    invalid_raw: rec.invalid_raw,
+                    meta: rec.meta.map(|Object(meta)| Object(TapeMeta { ctl: meta.ctl.map(|s| Cow::Owned(s.into_owned())) })),
+                });
+                if (batch.len() == BATCH || bytes >= BYTES) && send.send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH))).is_err()
+                {
+                    return Ok(());
+                }
+                if batch.is_empty() {
+                    bytes = 0;
+                }
+            }
+            if !batch.is_empty() {
+                let _ = send.send(batch);
+            }
+            Ok(())
+        });
+        let result = (|| {
+            for batch in &recv {
+                for record in batch {
+                    apply(record)?;
+                }
+            }
+            Ok(())
+        })();
+        drop(recv);
+        let read = worker.join().map_err(|_| io::Error::other("decision tape reader panicked"))?;
+        result.and(read)
+    })
+}
+
+fn run<S: Sink>(root: &Path, stream: &str, lo: i64, hi: i64, out: &mut S) -> io::Result<()> {
+    let mut book = Book { skip_depth_events: !out.wants_depth_events(), ..Book::default() };
     let mut hour = lo.div_euclid(HOUR) * HOUR;
-    let (mut prev_seq, mut prev_tw) = (None, None);
+    let mut sequence = Sequence::default();
+    let range = lo..hi;
     while hour < hi {
         let path = segment_path(root, stream, hour);
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                prev_seq = None;
-                prev_tw = None;
-                reset(&mut book, out, hour.max(lo), "missing_segment")?;
+                sequence = Sequence::default();
+                control(&mut book, out, hour.max(lo), true, "missing_segment")?;
                 hour += HOUR;
                 continue;
             }
             Err(err) => return Err(err),
         };
-        let mut reader = BufReader::with_capacity(1 << 16, zstd::stream::read::Decoder::new(file)?);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
+        if S::DECISION {
+            decision_segment(file, &path, stream, hour, |rec| sequence.apply(&mut book, out, rec, &range, &path))?;
+        } else {
+            let mut reader = BufReader::with_capacity(1 << 16, zstd::stream::read::Decoder::new(file)?);
+            let mut line = Vec::new();
+            while let Some(rec) = read_record(&mut reader, &mut line, &path, stream, hour)? {
+                sequence.apply(&mut book, out, rec, &range, &path)?;
             }
-            if !line.ends_with(b"\n") {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("unterminated record in {}", path.display())));
-            }
-            let rec = match serde_json::from_slice::<Object<TapeRecord<'_>>>(&line) {
-                Ok(Object(rec)) => rec,
-                Err(_) => read_unusual_record(&line, &path)?,
-            };
-            if u64::from(crc32fast::hash(rec.raw.as_bytes())) != rec.crc {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CRC mismatch in {}", path.display())));
-            }
-            let (tw, seq) = (rec.tw, rec.seq);
-            if !(hour..hour + HOUR).contains(&tw) || seq == 0 || rec.stream != stream {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid record scope in {}", path.display())));
-            }
-            if prev_seq.is_some_and(|s: u64| s.checked_add(1) != Some(seq)) {
-                reset(&mut book, out, tw, "sequence_discontinuity")?;
-            }
-            if prev_tw.is_some_and(|t| t > tw) {
-                reset(&mut book, out, tw, "receive_time_reversal")?;
-            }
-            (prev_seq, prev_tw) = (Some(seq), Some(tw));
-            if !(lo..hi).contains(&tw) {
-                continue;
-            }
-            if let Some(ctl) = rec.meta.and_then(|Object(meta)| meta.ctl) {
-                if ctl != "subscribe_add" {
-                    reset(&mut book, out, tw, &ctl)?;
-                }
-                continue;
-            }
-            if rec.invalid_raw {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid record scope in {}", path.display())));
-            }
-            apply_raw(&mut book, &rec.raw, tw, out)?;
         }
         hour += HOUR;
     }
@@ -677,7 +954,7 @@ mod tests {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [root, stream, from, to, options @ ..] = args.as_slice() else {
-        return Err("usage: intlbook_native TAPE STREAM FROM_S TO_S [--packed]".into());
+        return Err("usage: intlbook_native TAPE STREAM FROM_S TO_S [--packed|--decision]".into());
     };
     let from = from.parse::<i64>()?.checked_mul(NS).ok_or("from outside timestamp range")?;
     let to = to.parse::<i64>()?.checked_mul(NS).ok_or("to outside timestamp range")?;
@@ -691,6 +968,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [mode] if mode == "--packed" => {
             let filter = serde_json::from_reader(io::stdin().lock())?;
             let mut out = intlbook_packed::Packed::new(writer, filter)?;
+            run(Path::new(root), stream, from, to, &mut out)?;
+        }
+        [mode] if mode == "--decision" => {
+            let config = serde_json::from_reader(io::stdin().lock())?;
+            let mut out = intlbook_decision::Decision::new(writer, config, from, to, stream);
             run(Path::new(root), stream, from, to, &mut out)?;
         }
         _ => return Err("unknown intlbook_native option".into()),

@@ -143,3 +143,79 @@ def test_receive_clock_reversal_rejects_the_input(tmp_path):
     write_tape(tmp_path, [opening(10), opening(5)])
     with pytest.raises(ValueError, match="non-monotonic receive clock"):
         query(tmp_path, [(7, "U")])
+
+
+def native_scan():
+    import os
+    from doppel.lab.decision_book import scan_native
+
+    if not os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR"):
+        pytest.skip("native book artifacts were not requested")
+    return scan_native
+
+
+@pytest.mark.parametrize("with_cancels", [False, True])
+def test_native_decision_scan_matches_queries_grid_cancels_and_prints(tmp_path, with_cancels):
+    rust = native_scan()
+    invalid_clock = opening(2000)[1] | {"timestamp": None}
+    write_tape(tmp_path, [opening(1), opening(2, "D"), trade(150, "U", .4, 4, "tx", "m"),
+                          pc(1000, "U", .41, 20, "BUY", "m"),
+                          (1000, [pc(1000, "U", .39, 100, "SELL", "m")[1],
+                                  pc(1000, "U", .40, 2, "BUY", "m")[1]]),
+                          pc(1400, "U", .4, 7, "BUY", "m", ts=999),
+                          (2000, invalid_clock), opening(2001), (3000, "disconnect"), opening(4000)])
+    queries = [((MS + ms) * 1_000_000, token, (ms, token))
+               for ms, token in [(1, "U"), (1000, "U"), (1001, "U"), (1400, "U"), (2001, "D"),
+                                 (2100, "U"), (3000, "U"), (12000, "U")]]
+    cancels = {("U", .4, "BUY", MS + 1000): [("one", 5)]} if with_cancels else {}
+    grid = {T0: [("U", "w", 0), ("D", "w", 1)]}
+    args = (tmp_path, STREAM, T0, T0 + 30, queries, cancels, {"tx"}, grid, 300)
+    def encode(got):
+        return orjson.dumps({key: list(table.items()) for key, table in got.items()})
+    assert encode(rust(*args)) == encode(scan(*args))
+
+
+def test_native_receive_clock_reversal_rejects_the_input(tmp_path):
+    rust = native_scan()
+    write_tape(tmp_path, [opening(10), opening(5)])
+    with pytest.raises(ValueError, match="non-monotonic receive clock"):
+        rust(tmp_path, STREAM, T0, T0 + 30, [], {}, set(), {}, 300)
+
+
+@pytest.mark.parametrize(("timestamp", "expected"), [
+    ("bad-clock", "unbracketed_gap"), ({}, "unbracketed_gap"),
+    ("²", "unbracketed_gap"), (" +١_٢ ", "covered"), (True, "covered"), (None, "covered"),
+])
+def test_inert_timestamp_matches_reference(tmp_path, timestamp, expected):
+    rust = native_scan()
+    write_tape(tmp_path, [opening(0), (150, {"event_type": "tick_size_change", "timestamp": timestamp}),
+                         opening(200, "D")])
+    queries = [((MS + 100) * 1_000_000, "U", "before"), ((MS + 175) * 1_000_000, "U", "after")]
+    args = (tmp_path, STREAM, T0, T0 + 1, queries, {}, set(), {}, 300)
+    got = rust(*args)
+    assert got == scan(*args)
+    assert got["state_integrity"]["before"] == expected
+    assert (got["state"]["after"] is None) == (expected == "unbracketed_gap")
+
+
+def test_warmup_must_bind_the_prior_hour_and_exact_scope(tmp_path):
+    from doppel.lab.rulefit import warmup_start
+    from doppel.lab.goldsky_proof import digest
+    from doppel.tape.segment import segment_path
+
+    stream = "clob_btc_5m"
+    path = segment_path(tmp_path, stream, (T0 - 3600) * 10**9)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"sealed segment")
+    args = (tmp_path, [stream], T0, T0 + 3600, T0 - 900)
+    assert warmup_start(*args, None) == T0
+    manifest = tmp_path / "manifest.json"
+    doc = {"schema": "doppel.rulefit-warmup/v1", "range": [T0, T0 + 3600],
+           "warmup_from": T0 - 900, "segments": {path.relative_to(tmp_path).as_posix(): digest(path)}}
+    manifest.write_bytes(orjson.dumps(doc))
+    assert warmup_start(*args, manifest) == T0 - 900
+    path.write_bytes(b"changed segment")
+    with pytest.raises(ValueError, match="SHA-256"):
+        warmup_start(*args, manifest)
+    with pytest.raises(ValueError, match="interval"):
+        warmup_start(tmp_path, [stream], T0, T0 + 30, T0 - 900, manifest)

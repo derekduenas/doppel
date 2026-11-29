@@ -436,6 +436,19 @@ def test_tool_rss_is_read_in_megabytes(tmp_path):
     assert os.path.getsize(tmp_path / "log") > 0
 
 
+def test_tool_rss_includes_overlapping_parent_and_child_memory(tmp_path):
+    import sys
+
+    allocate = "data = bytearray(64 * 1024 * 1024); data[::4096] = b'x' * (len(data) // 4096)"
+    child = f"import time; {allocate}; time.sleep(0.4)"
+    driver = f"import subprocess, sys; {allocate}; subprocess.check_call([sys.executable, '-c', {child!r}])"
+    rc, rss = ak.run_measured([sys.executable, "-c", driver], tmp_path / "tree.log")
+    assert rc == 0
+    # Neither process has this level of RSS individually. Their two touched
+    # 64 MiB buffers must coexist for the tool to reach this sample.
+    assert rss >= 128.0
+
+
 def test_confidence_denominator_and_failed_tool_admission():
     cells = {"one": ak._cell(1, 0.98, "hedged", True, False),
              "two": ak._cell(1, 0.95, "hedged", True, False),
