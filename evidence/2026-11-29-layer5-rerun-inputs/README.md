@@ -8,3 +8,8 @@
   the sealed directory.
 - The full sealed inventory is in `/var/backups/doppel-sealed-rerun-20261127/SHA256SUMS` on Apex (427 files,
   sha256 `375346af…`).
+- `rerun_runner.py` is the Apex scheduler (3 slots, a first, e after its a, one recorded retry on infrastructure failure).
+  It started 2026-11-29 02:04:38 UTC as unit `doppel-rerun-sched`, with output in `/var/tmp/doppel-rerun/`.
+- `pool_scores.py` is the preregistered pooled verdict, committed before any rerun result. Checked on the failed
+  exam's 18 scorecards (mapped to the new seed names), it reproduces that verdict exactly: precision 1.0 (18/0),
+  recovery 0/12, abstention 6/6, FAIL.
