@@ -373,6 +373,7 @@ name = "doppel-core"
 version = "0.1.0"
 dependencies = [
  "doppel-fair",
+ "doppel-tape",
  "libm",
  "reqwest",
  "serde_json",

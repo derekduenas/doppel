@@ -13,6 +13,7 @@
 //!   auto-cancel-all, 5-second venue reconciliation `riskd` latch, and capital-velocity ranking.
 #![forbid(unsafe_code)]
 
+pub mod auth_feeds;
 pub mod engines;
 pub mod fair_spine;
 pub mod live_runtime;
