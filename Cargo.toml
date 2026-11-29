@@ -1,10 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/doppel-tape", "crates/doppel-fair"]
+members = ["crates/doppel-tape", "crates/doppel-fair", "crates/doppel-core"]
 
 [profile.release]
 debug = 1
+lto = "thin"
+codegen-units = 1
 
-# the replica is ~30x slower unoptimized; the tape replay test runs it thousands of times
+# the replica and execution core are ~30x slower unoptimized
 [profile.dev.package.doppel-fair]
+opt-level = 3
+
+[profile.dev.package.doppel-core]
 opt-level = 3

@@ -1,0 +1,10 @@
+[package]
+name = "doppel-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "DOPPEL v4 sub-millisecond Rust execution core: FairSpine, Stage-1 ToxicityShield, Engines A/B/C, and OMS/riskd primitives"
+
+[dependencies]
+doppel-fair = { path = "../doppel-fair" }
+libm = "=0.2.16"
