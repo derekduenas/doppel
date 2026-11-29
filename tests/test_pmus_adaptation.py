@@ -209,9 +209,15 @@ def test_export_reserves_the_signed_freeze_before_reading_holdout(tmp_path, monk
     args = (spec, "a" * 64, tmp_path, registry, [], plan, [source], trust.public_key, journal)
     sources = exporter._reserve_v2(*args)
     claim = sources[genome.id]["claim"]
-    started = pmus._json(claim.read_bytes())
-    assert (started["freeze_sha256"], started["holdout_range"], started["trial_id"]) == (
+    assert not claim.exists()
+    reserved = pmus._json(claim.with_name("replay.reserved.json").read_bytes())
+    assert (reserved["freeze_sha256"], reserved["holdout_range"], reserved["trial_id"]) == (
         digest, list(HOLDOUT), TRIAL,
     )
-    with pytest.raises(ValueError, match="already opened"):
-        exporter._reserve_v2(*args)
+    assert exporter._reserve_v2(*args) == sources
+    claim_hash = v2.consume_replay_claim(claim, reserved)
+    assert claim_hash == exporter._digest(claim)
+    with pytest.raises(FileExistsError):
+        v2.consume_replay_claim(claim, reserved)
+    with pytest.raises(ValueError, match="different sealed run"):
+        exporter._reserve_v2(spec, "b" * 64, *args[2:])

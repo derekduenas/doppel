@@ -3,6 +3,7 @@
     doppel-genome extract  --dossier LAB/dossiers/0xabc.json [--out DIR] [--mechanism LABEL]
     doppel-genome register --genome G.json [G2.json ...] --family F --hypothesis "..." \
                            [--start ISO --end ISO]   (default: each genome's evidence.eval_window)
+    doppel-genome register-v2 --genome G.json --family F --hypothesis "..." --start ISO --end ISO
     doppel-genome result   --id GENOME_ID --data FROZEN_TAPE [--lab FROZEN_LAB]
                            (or --results TWIN_OUT.json / --p 0.012 for a nonbinding result)
     doppel-genome ledger   --family F [--alpha 0.05] [--json]
@@ -28,6 +29,8 @@ import orjson
 from .extract import extract
 from .genome import describe, from_dict, to_dict
 from .registry import Registry, RegistryError
+
+H4_BINDING_SHA256 = "a9eb61720024d72cd1e5c88060b04a90d1f9bd207b7c619209371b965fe0e105"
 
 
 def _table(path: Path) -> list[dict] | None:
@@ -88,6 +91,98 @@ def cmd_register(a: argparse.Namespace) -> int:
               f"code={str(rec['code_sha'])[:12]}{' (dirty)' if rec.get('code_dirty') else ''}")
     added = dna.write_missing(a.root)
     print(f"head {reg.head()}; expression hashes stored for {len(added)} new genome(s)")
+    return 0
+
+
+def _require_scored_h4(records: list[dict], now_ns: int) -> None:
+    """Recognize H4 by its pinned v1 registry binding, then check its first binding results."""
+    from .registry import protocol_matches
+
+    message = "register-v2 requires the canonical frozen H4 scoring results"
+    h4 = next((r for r in records if r.get("hash") == H4_BINDING_SHA256), None)
+    if h4 is None or h4.get("kind") != "protocol":
+        raise RegistryError(message)
+    pending = set(h4["genome_ids"])
+    windows = {r["genome_id"]: r["eval_window"] for r in records
+               if r["kind"] == "register" and r["genome_id"] in pending}
+    for result in records:
+        if result["kind"] != "result" or result.get("binding") is not True or result["genome_id"] not in pending:
+            continue
+        genome_id = result["genome_id"]
+        window = windows[genome_id]
+        span = [window["start_s"], window["end_s"]]
+        verdict = result.get("verdict", {})
+        evaluation = verdict.get("evaluation", {})
+        p_value = verdict.get("p_value")
+        input_sha = evaluation.get("input_sha256")
+        if (result.get("protocol_unbound") is not False or result.get("data_range") != span
+                or not int(window["end_s"] * 1e9) <= result["tw"] <= now_ns
+                or verdict.get("p_source") != "twin-replay" or not protocol_matches(h4["protocol"], evaluation)
+                or type(p_value) not in (float, int) or not 0 <= p_value <= 1
+                or not isinstance(input_sha, str) or len(input_sha) != 64
+                or any(c not in "0123456789abcdef" for c in input_sha)
+                or evaluation.get("range") != span or evaluation.get("protocol_unbound") is not False):
+            raise RegistryError(message)
+        pending.remove(genome_id)
+    if not windows or pending:
+        raise RegistryError(message)
+
+
+def cmd_register_v2(a: argparse.Namespace) -> int:
+    """Preregister and bind one future PM US genome after the frozen H4 scores are recorded."""
+    from .. import evaluator_v2
+    from .registry import to_epoch
+
+    reg = Registry(a.root, now=time.time)
+    try:
+        if errors := reg.verify():
+            raise RegistryError(f"registry integrity failed: {errors[0]}")
+        records = reg.records()
+        _require_scored_h4(records, time.time_ns())
+        genome = from_dict(orjson.loads(a.genome.read_bytes()))
+        if genome.universe.venue != "pmus":
+            raise RegistryError("evaluator v2 requires a PM US genome")
+        window = (to_epoch(a.start), to_epoch(a.end))
+        if not all(float(t).is_integer() for t in window) or window[0] >= window[1]:
+            raise RegistryError("evaluator v2 requires a nonempty whole-second evaluation window")
+        binding = evaluator_v2.protocol_binding()
+        spec = {**binding["params"], "code_sha256": binding["code_sha256"],
+                "protocol": {k: binding[k] for k in ("name", "version", "params_sha256")}}
+        family = a.family.strip()
+        hypothesis = a.hypothesis.strip()
+        if any(r["kind"] == "register" and r["family"] == family and r.get("evaluation_protocol") != spec
+               for r in records):
+            raise RegistryError("family already contains a different evaluation protocol")
+
+        def check_registration(rec):
+            span = rec["eval_window"]
+            if (rec["family"] != family or rec["hypothesis"] != hypothesis
+                    or (span["start_s"], span["end_s"]) != window or rec.get("evaluation_protocol") != spec):
+                raise RegistryError("genome already has a different preregistration")
+
+        existing = reg.registration(genome.id)
+        if existing is not None:
+            check_registration(existing)
+        bound = reg.protocol_binding(genome.id)
+        if bound is not None and bound != binding:
+            raise RegistryError("genome already has a different evaluation binding")
+        def before_window():
+            now = time.time()
+            if window[0] <= now:
+                raise RegistryError("register and bind before the evaluation window starts")
+            return now
+
+        if bound is None:
+            writer = Registry(a.root, now=before_window)
+            rec = writer.register(genome, family, hypothesis, window, evaluation_protocol=spec)
+            check_registration(rec)
+            if writer.protocol_binding(genome.id) != binding:
+                writer.bind_protocol(binding, genome_id=genome.id)
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        print(f"REFUSED {exc}", file=sys.stderr)
+        return 2
+    print(f"registered and bound {genome.id} to {binding['name']} v{binding['version']} "
+          f"code={binding['code_sha256']} head={reg.head()}")
     return 0
 
 
@@ -286,6 +381,14 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--end", default=None)
     r.add_argument("--root", type=Path, default=Path("."))
     r.set_defaults(fn=cmd_register)
+    rv2 = sub.add_parser("register-v2", help="after H4 scores, preregister and bind a PM US genome to evaluator v2")
+    rv2.add_argument("--genome", type=Path, required=True)
+    rv2.add_argument("--family", required=True)
+    rv2.add_argument("--hypothesis", required=True)
+    rv2.add_argument("--start", required=True, help="future ISO-8601 window start with Z or UTC offset")
+    rv2.add_argument("--end", required=True)
+    rv2.add_argument("--root", type=Path, default=Path("."))
+    rv2.set_defaults(fn=cmd_register_v2)
     s = sub.add_parser("result", help="append a verdict (after the evaluation window closed)")
     s.add_argument("--id", required=True)
     source = s.add_mutually_exclusive_group(required=True)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import pickle
 from copy import deepcopy
 from dataclasses import replace
 
@@ -458,3 +459,127 @@ def test_positive_markouts_decline_to_zero_and_independently_trip_watchdog():
     assert all(int(r["window_id"]) % MARKETS_PER_BLOCK == 0 for r in events)
     assert 30 < int(events[-1]["window_id"]) // MARKETS_PER_BLOCK <= 60
     assert all(r["metrics"] == ["markout_2s", "markout_10s"] for r in events)
+
+
+def _v2_runtime(tmp_path):
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+
+    base = _taker()
+    base = replace(base, risk=replace(base.risk, max_open_windows=1))
+    intl = replace(base, universe=replace(base.universe, venue="intl_sim"))
+    genome = adapt_genome(intl, VenueTerms(0.01, 1, 1, 800_000_000, "a" * 64, "b" * 64, "c" * 64))
+    rt = runtime.PaperRuntime(genome, tmp_path / "data", tmp_path / "journal")
+    rt._shadow = ShadowSession("1" * 64, 2**62, "2" * 64, probability=model(), holdout_sha256="3" * 64)
+    rt.st = rt._fresh_state(S)
+    rt.st.hub.rt = rt
+    rt._capture = []
+    return rt
+
+
+def _v2_window(rt, start, *, inv=0.0):
+    st = rt.st
+    w = LiveWindow("btc", "5m", start, rt.g, rt.cfg, st.ref, evaluator_v2=True)
+    w.sim._heap.clear()
+    w.sim.inv = inv
+    if inv:
+        w.sim.cash = -0.4 * inv
+        w.sim.first_fill_ns = (start + 1) * NS
+    st.windows[w.slug] = w
+    t = (start + st.shadow_watchdog.model.offset_s) * NS
+    st.shadow_watchdog.forecast(w, t, t, active=True)
+    return w
+
+
+def _price_receipt(rt, second, stamp, value):
+    rt._route("ref_prices", {"tw": stamp, "meta": {"asset": "crypto:btc", "status": 200},
+                             "raw": orjson.dumps({"series": [{"candles": [
+                                 {"timestamp": second, "close": value}]}]})}, 0)
+
+
+def test_v2_missing_settlement_consumes_queue_once_without_releasing_risk(tmp_path):
+    rt = _v2_runtime(tmp_path)
+    w = _v2_window(rt, S, inv=2.0)
+    # Use a nonadjacent next market so its opening does not itself resolve w.
+    next_w = _v2_window(rt, S + 600)
+    _price_receipt(rt, w.start - 1, w.start * NS, 50)
+    _price_receipt(rt, next_w.start - 1, next_w.start * NS, 50)
+    _price_receipt(rt, next_w.end - 1, next_w.hi + NS, 52)
+    rt._settle(next_w.hi + NS)
+    monitor = rt.st.shadow_watchdog
+    assert next_w.slug in monitor.ready and monitor.block_rows == 0
+
+    deadline = w.hi + runtime.UNSETTLED_AFTER_S * NS
+    rt._settle(deadline)
+    assert w.slug in rt.st.windows
+    assert w.first_resolution(rt.st.ref, deadline) is None and rt._v2_open_value(w, deadline, S // 86400) == -0.8
+    assert rt.st.cash_events == [(next_w.hi + NS, (next_w.hi + NS) // (86400 * NS), 0.0)]
+    assert not rt._can_open((S + 1200, 300, "btc"), deadline)
+    assert not monitor.ready and not monitor.pending and monitor.block_rows == 2
+    missing, = [row["row"] for row in rt._capture
+                if row["k"] == "shadow_probability" and row["row"]["stage"] == "missing_settlement"]
+    assert (missing["window_id"], missing["ts_ns"], missing["realized_y"]) == (w.slug, deadline, None)
+    assert rt.st.shadow_epochs.snapshot()["reason"] == "unsettled_market"
+
+    _price_receipt(rt, w.end - 1, deadline + NS, 52)
+    rt._settle(deadline + NS)
+    assert w.slug not in rt.st.windows and monitor.block_rows == 2
+    assert rt._can_open((S + 1200, 300, "btc"), deadline + NS)
+    assert rt.st.cash_events[-1] == (deadline + NS, (deadline + NS) // (86400 * NS), 1.2)
+    assert [r["row"]["stage"] for r in rt._capture if r["k"] == "shadow_probability"].count("settlement") == 1
+
+
+def test_v2_cash_revision_keeps_first_outcome_and_survives_reference_pruning(tmp_path):
+    results = []
+    for split in (False, True):
+        rt = _v2_runtime(tmp_path / str(split))
+        w = _v2_window(rt, S, inv=2.0)
+        first, correction = w.hi + NS, w.hi + 2 * NS
+        _price_receipt(rt, w.start - 1, w.start * NS, 50)
+        _price_receipt(rt, w.end - 1, first, 52)
+        if split:
+            rt._settle(first)
+            rt.st.ref.prune(w.end + 1)
+            rt.st = pickle.loads(pickle.dumps(rt.st))
+            rt.st.hub.rt = rt
+        _price_receipt(rt, w.end - 1, correction, 48)
+        rt._reconcile_revisions()
+        rt._settle(correction)
+        # An identical repeated receipt and repeated settlement pass are idempotent.
+        _price_receipt(rt, w.end - 1, correction, 48)
+        rt._reconcile_revisions()
+        rt._settle(correction)
+        settle, = [row for row in rt._capture if row["k"] == "settle"]
+        revision, = [row for row in rt._capture if row["k"] == "settlement_revision"]
+        observed, = [row["row"] for row in rt._capture if row["k"] == "shadow_probability"]
+        assert (settle["t"], settle["outcome"], settle["net_usd"], observed["realized_y"]) == (first, 1, 1.2, 1)
+        assert (revision["t"], revision["previous_outcome"], revision["outcome"], revision["cash_delta_usd"]) == (
+            correction, 1, 0, -2.)
+        results.append((rt.st.cash_events, settle, revision, observed))
+    assert results[0] == results[1]
+
+
+def test_v2_paper_route_uses_full_adapted_depth(tmp_path, monkeypatch):
+    from doppel.lab.pmus_execution import ADAPTED_L2_DEPTH
+    rt = _v2_runtime(tmp_path)
+    called = []
+    monkeypatch.setattr(runtime, "route_ws", lambda stream, row, windows, cursor, depth: called.append(depth))
+    rt._route("pmus_ws_5m", {}, 0)
+    rt._shadow = None
+    rt._route("pmus_ws_5m", {}, 0)
+    assert called == [ADAPTED_L2_DEPTH, rt.cfg.depth_levels]
+
+
+def test_v2_late_outcome_cannot_backfill_a_missing_observation_in_same_cycle(tmp_path):
+    observations = []
+    for split in (False, True):
+        rt = _v2_runtime(tmp_path / str(split))
+        w = _v2_window(rt, S, inv=2.0)
+        deadline = w.hi + runtime.UNSETTLED_AFTER_S * NS
+        _price_receipt(rt, w.start - 1, w.start * NS, 50)
+        if split:
+            rt._settle(deadline)
+        _price_receipt(rt, w.end - 1, deadline + NS, 52)
+        rt._settle(deadline + NS)
+        observations.append(rt._capture)
+    assert observations[0] == observations[1]
+    assert [r["row"]["stage"] for r in observations[0] if r["k"] == "shadow_probability"] == ["missing_settlement"]

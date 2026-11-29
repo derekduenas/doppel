@@ -46,7 +46,8 @@ def _abstention_control():
 
 
 class Bundle:
-    def __init__(self, root, taker=False, maker_kind="maker", offshore_guard=False, *, evaluator_v2=False):
+    def __init__(self, root, taker=False, maker_kind="maker", offshore_guard=False, *, evaluator_v2=False,
+                 execution_assumptions=None):
         self.root = root
         self.bundle = root / "bundle"
         self.bundle.mkdir()
@@ -89,6 +90,7 @@ class Bundle:
         if evaluator_v2:
             from doppel import evaluator_v2 as v2
             from doppel.lab.pmus_adaptation import FIT_SCHEMA
+            from doppel.lab.pmus_execution import AdaptedExecution
 
             bound = v2.protocol_binding()
             self.claim = root / "replay.started.json"
@@ -110,7 +112,9 @@ class Bundle:
                           "pmus_observations_sha256": observations_sha,
                           "pmus_probability_sha256": digest((self.freeze / "probability.json").read_bytes()),
                           "pmus_executable_sha256": digest((self.freeze / "genome.json").read_bytes()),
-                          "pmus_replay_started_sha256": claim_sha}
+                          "pmus_replay_started_sha256": claim_sha,
+                          "pmus_execution_assumptions": (AdaptedExecution.for_genome(self.genome).assumptions()
+                                                         if execution_assumptions is None else execution_assumptions)}
         reg.bind_protocol(bound, family="fixture")
         windows = [(i, i + 300) for i in range(self.start, self.end, 300)]
         returns = [4.0 + ((i * 37) % 17 - 8) / 4 for i in range(len(windows))]
@@ -153,6 +157,8 @@ class Bundle:
                                  "plan_sha256": label("frozen stress plan"), "windows": 48,
                                  "base_cancel_latency_ms": self.cfg.latency_ms, "extra_cancel_latency_ms": 200,
                                  "net_c_per_window": .2, "ci_low_c_per_window": .05}}
+        if evaluator_v2:
+            self.maker["stress"].update(base_cancel_latency_ms=terms.latency_upper_ns / 1e6, book_depth="full_l2")
         self.offshore = {}
         if taker:
             streams = {"binance": "lead_binance_spot_l2", "hyperliquid": "lead_hyperliquid_l2"}
@@ -351,6 +357,7 @@ def test_v2_admission_uses_the_signed_one_shot_holdout_and_watchdog_policy(tmp_p
     receipt = b.admit()
     assert receipt["state"] == "SHADOW_ACTIVE"
     assert receipt["evaluator_version"] == 2
+    assert receipt["pmus_execution_assumptions"] == {"book_depth": "full_l2", "latency_upper_ns": 800_000_000}
     assert receipt["pmus_holdout_sha256"] == digest(encode(result))
     assert receipt["watchdog_policy"]["min_covered_markets"] == 95
     assert receipt["watchdog_policy"]["markets_per_block"] == 100
@@ -393,6 +400,20 @@ def test_v2_admission_refuses_invalid_one_shot_evidence(tmp_path, damage):
             path.write_bytes(raw)
             (b.bundle / "holdout.sig").write_bytes(b.private.sign(HOLDOUT_DOMAIN + raw))
     b.reject("REJECT_PMUS_HOLDOUT")
+
+
+@pytest.mark.parametrize(("field", "value"), [("base_cancel_latency_ms", 250), ("book_depth", 10)])
+def test_v2_rejects_stress_using_base_simulation_settings(tmp_path, field, value):
+    b = Bundle(tmp_path, evaluator_v2=True)
+    b.maker["stress"][field] = value
+    b.seal()
+    b.reject("REJECT_MAKER_EVIDENCE")
+
+
+@pytest.mark.parametrize("assumptions", [{}, {"book_depth": "full_l2", "latency_upper_ns": 250_000_000}])
+def test_v2_rejects_registry_replay_with_wrong_execution_assumptions(tmp_path, assumptions):
+    b = Bundle(tmp_path, evaluator_v2=True, execution_assumptions=assumptions)
+    b.reject("REJECT_NONCANONICAL_REPLAY")
 
 
 def test_valid_bundle_issues_immutable_receipt(tmp_path):

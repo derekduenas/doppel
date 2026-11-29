@@ -219,13 +219,14 @@ class ShadowWatchdog:
         return row
 
     def settle(self, w: LiveWindow, t: int, result: dict | None, e_value: float | None,
-               *, active: bool) -> tuple[dict, list[dict]]:
+               *, active: bool, missing: bool = False) -> tuple[dict, list[dict]]:
         forecast = self.pending.get(w.slug)
         if forecast is None:
             raise ValueError("settlement is missing its scheduled forecast record")
         outcome = None if result is None else result["outcome"]
         row = _row({
-            "stage": "settlement", "window_id": w.slug, "ts_ns": t, "genome_id": self.genome_id,
+            "stage": "missing_settlement" if missing else "settlement", "window_id": w.slug, "ts_ns": t,
+            "genome_id": self.genome_id,
             "forecast_sha256": forecast["record_sha256"], "p_hat": forecast["p_hat"],
             "p_mkt_mid": forecast["p_mkt_mid"], "realized_y": outcome,
             "net_return_02085": None if outcome is None else realized_promo_net(w, outcome),

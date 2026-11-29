@@ -34,6 +34,7 @@ import numpy as np
 import orjson
 
 from ..lab.brti_import import _first_received, _imported_receive_s
+from ..lab.pmus_execution import settlement_boundaries
 from ..twin.engine import P_BOOK, P_GAP, P_TRADE, SimConfig
 from ..twin.features import BOUNDARY, RAW_PAD_S, FeatureConfig, Features, WindowRef
 from ..twin.tape import (GROUP_GAP_CTL, INFERRED, NS, POST_S, PRE_S, STREAM_GAP_CTL, UNIDENTIFIED, Book, Trade,
@@ -163,6 +164,7 @@ class LiveWindow:
         self.inferred_done = 0.0
         self.late = 0
         self.result: dict | None = None
+        self.monitor_reconciled = False
 
     # ---------------------------------------------------------------- reference
     def set_brti(self, s: int, obs: tuple[float, float]) -> None:
@@ -189,18 +191,15 @@ class LiveWindow:
 
     def first_resolution(self, ref_live: RefLive, cutoff: int) -> int | None:
         """Find the first receipt at which the window could have released its slot."""
+        rows = self.resolutions(ref_live, cutoff)
+        return rows[0][0] if rows else None
+
+    def resolutions(self, ref_live: RefLive, cutoff: int) -> tuple[tuple[int, float, float], ...]:
         if cutoff < self.end * NS:
-            return None
-        opens = dict(ref_live.history(self.asset, self.start - 1))
-        closes = dict(ref_live.history(self.asset, self.end - 1))
-        opening = closing = None
-        for stamp in sorted(opens.keys() | closes.keys()):
-            if stamp > cutoff:
-                break
-            opening, closing = opens.get(stamp, opening), closes.get(stamp, closing)
-            if stamp >= self.end * NS and opening is not None and closing is not None:
-                return stamp
-        return None
+            return ()
+        opens = ((tw, value) for tw, value in ref_live.history(self.asset, self.start - 1) if tw <= cutoff)
+        closes = ((tw, value) for tw, value in ref_live.history(self.asset, self.end - 1) if tw <= cutoff)
+        return settlement_boundaries(opens, closes, self.end * NS)
 
     # ---------------------------------------------------------------- market data
     def _push(self, t: int, prio: int, kind: str, payload, cursor: int) -> None:

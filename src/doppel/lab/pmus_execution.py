@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_FLOOR
 import math
+import sys
 
 from ..strategy.genome import Genome
 from ..tape.universe import HORIZONS, pmus_slug
@@ -12,6 +14,28 @@ from ..twin.engine import SimConfig
 from ..twin.tape import Book, WindowTape
 from .pmus_adaptation import FIT_SCHEMA, STREAMS, VenueTerms
 from .xvenue import API_COEF, API_REBATE, pmus_fee
+
+ADAPTED_L2_DEPTH = sys.maxsize
+
+
+def settlement_boundaries(open_history: Iterable[tuple[int, float | None]],
+                          close_history: Iterable[tuple[int, float | None]],
+                          close_ns: int) -> tuple[tuple[int, float, float], ...]:
+    """First resolving receipt and subsequent distinct valid pairs in receive order."""
+    updates: dict[int, dict[int, float | None]] = {}
+    for side, history in enumerate((open_history, close_history)):
+        for received, value in history:
+            updates.setdefault(received, {})[side] = value
+    known: dict[int, float | None] = {}
+    out: list[tuple[int, float, float]] = []
+    for received, update in sorted(updates.items()):
+        known.update(update)
+        opening, closing = known.get(0), known.get(1)
+        if opening is None or closing is None or received < close_ns:
+            continue
+        if not out or (opening, closing) != out[-1][1:]:
+            out.append((received, opening, closing))
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -35,8 +59,19 @@ class AdaptedExecution:
                 and tape.stream == STREAMS[tape.horizon] and tape.end == tape.start + HORIZONS[tape.horizon]
                 and tape.slug == pmus_slug(tape.asset, tape.horizon, tape.start))
 
+    @property
+    def latency_ms(self) -> float:
+        value = self.terms.latency_upper_ns / 1e6
+        if round(value * 1e6) != self.terms.latency_upper_ns:
+            raise ValueError("signed Layer 5b latency cannot be represented exactly in the simulator")
+        return value
+
+    def assumptions(self) -> dict[str, str | int]:
+        """Portable evidence for the exact execution settings derived from the signed genome."""
+        return {"book_depth": "full_l2", "latency_upper_ns": round(self.latency_ms * 1e6)}
+
     def cfg(self, cfg: SimConfig) -> SimConfig:
-        return replace(cfg, latency_ms=self.terms.latency_upper_ns / 1e6)
+        return replace(cfg, latency_ms=self.latency_ms, depth_levels=ADAPTED_L2_DEPTH)
 
     def price(self, side: str, dollars: float) -> float | None:
         if not math.isfinite(dollars):

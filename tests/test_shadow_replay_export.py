@@ -204,9 +204,12 @@ def test_v2_export_claims_before_input_and_binds_first_result_and_observations(t
     paths.write_bytes(b"synthetic input binding")
     input_sha = exporter._digest(paths)
     seen = []
+    fail_candidate_preflight = True
 
     def input_files(*args):
-        assert claim.is_file()
+        assert claim.with_name("replay.reserved.json").is_file()
+        if "candidate" not in seen:
+            assert not claim.exists()
         seen.append("input")
         return {"synthetic-input": paths}
     monkeypatch.setattr(exporter, "git_sha", lambda: {"sha": b.commit, "dirty": False})
@@ -223,6 +226,10 @@ def test_v2_export_claims_before_input_and_binds_first_result_and_observations(t
         binding_fields = {"range": [b.start, b.end], "input_sha256": input_sha, "protocol_unbound": False}
         if is_adapted:
             assert proofs["claim"] == claim and proofs["freeze"] == b.freeze
+            if fail_candidate_preflight:
+                raise ValueError("candidate snapshot unavailable before read")
+            v2.consume_replay_claim(claim, exporter._json(claim.with_name("replay.reserved.json").read_bytes()))
+            seen.append("candidate")
             binding_fields.update(pmus_observations_sha256=observed,
                                   pmus_replay_started_sha256=exporter._digest(claim))
         return v2.Replay(windows=rows, observations=b.observations if is_adapted else []), {**protocol, **binding_fields}
@@ -238,14 +245,14 @@ def test_v2_export_claims_before_input_and_binds_first_result_and_observations(t
 
     attempts, registrations = [], []
     run_id = label("v2 exporter run")
-    for i, g in enumerate((b.genome, other)):
+    for i, g in enumerate((other, b.genome)):
         path = tmp_path / f"variant-{i}.json"
         variant = write(path, {"i": i})
         subject = label(f"v2 wallet {i}")
         trial = exporter._sha(encode([run_id, g.id, subject, variant]))
         registrations.append({"trial_id": trial, "genome_id": g.id, "subject_id": subject, "variant_id": variant})
         attempt = {"trial_id": trial, "variant": {"path": path.name, "sha256": variant}}
-        if i == 0:
+        if g.id == b.genome.id:
             attempt["freeze"] = {"path": "base/freeze", "sha256": fit_sha}
         attempts.append(attempt)
     plan_file, spec_file, out = tmp_path / "plan.json", tmp_path / "spec.json", tmp_path / "export"
@@ -254,20 +261,70 @@ def test_v2_export_claims_before_input_and_binds_first_result_and_observations(t
     spec_sha = write(spec_file, {"schema": exporter.V2_RUN_SCHEMA, "run_id": run_id, "family": "fixture",
                                  "plan_sha256": plan_sha, "commit_sha": b.commit, "scoring_sha256": v2.code_sha256(),
                                  "simulation_sha256": simulation_digest(b.cfg), "forward_range_s": [b.start, b.end],
-                                 "panel_trial_id": registrations[0]["trial_id"],
+                                 "panel_trial_id": registrations[1]["trial_id"],
                                  "window_policy_sha256": exporter._sha(encode(exporter.V2_WINDOW_POLICY)),
                                  "scenario_policy_sha256": exporter._sha(encode(exporter.V2_SCENARIO_POLICY)),
                                  "attempts": attempts})
     args = (spec_file, spec_sha, plan_file, plan_sha, tmp_path, None, registry.root, b.commit, out)
     keys = {"public_key": b.private.public_key().public_bytes_raw(), "replay_journal": claims}
+    def missing_hour(*args, **kwargs):
+        raise ValueError("missing sealed hour")
+    monkeypatch.setattr(exporter, "verify_hours", missing_hour)
+    with pytest.raises(ValueError, match="missing sealed hour"):
+        exporter.export_run(*args, **keys)
+    assert not claim.exists()
+    monkeypatch.setattr(exporter, "verify_hours", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="candidate snapshot unavailable before read"):
+        exporter.export_run(*args, **keys)
+    assert not claim.exists()
+    assert sum(r["kind"] == "result" for r in registry.records()) == 1
+    fail_candidate_preflight = False
     receipt = exporter.export_run(*args, **keys)
     assert receipt["status"] == "READY" and receipt["dispositions"]["PASS"] == 1
     recorded = next(row for row in registry.records() if row["kind"] == "result" and row["genome_id"] == b.genome.id)
     assert recorded["binding"] and recorded["verdict"]["evaluation"]["pmus_replay_started_sha256"] == exporter._digest(claim)
-    candidate = out / "candidates" / registrations[0]["trial_id"]
+    candidate = out / "candidates" / registrations[1]["trial_id"]
     panel = exporter.load_exported_holdout(candidate, candidate)
     assert panel.observations == b.observations
     before = len(seen)
-    with pytest.raises(ValueError, match="already has a planned attempt or a binding result"):
+    with pytest.raises(ValueError, match="already complete"):
         exporter.export_run(*args, **keys)
     assert len(seen) == before
+
+
+def test_evaluator_consumes_claim_at_first_candidate_read(tmp_path, monkeypatch):
+    from doppel import evaluator_v2 as v2
+
+    b = Bundle(tmp_path, evaluator_v2=True)
+    registration = b.registry.registration(b.genome.id)
+    claim = tmp_path / "replay.started.json"
+    # The admission fixture already published a synthetic start. Use an isolated
+    # evaluator claim directory for this boundary test.
+    directory = tmp_path / "evaluator-claim"
+    directory.mkdir()
+    claim = directory / claim.name
+    reserved = {**exporter._json((tmp_path / "replay.started.json").read_bytes()), "schema": v2.REPLAY_RESERVATION}
+    claim.with_name("replay.reserved.json").write_bytes(exporter._canon(reserved))
+    monkeypatch.setattr(v2.v1, "evaluation_inputs", lambda *args: {})
+    monkeypatch.setattr(v2.v1, "fingerprint", lambda *args, **kwargs: ("0" * 64, {}))
+    def missing(*args, **kwargs):
+        assert not claim.exists()
+        raise ValueError("incomplete sealed snapshot")
+    monkeypatch.setattr(v2.v1, "verify_hours", missing)
+    args = (tmp_path, None, registration)
+    kwargs = {"binding": v2.protocol_binding(), "freeze": b.freeze,
+              "public_key": b.private.public_key().public_bytes_raw(), "claim": claim}
+    with pytest.raises(ValueError, match="incomplete sealed snapshot"):
+        v2.replay_snapshot(*args, **kwargs)
+    assert not claim.exists()
+
+    monkeypatch.setattr(v2.v1, "verify_hours", lambda *args, **kwargs: None)
+    def first_read(*args):
+        assert claim.exists()
+        raise OSError("candidate read interrupted")
+    monkeypatch.setattr(v2, "RefStore", first_read)
+    with pytest.raises(OSError, match="candidate read interrupted"):
+        v2.replay_snapshot(*args, **kwargs)
+    assert exporter._json(claim.read_bytes()) == {**reserved, "schema": v2.REPLAY_CLAIM}
+    with pytest.raises(FileExistsError):
+        v2.replay_snapshot(*args, **kwargs)

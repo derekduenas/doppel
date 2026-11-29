@@ -145,6 +145,40 @@ def test_adapted_v2_executes_lot_grid_latency_full_depth_and_fee():
     assert not missing.observations
 
 
+def test_adapted_paper_and_replay_reach_the_same_eleventh_book_level(tmp_path):
+    from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
+    from doppel.paper.inputs import LiveWindow
+    from doppel.paper.runtime import PaperRuntime, State
+    from doppel.paper.shadow import ShadowSession
+    from test_paper import _md
+
+    src = _taker(slip=5)
+    intl = replace(src, universe=replace(src.universe, venue="intl_sim"),
+                   taker=(replace(src.taker[0], size=11),))
+    terms = VenueTerms(.01, 1, 1, 810_000_001, "a" * 64, "b" * 64, "c" * 64)
+    genome = adapt_genome(intl, terms)
+    cfg = SimConfig()
+    paper = PaperRuntime(genome, tmp_path / "tape", tmp_path / "journal", cfg=cfg)
+    paper._shadow = ShadowSession("a" * 64, 10**20, "b" * 64, holdout_sha256="c" * 64)
+    paper.st = State((S - 2) * NS, S, {}, {})
+    window = LiveWindow("btc", "5m", S, genome, cfg, paper.st.ref, evaluator_v2=True)
+    paper.st.windows[window.slug] = window
+    doc = _md(window.slug, .48, .50, 0)
+    doc["marketData"]["offers"] = [{"px": {"value": f"{.50 + i * .001:.3f}"}, "qty": "1"} for i in range(11)]
+    paper._route("pmus_ws_5m", {"tw": S * NS - 100_000_000, "raw": orjson.dumps(doc)}, (S - 2) * NS)
+    assert cfg.depth_levels == 10 and len(window.wt.books[0].asks) == 11
+    assert window.sim.cfg.latency_ns == terms.latency_upper_ns
+    window.sim.advance((S + 1) * NS)
+    replay = v2.run_windows(genome, zero_delay([(window.wt, _ref())]), cfg, scorer_offset_s=1).windows[0]
+    fill_keys = ("px", "qty", "fee")
+    assert len(window.sim.fills) == len(replay["fills"]) == 11
+    assert [[row[k] for k in fill_keys] for row in window.sim.fills] == [
+        [row[k] for k in fill_keys] for row in replay["fills"]]
+    expected_ns = S * NS + terms.latency_upper_ns
+    assert {row["t_ns"] for row in window.sim.fills} == {expected_ns}
+    assert replay["first_fill_ns"] == expected_ns
+
+
 def test_adapted_v2_refuses_unclaimed_tape_read(monkeypatch, tmp_path):
     from doppel.lab.pmus_adaptation import VenueTerms, adapt_genome
     from doppel.strategy.genome import to_dict

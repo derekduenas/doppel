@@ -160,8 +160,8 @@ def _panel(data: Path, genome: Genome, start: int, end: int, cfg: SimConfig, *,
     windows = []
     complete = True
     policy = AdaptedExecution.for_genome(genome) if evaluator_v2 else None
-    depth = sys.maxsize if policy is not None else cfg.depth_levels
-    for window in iter_windows(data, genome.universe.assets, genome.universe.horizons, start, end, depth):
+    cfg = policy.cfg(cfg) if policy is not None else cfg
+    for window in iter_windows(data, genome.universe.assets, genome.universe.horizons, start, end, cfg.depth_levels):
         if policy is not None and not policy.matches(window):
             continue
         ref = store.window_ref(asset, window.start, window.end, genome.fair.vol_window_s)
@@ -303,7 +303,7 @@ def _refusal(exc: Exception, roots: dict[str, Path]) -> str:
 
 
 def _reserve_v2(spec, spec_sha, root, registry, records, plan, attempts, public_key, journal):
-    """Verify every signed freeze before reserving the first market read for each genome."""
+    """Verify each signed freeze and persist a retryable, content-bound reservation."""
     from .. import evaluator_v2 as v2
 
     if journal is None or public_key is None or len(public_key) != 32:
@@ -317,9 +317,8 @@ def _reserve_v2(spec, spec_sha, root, registry, records, plan, attempts, public_
         genome, _, bound, _ = _registration(registry, records, spec, identity["genome_id"])
         if bound != v2.protocol_binding():
             raise ValueError("v2 trial is not bound to the installed evaluator")
-        if (genome.id in seals or any(r.get("kind") == "result" and r.get("binding") is True
-                                    and r.get("genome_id") == genome.id for r in records)):
-            raise ValueError("v2 genome already has a planned attempt or a binding result")
+        if genome.id in seals:
+            raise ValueError("duplicate v2 attempt for one genome")
         reference = source.get("freeze")
         if AdaptedExecution.for_genome(genome) is None:
             if reference is not None:
@@ -340,21 +339,30 @@ def _reserve_v2(spec, spec_sha, root, registry, records, plan, attempts, public_
         seals[genome.id] = (freeze, digest, identity["trial_id"])
 
     journal.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if any(os.path.lexists(journal / genome_id) for genome_id, sealed in seals.items() if sealed is not None):
-        raise ValueError("a planned PM US holdout replay was already opened")
     sources = {}
     for genome_id, sealed in seals.items():
         if sealed is None:
             continue
         freeze, digest, trial_id = sealed
         destination = journal / genome_id
-        destination.mkdir(mode=0o700)
+        if destination.is_symlink():
+            raise ValueError("v2 replay journal entries cannot be symbolic links")
+        destination.mkdir(mode=0o700, exist_ok=True)
         sync_directory(journal)
         claim = destination / "replay.started.json"
-        atomic_write(claim, _canon({"schema": v2.REPLAY_CLAIM, "genome_id": genome_id,
-                                    "freeze_sha256": digest, "holdout_range": range_s,
-                                    "evaluator_sha256": spec["scoring_sha256"], "run_spec_sha256": spec_sha,
-                                    "plan_sha256": spec["plan_sha256"], "trial_id": trial_id}), replace=False)
+        reservation = {"schema": v2.REPLAY_RESERVATION, "genome_id": genome_id,
+                       "freeze_sha256": digest, "holdout_range": range_s,
+                       "evaluator_sha256": spec["scoring_sha256"], "run_spec_sha256": spec_sha,
+                       "plan_sha256": spec["plan_sha256"], "trial_id": trial_id}
+        reserved = destination / "replay.reserved.json"
+        raw = _canon(reservation)
+        try:
+            atomic_write(reserved, raw, replace=False)
+        except FileExistsError:
+            if _read(reserved, 4096) != raw:
+                raise ValueError("v2 replay reservation belongs to a different sealed run") from None
+        if os.path.lexists(claim) and _read(claim, 4096) != _canon({**reservation, "schema": v2.REPLAY_CLAIM}):
+            raise ValueError("v2 replay start differs from its sealed reservation")
         sources[genome_id] = {"public_key": public_key, "freeze": freeze, "claim": claim}
     return sources
 
@@ -367,6 +375,8 @@ def export_run(run_spec: Path, run_spec_sha256: str, plan_file: Path, plan_sha25
     v2 = spec["schema"] == V2_RUN_SCHEMA
     if v2:
         from .. import evaluator_v2 as v2_module
+        if (out / "trials.json").exists():
+            raise ValueError("v2 replay run is already complete")
     elif public_key is not None or replay_journal is not None:
         raise ValueError("v1 replay does not take v2 approval or one-shot settings")
     start, end = spec["forward_range_s"]
@@ -402,7 +412,10 @@ def export_run(run_spec: Path, run_spec_sha256: str, plan_file: Path, plan_sha25
     windows, complete = _panel(data, panel_genome, start, end, panel_cfg,
                                **({"evaluator_v2": True} if v2 else {}))
     registry_sha = _sha(registry_bytes)
-    context = _sha(_canon([run_spec_sha256, plan_sha256, input_sha, registry_sha]))
+    # Canonical result publication extends the chain during v2. Keep the ledger
+    # context stable across those appends while pinning the preregistrations.
+    prereg_sha = _sha(_canon([r for r in records if r["kind"] != "result"])) if v2 else registry_sha
+    context = _sha(_canon([run_spec_sha256, plan_sha256, input_sha, prereg_sha]))
 
     def check_sources() -> None:
         if (_digest(registry.path) != registry_sha
@@ -416,6 +429,11 @@ def export_run(run_spec: Path, run_spec_sha256: str, plan_file: Path, plan_sha25
         trial = identity["trial_id"]
         roots = {"TAPE": data.resolve(), "OUTPUT": out.resolve(), "SPEC": run_spec.parent.resolve(),
                  "REGISTRY": registry_root.resolve()}
+        proof = v2_sources.get(identity["genome_id"])
+        if v2 and ((proof and os.path.lexists(proof["claim"])) or any(
+                r.get("kind") == "result" and r.get("binding") is True
+                and r.get("genome_id") == identity["genome_id"] for r in records)):
+            return "ERROR", None, "interrupted or previously consumed holdout; replay forbidden", evidence
         try:
             _local_reference(run_spec.parent.resolve(), source["variant"], identity["variant_id"])
             if trial in plan["abstentions"]:
@@ -429,7 +447,7 @@ def export_run(run_spec: Path, run_spec_sha256: str, plan_file: Path, plan_sha25
             observations = None
             if v2:
                 resolved, evaluation = v2_module.replay_snapshot(data, lab, reg, binding=bound,
-                                                                 **v2_sources.get(genome.id, {}))
+                                                                 **(proof or {}))
                 if resolved.unresolved:
                     raise ValueError("v2 holdout has unsettled receipt-clock windows")
                 rows = resolved.windows
@@ -453,6 +471,8 @@ def export_run(run_spec: Path, run_spec_sha256: str, plan_file: Path, plan_sha25
             else:
                 result = _recorded_result(records, genome.id, reconstructed, spec["forward_range_s"])
         except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            if proof and not os.path.lexists(proof["claim"]):
+                raise
             return "ERROR", None, _refusal(exc, roots), evidence
         evidence["registry_result_sha256"] = result["hash"]
         if complete and registered_no_entry(reconstructed, len(windows)) and verified_no_entry(rows):

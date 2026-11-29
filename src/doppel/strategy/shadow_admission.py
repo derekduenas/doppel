@@ -221,6 +221,13 @@ def _canonical_replay(genome, trust, approval, replay, simulation_sha256):
              and _hex(evaluation.get("input_sha256")) and protocol_matches(binding, evaluation)
              and _hex(simulation_sha256) and _sha(_canon(evaluation.get("simulation"))) == simulation_sha256,
              code, "binding verdict, sealed input or executable configuration mismatch")
+    if "pmus_adaptation" in genome.evidence:
+        from ..lab.pmus_execution import AdaptedExecution
+
+        adapted = AdaptedExecution.for_genome(genome)
+        assert adapted is not None
+        _require(_canon(evaluation.get("pmus_execution_assumptions")) == _canon(adapted.assumptions()),
+                 code, "replay does not bind full PM US depth and the signed Layer 5b latency")
     _require(result["tw"] <= approval["valid_from_ns"], code, "approval predates the registry replay")
     windows, returns = [], []
     for row in replay["windows"]:
@@ -409,10 +416,18 @@ def _measured_gates(genome, trust, evidence, approved, replay, windows):
         _require(all(result[name]["value"] > 0 for name in ("markout_2s", "markout_10s")),
                  "REJECT_GATE_FAILED", "maker post-fill markouts must be positive")
         evaluation = replay["verdict"]["evaluation"]
+        maker_doc = evidence["maker.json"]
+        latency_ms = evaluation["simulation"]["latency_ms"]
+        if "pmus_adaptation" in genome.evidence:
+            execution = evaluation["pmus_execution_assumptions"]  # verified against the signed genome above
+            stress = maker_doc.get("stress")
+            _require(isinstance(stress, dict) and stress.get("book_depth") == execution["book_depth"],
+                     "REJECT_MAKER_EVIDENCE", "maker cancel stress does not bind the canonical full-depth book")
+            latency_ms = execution["latency_upper_ns"] / 1e6
         try:
-            maker = maker_evidence(genome, evidence["maker.json"], approved["files"]["replay.json"],
+            maker = maker_evidence(genome, maker_doc, approved["files"]["replay.json"],
                                    evaluation["input_sha256"], expected_windows=len(windows),
-                                   base_cancel_latency_ms=evaluation["simulation"]["latency_ms"])
+                                   base_cancel_latency_ms=latency_ms)
         except ValueError as exc:
             raise AdmissionRejected("REJECT_MAKER_EVIDENCE", str(exc)) from exc
         for name in ("markout_2s", "markout_10s"):
@@ -671,6 +686,7 @@ def admit_shadow(genome: Genome, bundle: Path, trust: AdmissionTrust, receipt_di
         holdout_sha, coverage_policy = _verified_holdout(bundle, trust, approved, approval_hash, replay, simulation_sha256)
         _require(time.time_ns() < approved["valid_until_ns"], "REJECT_UNTRUSTED_APPROVAL", "approval expired during admission")
         extra = {"evaluator_version": 2, "pmus_holdout_sha256": holdout_sha,
+                 "pmus_execution_assumptions": replay["verdict"]["evaluation"]["pmus_execution_assumptions"],
                  "watchdog_policy": coverage_policy, "watchdog_policy_sha256": _sha(_canon(coverage_policy))}
     body = {"schema": "doppel.shadow-admission/v2", "state": "SHADOW_ACTIVE", "genome_id": genome.id,
             "archetype": approved["archetype"], "commit_sha": trust.commit_sha,

@@ -521,10 +521,11 @@ def replay_scenarios(data: Path, lab: Path | None, genome: Genome, start: int, e
         raise ValueError("the scenario executor needs the frozen lab token map for intl features")
     cache = ScoreCache(data, lab) if uses_intl(genome) and lab is not None else None
     policy = AdaptedExecution.for_genome(genome)
+    cfg = policy.cfg(cfg) if policy is not None else cfg
     cells = [_Cell(tier, size) for tier in (ADAPTED_FEE_GRID if policy is not None else FEE_GRID) for size in SIZES]
     visits: list[tuple[int, int]] = []
     for wt in iter_windows(data, genome.universe.assets, genome.universe.horizons, start, end,
-                           depth=sys.maxsize):
+                           depth=cfg.depth_levels if policy is not None else sys.maxsize):
         pair = (wt.start, wt.end)
         if policy is not None and not policy.matches(wt):
             if pair in expected:
