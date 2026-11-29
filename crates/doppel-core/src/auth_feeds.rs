@@ -83,29 +83,33 @@ pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<Mar
 }
 
 /// Decode a Kalshi `orderbook_snapshot` WebSocket frame into `MarketEvent::KalshiBook`.
-/// Kalshi orderbooks list YES bids (`yes`: `[[price_c, qty], ...]`) and NO bids (`no`: `[[price_c, qty], ...]`).
-/// Filters out zero-quantity deleted levels before taking the best bid.
+/// Supports both modern fixed-point dollar arrays (`yes_dollars_fp`/`no_dollars_fp`, `yes_dollars`/`no_dollars`)
+/// and legacy cent arrays (`yes`/`no`). Filters out zero-quantity deleted levels.
 pub fn decode_kalshi_book_frame(ts_ns: i64, frame: &Value) -> Option<MarketEvent> {
-    let msg = frame.get("msg").unwrap_or(frame);
-    let yes_bids = msg.get("yes").and_then(|v| v.as_array())?;
-    let no_bids = msg.get("no").and_then(|v| v.as_array())?;
+    let msg = frame.get("msg").or_else(|| frame.get("orderbook_fp")).unwrap_or(frame);
+    let (yes_bids, is_dollars) = if let Some(a) = msg.get("yes_dollars_fp").or_else(|| msg.get("yes_dollars")).and_then(|v| v.as_array()) {
+        (a, true)
+    } else {
+        (msg.get("yes").and_then(|v| v.as_array())?, false)
+    };
+    let no_bids = msg.get("no_dollars_fp").or_else(|| msg.get("no_dollars")).or_else(|| msg.get("no")).and_then(|v| v.as_array())?;
 
     let best_yes_bid = yes_bids
         .iter()
         .filter_map(|lvl| {
             let a = lvl.as_array()?;
-            let px = json_f64(a.first()?)?;
+            let raw_px = json_f64(a.first()?)?;
             let qty = json_f64(a.get(1)?)?;
-            (qty > 0.0).then_some(px)
+            (qty > 0.0).then_some(if is_dollars { raw_px * 100.0 } else { raw_px })
         })
         .fold(f64::NEG_INFINITY, f64::max);
     let best_no_bid = no_bids
         .iter()
         .filter_map(|lvl| {
             let a = lvl.as_array()?;
-            let px = json_f64(a.first()?)?;
+            let raw_px = json_f64(a.first()?)?;
             let qty = json_f64(a.get(1)?)?;
-            (qty > 0.0).then_some(px)
+            (qty > 0.0).then_some(if is_dollars { raw_px * 100.0 } else { raw_px })
         })
         .fold(f64::NEG_INFINITY, f64::max);
     if !best_yes_bid.is_finite() || !best_no_bid.is_finite() {

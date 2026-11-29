@@ -46,7 +46,7 @@ pub fn encode_wire_request(market_ticker: &str, cmd: VenueWireCommand) -> HttpWi
                     "price": { "value": format!("{:.4}", limit_c / 100.0), "currency": "USD" },
                     "quantity": qty,
                     "tif": tif_str,
-                    "postOnly": post_only,
+                    "participateDontInitiate": post_only,
                 }),
             }
         }
@@ -56,6 +56,7 @@ pub fn encode_wire_request(market_ticker: &str, cmd: VenueWireCommand) -> HttpWi
                 Side::SellUp => ("buy", "no"),
             };
             let price_cents = (limit_c.round() as i64).clamp(1, 99);
+            let count = (qty.floor() as i64).max(1);
             let tif_str = match tif {
                 TimeInForce::Ioc => "immediate_or_cancel",
                 TimeInForce::PostOnlyGtc => "good_till_canceled",
@@ -70,7 +71,7 @@ pub fn encode_wire_request(market_ticker: &str, cmd: VenueWireCommand) -> HttpWi
                     "action": action,
                     "side": k_side,
                     "type": "limit",
-                    "count": qty.floor() as i64,
+                    "count": count,
                     "yes_price": if k_side == "yes" { price_cents } else { 100 - price_cents },
                     "time_in_force": tif_str,
                     "post_only": post_only,
@@ -79,14 +80,14 @@ pub fn encode_wire_request(market_ticker: &str, cmd: VenueWireCommand) -> HttpWi
         }
         VenueWireCommand::CancelAll { venue: Venue::Pmus, reason } => HttpWireRequest {
             venue: Venue::Pmus,
-            method: "DELETE",
-            path: "/v1/orders".to_string(),
-            body: json!({ "marketSlug": market_ticker, "reason": reason }),
+            method: "POST",
+            path: "/v1/orders/open/cancel".to_string(),
+            body: json!({ "slugs": [market_ticker], "reason": reason }),
         },
         VenueWireCommand::CancelAll { venue: Venue::Kalshi, reason } => HttpWireRequest {
             venue: Venue::Kalshi,
             method: "DELETE",
-            path: "/trade-api/v2/portfolio/orders".to_string(),
+            path: "/trade-api/v2/portfolio/events/orders".to_string(),
             body: json!({ "ticker": market_ticker, "reason": reason }),
         },
         VenueWireCommand::DeadMansSwitchHeartbeat { venue: Venue::Pmus, ttl_ms } => {
@@ -101,6 +102,10 @@ pub fn encode_wire_request(market_ticker: &str, cmd: VenueWireCommand) -> HttpWi
     }
 }
 
+fn val_f64(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())).filter(|x| x.is_finite())
+}
+
 /// Parse a live PM US or Kalshi `/portfolio/positions` + `/balance` JSON snapshot into
 /// a `MarketEvent::ReconcileSnapshot` for the 5-second `ReconcileGuard` loop.
 pub fn parse_reconcile_snapshot(
@@ -113,34 +118,51 @@ pub fn parse_reconcile_snapshot(
     let venue_cash_usd = match venue {
         Venue::Pmus => balance_json
             .get("availableUsd")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .ok_or("missing or non-finite pmus availableUsd")?,
-        Venue::Kalshi => balance_json
-            .get("balance")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .map(|cents| cents / 100.0)
-            .ok_or("missing or non-finite kalshi balance")?,
+            .and_then(val_f64)
+            .or_else(|| {
+                balance_json
+                    .get("balances")
+                    .and_then(|b| b.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|row| row.get("availableBalance").or_else(|| row.get("buyingPower")))
+                    .and_then(val_f64)
+            })
+            .ok_or("missing or non-finite pmus availableUsd / balances")?,
+        Venue::Kalshi => {
+            balance_json.get("balance").and_then(val_f64).map(|cents| cents / 100.0).ok_or("missing or non-finite kalshi balance")?
+        }
     };
 
     let mut venue_pos = 0.0f64;
     match venue {
         Venue::Pmus => {
-            let arr = positions_json.get("positions").and_then(|v| v.as_array()).ok_or("missing pmus positions array")?;
-            for row in arr {
-                if row.get("marketSlug").and_then(|v| v.as_str()) == Some(market_ticker) {
+            if let Some(arr) = positions_json.get("positions").and_then(|v| v.as_array()) {
+                for row in arr {
+                    if row.get("marketSlug").and_then(|v| v.as_str()) == Some(market_ticker) {
+                        let qty = row
+                            .get("netQuantity")
+                            .or_else(|| row.get("netPosition"))
+                            .and_then(val_f64)
+                            .ok_or("malformed pmus netQuantity")?;
+                        venue_pos += qty;
+                    }
+                }
+            } else if let Some(map) = positions_json.get("positions").and_then(|v| v.as_object()) {
+                if let Some(row) = map.get(market_ticker) {
                     let qty =
-                        row.get("netQuantity").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or("malformed pmus netQuantity")?;
+                        row.get("netPosition").or_else(|| row.get("netQuantity")).and_then(val_f64).ok_or("malformed pmus netPosition")?;
                     venue_pos += qty;
                 }
+            } else {
+                return Err("missing pmus positions");
             }
         }
         Venue::Kalshi => {
             let arr = positions_json.get("market_positions").and_then(|v| v.as_array()).ok_or("missing kalshi market_positions array")?;
             for row in arr {
                 if row.get("ticker").and_then(|v| v.as_str()) == Some(market_ticker) {
-                    let qty = row.get("position").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or("malformed kalshi position")?;
+                    let qty =
+                        row.get("position_fp").or_else(|| row.get("position")).and_then(val_f64).ok_or("malformed kalshi position")?;
                     venue_pos += qty;
                 }
             }
@@ -172,8 +194,14 @@ mod tests {
         );
         assert_eq!(pmus_req.method, "POST");
         assert_eq!(pmus_req.path, "/v1/orders");
-        assert_eq!(pmus_req.body["postOnly"], true);
+        assert_eq!(pmus_req.body["participateDontInitiate"], true);
         assert_eq!(pmus_req.body["price"]["value"], "0.4800");
+
+        let pmus_cancel =
+            encode_wire_request("btc-updown-5m-1795974400", VenueWireCommand::CancelAll { venue: Venue::Pmus, reason: "kill" });
+        assert_eq!(pmus_cancel.method, "POST");
+        assert_eq!(pmus_cancel.path, "/v1/orders/open/cancel");
+        assert_eq!(pmus_cancel.body["slugs"][0], "btc-updown-5m-1795974400");
 
         let kalshi_req = encode_wire_request(
             "KXBTC5M-26NOV29",
