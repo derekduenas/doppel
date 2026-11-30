@@ -90,9 +90,14 @@ fn json_f64(v: &Value) -> Option<f64> {
 }
 
 /// Decode a PM US `marketData` WebSocket frame into `MarketEvent::PmusBook`.
-/// Scans all levels for the best positive-quantity bid and ask (never trusts unsorted index 0).
+/// Rejects closed/halted market states and scans all levels for the best positive-quantity bid/ask.
 pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<MarketEvent> {
     let md = frame.get("marketData").unwrap_or(frame);
+    if let Some(state) = md.get("state").and_then(|v| v.as_str()) {
+        if state != "MARKET_STATE_OPEN" {
+            return None;
+        }
+    }
     let bids = md.get("bids").and_then(|v| v.as_array())?;
     let asks = md.get("offers").or_else(|| md.get("asks")).and_then(|v| v.as_array())?;
 

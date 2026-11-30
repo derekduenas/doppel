@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::auth_feeds::decode_pmus_book_frame;
+use crate::engines::Side;
 use crate::fair_spine::SpineInput;
 use crate::live_runtime::wall_ns;
 use crate::runner::MarketEvent;
@@ -32,6 +33,7 @@ pub struct SpotImpulseConfig {
     pub window_open_usd: f64,
     pub window_end_s: i64,
     pub sigma_per_sqrt_s: f64,
+    pub max_tte_s: f64,
 }
 
 /// Instantaneous normal-CDF Up probability from live spot vs window opening price.
@@ -87,7 +89,7 @@ impl SpotImpulseTracker {
             return None;
         }
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
-        if !(15.0..=290.0).contains(&tte_s) {
+        if !(15.0..=self.cfg.max_tte_s).contains(&tte_s) {
             return None;
         }
         if ts_ns.saturating_sub(self.last_trigger_ns) < self.cfg.cooldown_ns {
@@ -95,7 +97,8 @@ impl SpotImpulseTracker {
         }
         self.last_trigger_ns = ts_ns;
         let brti_fair_up = instant_fair_up(price, self.cfg.window_open_usd, self.cfg.sigma_per_sqrt_s, tte_s);
-        Some(MarketEvent::FairTick {
+        let allowed_side = if dpx > 0.0 { Side::BuyUp } else { Side::SellUp };
+        Some(MarketEvent::DirectedFairTick {
             ts_ns,
             spine: SpineInput {
                 brti_fair_up,
@@ -105,6 +108,7 @@ impl SpotImpulseTracker {
                 tte_s,
                 oracle_basis_abs_c: 0.0,
             },
+            allowed_side,
         })
     }
 }
@@ -467,6 +471,7 @@ mod tests {
             window_open_usd: 90_000.0,
             window_end_s: end_s,
             sigma_per_sqrt_s: 0.00025,
+            max_tte_s: 290.0,
         });
         let mut seq = 0;
 
@@ -477,10 +482,11 @@ mod tests {
         let l2 = format!(r#"{{"ts_ns":{},"type":"match","product_id":"BTC-USD","price":"90010.00"}}"#, t0 + 100_000_000);
         assert!(decode_feed_line_with_spot(&l2, slug, &mut seq, Some(&mut tracker)).is_none());
 
-        // Breakout +$35 inside 500ms -> emits FairTick with brti_fair_up > 0.5.
+        // Breakout +$35 inside 500ms -> emits DirectedFairTick(BuyUp) with brti_fair_up > 0.5.
         let l3 = format!(r#"{{"ts_ns":{},"type":"match","product_id":"BTC-USD","price":"90035.00"}}"#, t0 + 250_000_000);
         match decode_feed_line_with_spot(&l3, slug, &mut seq, Some(&mut tracker)).expect("impulse should fire") {
-            MarketEvent::FairTick { spine, .. } => {
+            MarketEvent::DirectedFairTick { spine, allowed_side, .. } => {
+                assert_eq!(allowed_side, Side::BuyUp);
                 assert!(spine.brti_fair_up > 0.53 && spine.brti_fair_up < 0.70, "got {}", spine.brti_fair_up);
                 assert!((spine.tte_s - 149.75).abs() < 1e-2);
             }

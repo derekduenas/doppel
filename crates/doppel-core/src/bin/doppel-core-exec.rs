@@ -183,6 +183,8 @@ async fn main() -> ExitCode {
         ("--taker-adverse-buffer-c", &mut cfg.core.taker.adverse_buffer_c),
         ("--taker-max-qty", &mut cfg.core.taker.max_qty),
         ("--taker-max-inventory", &mut cfg.core.taker.max_inventory),
+        ("--taker-min-entry-c", &mut cfg.core.taker.min_entry_c),
+        ("--taker-max-entry-c", &mut cfg.core.taker.max_entry_c),
     ] {
         match flag_f64(&args, name) {
             Ok(Some(v)) => *dst = v,
@@ -216,14 +218,35 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let cooldown_ms = match flag_i64(&args, "--spot-cooldown-ms") {
+                Ok(v) => v.unwrap_or(15_000),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let max_tte_s = match flag_f64(&args, "--spot-max-tte-s") {
+                Ok(v) => v.unwrap_or(290.0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            if flag(&args, "--taker-min-entry-c").is_none() {
+                cfg.core.taker.min_entry_c = 20.0;
+            }
+            if flag(&args, "--taker-max-entry-c").is_none() {
+                cfg.core.taker.max_entry_c = 80.0;
+            }
             Some(SpotImpulseConfig {
                 product_id: flag(&args, "--spot-product").unwrap_or_else(|| "BTC-USD".into()),
                 lookback_ns: lb_ms * 1_000_000,
                 thresh_usd,
-                cooldown_ns: 15_000_000_000,
+                cooldown_ns: cooldown_ms * 1_000_000,
                 window_open_usd: open_usd,
                 window_end_s: end_s,
                 sigma_per_sqrt_s: sigma_bps / 10_000.0,
+                max_tte_s,
             })
         }
         (Ok(None), Ok(None)) => None,

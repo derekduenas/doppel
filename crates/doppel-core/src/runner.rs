@@ -18,7 +18,7 @@
 //! - Reconciliation compares cash against the balance seen at the first reconcile (P1).
 
 use crate::engines::{
-    eval_maker_quote, eval_s6_arb, eval_taker_snipe, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent, Side, TakerConfig,
+    eval_maker_quote, eval_s6_arb, eval_taker_snipe_directed, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent, Side, TakerConfig,
     TakerOrderIntent,
 };
 use crate::fair_spine::{evaluate_spine, kalshi_taker_fee_usd, FairSpineConfig, SpineInput};
@@ -113,6 +113,12 @@ pub enum MarketEvent {
     FairTick {
         ts_ns: i64,
         spine: SpineInput,
+    },
+    /// Spot-impulse fair tick restricting any IOC snipe to the direction of the spot breakout.
+    DirectedFairTick {
+        ts_ns: i64,
+        spine: SpineInput,
+        allowed_side: Side,
     },
     Fill {
         ts_ns: i64,
@@ -359,7 +365,12 @@ impl ExecutionCore {
         match ev {
             MarketEvent::ReconcileSnapshot { ts_ns, venue, venue_pos, venue_cash_usd } => {
                 let status = match venue {
-                    Venue::Pmus => self.reconcile.reconcile(ts_ns, self.internal_pos, venue_pos, self.internal_cash_usd, venue_cash_usd),
+                    Venue::Pmus => {
+                        // On PM US, a short Up position (`internal_pos < 0`, opened via `BUY_SHORT` on No)
+                        // locks $1.00/contract collateral relative to short-YES proceeds (`-(1 - p)` vs `+p`).
+                        let expected_pmus_cash = self.internal_cash_usd - (-self.internal_pos).max(0.0);
+                        self.reconcile.reconcile(ts_ns, self.internal_pos, venue_pos, expected_pmus_cash, venue_cash_usd)
+                    }
                     Venue::Kalshi => {
                         self.kalshi_reconcile.reconcile(ts_ns, self.kalshi_pos, venue_pos, self.kalshi_cash_usd, venue_cash_usd)
                     }
@@ -431,7 +442,8 @@ impl ExecutionCore {
                 }
                 CoreAction::None
             }
-            MarketEvent::FairTick { ts_ns, spine } => self.on_fair(ts_ns, spine),
+            MarketEvent::FairTick { ts_ns, spine } => self.on_fair(ts_ns, spine, None),
+            MarketEvent::DirectedFairTick { ts_ns, spine, allowed_side } => self.on_fair(ts_ns, spine, Some(allowed_side)),
             MarketEvent::TimerTick { ts_ns } => self.on_timer(ts_ns),
         }
     }
@@ -565,7 +577,7 @@ impl ExecutionCore {
         }
     }
 
-    fn on_fair(&mut self, ts_ns: i64, spine: SpineInput) -> CoreAction {
+    fn on_fair(&mut self, ts_ns: i64, spine: SpineInput, allowed_side: Option<Side>) -> CoreAction {
         let hb = self.check_reconcile_heartbeat(ts_ns);
         if hb != CoreAction::None {
             return hb;
@@ -625,7 +637,7 @@ impl ExecutionCore {
         }
 
         if self.cfg.enable_taker {
-            if let Some(intent) = eval_taker_snipe(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns) {
+            if let Some(intent) = eval_taker_snipe_directed(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns, allowed_side) {
                 if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(intent)) {
                     self.track_ioc(ts_ns, intent.side, intent.qty);
                     return a;
@@ -974,5 +986,40 @@ mod tests {
             fee_usd: 0.13,
         });
         assert_eq!(core.on_event(MarketEvent::TimerTick { ts_ns: T0 + 5 * NS }), CoreAction::None);
+    }
+
+    #[test]
+    fn p1b_short_no_position_reconciles_pmus_buying_power_collateral() {
+        let mut core = ExecutionCore::new(CoreConfig { enable_taker: true, ..CoreConfig::default() }, T0);
+        // Initial venue balance: $250.00 flat.
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 1, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 250.0 }),
+            CoreAction::None
+        );
+        // BuyShort 25 No @ 48c (equivalent to SellUp @ 52c), upfront fee $0.43:
+        // PM US buyingPower drops by 25 * $0.48 + $0.43 = $12.43 -> $237.57, netPositionDecimal = -25.0.
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 100,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 52.0,
+            qty: 25.0,
+            fee_usd: 0.43,
+        });
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + NS, venue: Venue::Pmus, venue_pos: -25.0, venue_cash_usd: 237.57 }),
+            CoreAction::None
+        );
+        assert_eq!(core.risk_latch(), RiskLatch::Armed);
+    }
+
+    #[test]
+    fn directed_fair_tick_never_trades_against_impulse_direction() {
+        let mut core = ExecutionCore::new(CoreConfig { enable_taker: true, ..CoreConfig::default() }, T0);
+        // Book is 48/50, fair is 0.40 (below bid), so an undirected tick would SellUp @ 48c.
+        // With allowed_side = BuyUp (because Coinbase spiked UP), SellUp MUST be vetoed.
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        let act = core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 2, spine: spine(0.40, 150.0, 0.0), allowed_side: Side::BuyUp });
+        assert_eq!(act, CoreAction::None);
     }
 }
