@@ -191,6 +191,21 @@ impl ReconcileGuard {
     /// Compare internal inventory/cash against live venue snapshot; permanently latches on drift.
     #[inline]
     pub fn reconcile(&mut self, now_ns: i64, internal_pos: f64, venue_pos: f64, internal_cash_usd: f64, venue_cash_usd: f64) -> RiskLatch {
+        self.reconcile_with_rebate_headroom(now_ns, internal_pos, venue_pos, internal_cash_usd, venue_cash_usd, 0.0)
+    }
+
+    /// Reconcile allowing positive-only headroom for inline venue taker rebates (`>= 0`), while keeping
+    /// the strict `-max_cash_drift_usd` hard latch on any unexpected cash shortfall.
+    #[inline]
+    pub fn reconcile_with_rebate_headroom(
+        &mut self,
+        now_ns: i64,
+        internal_pos: f64,
+        venue_pos: f64,
+        internal_cash_usd: f64,
+        venue_cash_usd: f64,
+        positive_rebate_headroom_usd: f64,
+    ) -> RiskLatch {
         if self.latch != RiskLatch::Armed {
             return self.latch;
         }
@@ -198,12 +213,14 @@ impl ReconcileGuard {
             self.latch = RiskLatch::KilledPositionDrift;
             return self.latch;
         }
-        if !internal_cash_usd.is_finite() || !venue_cash_usd.is_finite() {
+        if !internal_cash_usd.is_finite() || !venue_cash_usd.is_finite() || !positive_rebate_headroom_usd.is_finite() {
             self.latch = RiskLatch::KilledCashDrift;
             return self.latch;
         }
         let offset = *self.cash_offset_usd.get_or_insert(venue_cash_usd - internal_cash_usd);
-        if (internal_cash_usd + offset - venue_cash_usd).abs() > self.max_cash_drift_usd {
+        let diff = venue_cash_usd - (internal_cash_usd + offset);
+        let pos_allow = self.max_cash_drift_usd + positive_rebate_headroom_usd.max(0.0);
+        if diff < -self.max_cash_drift_usd || diff > pos_allow {
             self.latch = RiskLatch::KilledCashDrift;
             return self.latch;
         }

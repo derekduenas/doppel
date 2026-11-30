@@ -303,7 +303,7 @@ pub mod live_ws {
             let mut tracker = SpotImpulseTracker::new(spot_cfg.clone());
             let mut backoff = Duration::from_millis(250);
             loop {
-                match tokio_tungstenite::connect_async(COINBASE_WS_URL).await {
+                match tokio_tungstenite::connect_async_with_config(COINBASE_WS_URL, None, true).await {
                     Ok((mut ws, _)) => {
                         backoff = Duration::from_millis(250);
                         let sub = json!({
@@ -370,7 +370,7 @@ pub mod live_ws {
                         req.headers_mut().insert(hn, hv);
                     }
                 }
-                match tokio_tungstenite::connect_async(req).await {
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
                     Ok((mut ws, _)) => {
                         backoff = Duration::from_millis(250);
                         let mut seq = 0u64;

@@ -1,0 +1,37 @@
+[Unit]
+Description=DOPPEL v4 Rolling Spot-Impulse Sniper (%i)
+Wants=network-online.target pmus-riskd-market-signer.service
+After=network-online.target pmus-riskd-market-signer.service
+
+[Service]
+Type=simple
+User=doppel
+SupplementaryGroups=pmus-market-reader pmus-order-exec
+WorkingDirectory=/opt/doppel
+Environment=PYTHONUNBUFFERED=1
+Environment=SNIPER_MODE=shadow
+Environment=SNIPER_QTY=25
+Environment=SNIPER_DAILY_STOP_USD=60
+Environment=SNIPER_EXTRA_ARGS=
+EnvironmentFile=-/etc/doppel/sniper/%i.env
+ExecStart=/opt/doppel/.venv/bin/python /opt/doppel/ops/run_rolling_sniper.py \
+  --preset %i \
+  --mode ${SNIPER_MODE} \
+  --qty ${SNIPER_QTY} \
+  --daily-loss-stop-usd ${SNIPER_DAILY_STOP_USD} \
+  --binary /opt/doppel-bin/doppel-core-exec \
+  --state-dir /var/lib/doppel/sniper \
+  --kill-file /var/lib/doppel/core/KILL \
+  ${SNIPER_EXTRA_ARGS}
+Restart=on-failure
+RestartPreventExitStatus=2 10 11
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/doppel/riskd
+ReadWritePaths=/var/lib/doppel /run/pmus-riskd-market-signer -/run/pmus-riskd-order-signer
+
+[Install]
+WantedBy=multi-user.target

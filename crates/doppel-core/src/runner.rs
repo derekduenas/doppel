@@ -219,6 +219,7 @@ pub struct ExecutionCore {
     pair_cancelled: Option<(i64, S6ArbIntent)>,
     pub internal_pos: f64,
     pub internal_cash_usd: f64,
+    pub cum_pmus_fees_usd: f64,
     pub kalshi_pos: f64,
     pub kalshi_cash_usd: f64,
     pos_opened_ns: Option<i64>,
@@ -248,6 +249,7 @@ impl ExecutionCore {
             pair_cancelled: None,
             internal_pos: 0.0,
             internal_cash_usd: 0.0,
+            cum_pmus_fees_usd: 0.0,
             kalshi_pos: 0.0,
             kalshi_cash_usd: 0.0,
             pos_opened_ns: None,
@@ -368,8 +370,17 @@ impl ExecutionCore {
                     Venue::Pmus => {
                         // On PM US, a short Up position (`internal_pos < 0`, opened via `BUY_SHORT` on No)
                         // locks $1.00/contract collateral relative to short-YES proceeds (`-(1 - p)` vs `+p`).
+                        // Also allow positive-only headroom up to 75% of cumulative PM US fees in case PM US
+                        // credits the 70% API taker rebate inline rather than end-of-day.
                         let expected_pmus_cash = self.internal_cash_usd - (-self.internal_pos).max(0.0);
-                        self.reconcile.reconcile(ts_ns, self.internal_pos, venue_pos, expected_pmus_cash, venue_cash_usd)
+                        self.reconcile.reconcile_with_rebate_headroom(
+                            ts_ns,
+                            self.internal_pos,
+                            venue_pos,
+                            expected_pmus_cash,
+                            venue_cash_usd,
+                            0.75 * self.cum_pmus_fees_usd,
+                        )
                     }
                     Venue::Kalshi => {
                         self.kalshi_reconcile.reconcile(ts_ns, self.kalshi_pos, venue_pos, self.kalshi_cash_usd, venue_cash_usd)
@@ -504,6 +515,7 @@ impl ExecutionCore {
             self.pos_opened_ns = Some(ts_ns);
         }
         self.internal_cash_usd -= signed * price_up_c / 100.0 + fee;
+        self.cum_pmus_fees_usd += fee;
         self.ratchet.on_fill_with_fee(side, price_up_c, qty, 100.0 * fee / qty);
         // Release the reservation this fill consumed (resting quote, then in-flight IOC).
         match side {
@@ -1021,5 +1033,43 @@ mod tests {
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
         let act = core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 2, spine: spine(0.40, 150.0, 0.0), allowed_side: Side::BuyUp });
         assert_eq!(act, CoreAction::None);
+    }
+
+    #[test]
+    fn p1c_inline_70pct_rebate_at_q300_reconciles_while_downside_shortfall_kills() {
+        let mut core = ExecutionCore::new(CoreConfig { enable_taker: true, ..CoreConfig::default() }, T0);
+        core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 1, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 1000.0 });
+        // Round-trip 300 shares @ 50c with $10.42 upfront billed fees, but venue credited 70% rebate ($7.29) inline:
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 10,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 50.0,
+            qty: 300.0,
+            fee_usd: 5.21,
+        });
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 20,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 54.0,
+            qty: 300.0,
+            fee_usd: 5.19,
+        });
+        // Expected upfront cash = 1000 + 12.00 - 10.40 = 1001.60; inline-rebated venue cash = 1001.60 + 7.28 = 1008.88.
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 1008.88 }),
+            CoreAction::None
+        );
+        // Any unexpected downside cash loss > $1.00 ($999.00 vs $1001.60 expected) STILL kills immediately!
+        assert!(matches!(
+            core.on_event(MarketEvent::ReconcileSnapshot {
+                ts_ns: T0 + 2 * NS,
+                venue: Venue::Pmus,
+                venue_pos: 0.0,
+                venue_cash_usd: 999.00
+            }),
+            CoreAction::EmergencyKill { latch: RiskLatch::KilledCashDrift }
+        ));
     }
 }
