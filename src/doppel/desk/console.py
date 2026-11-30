@@ -227,7 +227,7 @@ def make_server(desk: Desk, host: str = "127.0.0.1", port: int = 8787) -> Thread
             if self.path != "/api/kill":
                 return self._err(HTTPStatus.NOT_FOUND, "not found")
             origin = self.headers.get("Origin")
-            if origin is not None and origin.split("://", 1)[-1] != self.headers.get("Host"):
+            if origin is not None and origin != f"http://{self.headers.get('Host', '')}":
                 return self._err(HTTPStatus.FORBIDDEN, "cross-origin")
             if (self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json"
                     or self.headers.get("X-Doppel-Desk") != "kill"):
