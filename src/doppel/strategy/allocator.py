@@ -55,6 +55,7 @@ class GenomeLadderState:
     watchdog_state: WatchdogState = "UNARMED"
     owner_armed: bool = False
     posterior_uncertainty: float = 0.25  # from NPE/SBI posterior width in [0, 1]
+    tier_entry_windows: int = 0  # n_settled_windows recorded when entering current tier
 
 
 def evaluate_ladder_transition(
@@ -65,7 +66,7 @@ def evaluate_ladder_transition(
     min_canary_windows: int = 100,
     min_scaled_windows: int = 200,
 ) -> Tier:
-    """Compute the next Capital Ladder tier under hard e-value, Watchdog, and owner-arm gates."""
+    """Compute the next Capital Ladder tier under hard e-value, Watchdog, and per-tier window gates."""
     if st.watchdog_state == "KILL_DEMOTE_SHADOW":
         return "DEMOTED"
 
@@ -76,12 +77,14 @@ def evaluate_ladder_transition(
         # Re-entry requires fresh Shadow proof (explicit reset by pipeline).
         return "DEMOTED"
 
+    windows_in_tier = max(0, st.n_settled_windows - st.tier_entry_windows)
+
     if st.tier == "SHADOW":
         if (
             st.owner_armed
             and st.watchdog_state == "HEALTHY"
             and st.e_value >= e_promote
-            and st.n_settled_windows >= min_shadow_windows
+            and windows_in_tier >= min_shadow_windows
         ):
             return "CANARY"
         return "SHADOW"
@@ -92,7 +95,7 @@ def evaluate_ladder_transition(
         if (
             st.watchdog_state == "HEALTHY"
             and st.e_value >= e_promote * 2.0
-            and st.n_settled_windows >= min_canary_windows
+            and windows_in_tier >= min_canary_windows
         ):
             return "SCALED"
         return "CANARY"
@@ -103,13 +106,35 @@ def evaluate_ladder_transition(
         if (
             st.watchdog_state == "HEALTHY"
             and st.e_value >= e_promote * 5.0
-            and st.n_settled_windows >= min_scaled_windows
+            and windows_in_tier >= min_scaled_windows
         ):
             return "FULL"
         return "SCALED"
 
     # FULL
     return "SHADOW" if not st.owner_armed else "FULL"
+
+
+def apply_ladder_transition(
+    st: GenomeLadderState,
+    *,
+    e_promote: float = DEFAULT_E_PROMOTE,
+    min_shadow_windows: int = 100,
+    min_canary_windows: int = 100,
+    min_scaled_windows: int = 200,
+) -> Tier:
+    """Apply tier transition idempotently, recording ``tier_entry_windows`` on tier change."""
+    nxt = evaluate_ladder_transition(
+        st,
+        e_promote=e_promote,
+        min_shadow_windows=min_shadow_windows,
+        min_canary_windows=min_canary_windows,
+        min_scaled_windows=min_scaled_windows,
+    )
+    if nxt != st.tier:
+        st.tier = nxt
+        st.tier_entry_windows = st.n_settled_windows
+    return nxt
 
 
 @dataclass
@@ -222,7 +247,7 @@ class NettedMarketOrder:
 
 
 def net_order_intents(intents: Sequence[GenomeOrderIntent]) -> list[NettedMarketOrder]:
-    """Internally net opposing genome intents per market before routing to the live OMS."""
+    """Internally net ONLY price-compatible (buy.limit_c >= sell.limit_c) opposing intents per market."""
     by_market: dict[str, list[GenomeOrderIntent]] = {}
     for intent in intents:
         if math.isfinite(intent.signed_qty) and abs(intent.signed_qty) > 1e-9:
@@ -230,17 +255,37 @@ def net_order_intents(intents: Sequence[GenomeOrderIntent]) -> list[NettedMarket
 
     out: list[NettedMarketOrder] = []
     for market, group in sorted(by_market.items()):
-        gross_buy = math.fsum(i.signed_qty for i in group if i.signed_qty > 0.0)
-        gross_sell = math.fsum(-i.signed_qty for i in group if i.signed_qty < 0.0)
-        net_qty = gross_buy - gross_sell
-        internal_matched = min(gross_buy, gross_sell)
-        # Residual limit uses the dominant side's qty-weighted average limit.
-        if net_qty > 1e-9:
-            dom = [i for i in group if i.signed_qty > 0.0]
-            limit_c = math.fsum(i.limit_c * i.signed_qty for i in dom) / gross_buy
+        # Sort bids highest-limit first, asks lowest-limit first, and cross greedily ONLY when buy >= sell.
+        bids = [[i.limit_c, i.signed_qty] for i in group if i.signed_qty > 0.0]
+        asks = [[i.limit_c, -i.signed_qty] for i in group if i.signed_qty < 0.0]
+        bids.sort(key=lambda x: -x[0])
+        asks.sort(key=lambda x: x[0])
+
+        internal_matched = 0.0
+        bi, ai = 0, 0
+        while bi < len(bids) and ai < len(asks):
+            if bids[bi][0] + 1e-9 < asks[ai][0]:
+                break
+            m = min(bids[bi][1], asks[ai][1])
+            internal_matched += m
+            bids[bi][1] -= m
+            asks[ai][1] -= m
+            if bids[bi][1] <= 1e-9:
+                bi += 1
+            if asks[ai][1] <= 1e-9:
+                ai += 1
+
+        rem_buy = math.fsum(q for _, q in bids if q > 1e-9)
+        rem_sell = math.fsum(q for _, q in asks if q > 1e-9)
+        net_qty = rem_buy - rem_sell
+        if rem_buy > 1e-9 and rem_sell <= 1e-9:
+            limit_c = min(px for px, q in bids if q > 1e-9)
+        elif rem_sell > 1e-9 and rem_buy <= 1e-9:
+            limit_c = max(px for px, q in asks if q > 1e-9)
+        elif net_qty > 1e-9:
+            limit_c = min(px for px, q in bids if q > 1e-9)
         elif net_qty < -1e-9:
-            dom = [i for i in group if i.signed_qty < 0.0]
-            limit_c = math.fsum(i.limit_c * (-i.signed_qty) for i in dom) / gross_sell
+            limit_c = max(px for px, q in asks if q > 1e-9)
         else:
             limit_c = math.fsum(i.limit_c for i in group) / len(group)
         out.append(

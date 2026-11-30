@@ -76,3 +76,22 @@ def test_perp_delta_hedge_activates_only_above_canary_and_cap() -> None:
     assert compute_perp_delta_hedge("SCALED", 0.01, 0.0, max_unhedged_delta_btc=0.02) == 0.0
     assert compute_perp_delta_hedge("SCALED", 0.05, -0.01, max_unhedged_delta_btc=0.02) == -0.04
     assert compute_perp_delta_hedge("FULL", -0.08, 0.0, max_unhedged_delta_btc=0.02) == 0.08
+
+
+def test_ladder_idempotency_and_price_compatible_netting() -> None:
+    from doppel.strategy.allocator import apply_ladder_transition
+
+    # Repeating the same 200-window receipt must advance at most ONE tier (SHADOW -> CANARY), never to FULL!
+    st = GenomeLadderState("g1", tier="SHADOW", e_value=100.0, n_settled_windows=200, watchdog_state="HEALTHY", owner_armed=True)
+    assert apply_ladder_transition(st) == "CANARY"
+    assert apply_ladder_transition(st) == "CANARY"
+    assert apply_ladder_transition(st) == "CANARY"
+
+    # A 40c buyer and a 60c seller must NEVER internally cross at 50c!
+    non_cross = net_order_intents(
+        [
+            GenomeOrderIntent("b1", "btc-5m-100", signed_qty=10.0, limit_c=40.0),
+            GenomeOrderIntent("s1", "btc-5m-100", signed_qty=-10.0, limit_c=60.0),
+        ]
+    )
+    assert non_cross[0].internal_matched_qty == 0.0

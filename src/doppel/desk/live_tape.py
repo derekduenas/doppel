@@ -108,6 +108,8 @@ class LiveTapeFeed:
     _pmus_asks: list[list[float]] = field(default_factory=list)
     _kalshi_bids: list[list[float]] = field(default_factory=list)
     _kalshi_asks: list[list[float]] = field(default_factory=list)
+    _maker_adaptive_spread_c: float = 0.0
+    _maker_size_scale: float = 1.0
     _strategies: dict[str, _ShadowStrategy] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -366,6 +368,18 @@ class LiveTapeFeed:
             st.inv = 0.0
             st.cash_usd = 0.0
             st.avg_entry_c = 0.0
+            # Online Adverse-Selection Auto-Adaptation for World-Class Maker:
+            if st.name == "v4-worldclass-maker":
+                if win_net < 0.0:
+                    self._maker_adaptive_spread_c = min(2.5, round(self._maker_adaptive_spread_c + 0.5, 2))
+                    self._maker_size_scale = 0.5
+                    self.state.log_event(
+                        "ENGINE",
+                        f"Adverse-selection adaptation: maker spread +{self._maker_adaptive_spread_c:.1f}c, size 0.5x",
+                    )
+                elif win_net > 0.0 and self._maker_adaptive_spread_c > 0.0:
+                    self._maker_adaptive_spread_c = max(0.0, round(self._maker_adaptive_spread_c - 0.25, 2))
+                    self._maker_size_scale = 1.0 if self._maker_adaptive_spread_c == 0.0 else 0.75
         self.state.log_event(
             "RECONCILE",
             f"5m window settled {'UP' if outcome_up > 0.5 else 'DOWN'} (BRTI ${brti_usd:,.2f} vs PTB ${self._ptb_usd:,.2f})",
@@ -496,27 +510,30 @@ class LiveTapeFeed:
                 "kalshi_mid_c": round(k_mid_c, 2),
                 "fair_up_c": p_star_c,
                 "s6_arb_lock_c": s6_lock_c,
+                "maker_adaptive_spread_c": self._maker_adaptive_spread_c,
+                "maker_size_scale": self._maker_size_scale,
             }
 
             # Evaluate all 5 founded edges + baseline in real-time Shadow mode.
             open_orders: list[dict[str, Any]] = []
             if not self.state.kill_active():
-                # 1. World-Class Maker (Engine A): >=2.0c logit spread + inventory skew + ToxicityShield + LR.
+                # 1. World-Class Maker (Engine A): >=2.0c logit spread + adaptive adverse-selection widening + ToxicityShield + LR.
                 wm = self._strategies["v4-worldclass-maker"]
                 if self.state.engines.get("engine_a") and not toxic:
                     p_prob = p_star_c / 100.0
-                    h_logit = max(1.5, 2.2 * 4.0 * p_prob * (1.0 - p_prob))
+                    h_logit = max(1.5, 2.2 * 4.0 * p_prob * (1.0 - p_prob)) + self._maker_adaptive_spread_c
+                    wm_qty = max(5.0, round(25.0 * self._maker_size_scale, 0))
                     skew = 0.06 * wm.inv
                     q_bid = math.floor(min(p_star_c - h_logit - skew, ask_c - 1.0))
                     q_ask = math.ceil(max(p_star_c + h_logit - skew, bid_c + 1.0))
                     # Check if market crossed our previous working quote -> passive 0% fill!
                     if wm.working_bid_c is not None and ask_c <= wm.working_bid_c and wm.inv < 150.0 and (now_s - wm.last_trade_s) >= 2.0:
-                        self._record_fill_unlocked(wm, "BUY UP", wm.working_bid_c, 25.0, 0.0, p_star_c - wm.working_bid_c)
+                        self._record_fill_unlocked(wm, "BUY UP", wm.working_bid_c, wm_qty, 0.0, p_star_c - wm.working_bid_c)
                     elif wm.working_ask_c is not None and bid_c >= wm.working_ask_c and wm.inv > -150.0 and (now_s - wm.last_trade_s) >= 2.0:
-                        self._record_fill_unlocked(wm, "SELL UP", wm.working_ask_c, 25.0, 0.0, wm.working_ask_c - p_star_c)
+                        self._record_fill_unlocked(wm, "SELL UP", wm.working_ask_c, wm_qty, 0.0, wm.working_ask_c - p_star_c)
                     wm.working_bid_c = float(q_bid) if 1 <= q_bid <= 98 else None
                     wm.working_ask_c = float(q_ask) if 2 <= q_ask <= 99 else None
-                    wm.working_qty = 25.0
+                    wm.working_qty = wm_qty
                     # Accrue Liquidity Rewards estimate for resting within 3 ticks of mid.
                     if wm.working_bid_c is not None and abs(mid_c - wm.working_bid_c) <= 3.0:
                         wm.lr_usd = round(wm.lr_usd + 0.002 * (0.8 ** abs(mid_c - wm.working_bid_c)), 4)

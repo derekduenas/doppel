@@ -74,8 +74,18 @@ class AmortizedPosteriorEstimator:
         reg_m[0, 0] = 0.0
         w_mean = np.linalg.solve(phi.T @ phi + reg_m, phi.T @ th)
 
-        # Local squared residuals -> log-variance head for heteroscedastic posterior std.
-        resid2 = np.maximum((th - phi @ w_mean) ** 2, 1e-8)
+        # Out-of-fold 5-fold cross-fitted squared residuals -> prevents fake posterior contraction on noise.
+        n_obs = phi.shape[0]
+        n_folds = min(5, max(2, n_obs // 4))
+        oof_pred = np.empty_like(th)
+        for fold in range(n_folds):
+            val_mask = (np.arange(n_obs) % n_folds) == fold
+            tr_mask = ~val_mask
+            phi_tr, th_tr = phi[tr_mask], th[tr_mask]
+            w_f = np.linalg.solve(phi_tr.T @ phi_tr + reg_m, phi_tr.T @ th_tr)
+            oof_pred[val_mask] = phi[val_mask] @ w_f
+
+        resid2 = np.maximum((th - oof_pred) ** 2, 1e-8)
         log_r2 = np.log(resid2)
         reg_v = np.eye(k, dtype=float) * self.l2_var
         reg_v[0, 0] = 0.0
@@ -110,6 +120,10 @@ class AmortizedPosteriorEstimator:
         ):
             raise RuntimeError("estimator must be fitted before calling infer()")
         s = np.asarray(summary, dtype=float).reshape(1, -1)
+        if s.shape[1] != len(self._s_mu):
+            raise ValueError(f"summary dim mismatch: got {s.shape[1]}, expected {len(self._s_mu)}")
+        if not np.all(np.isfinite(s)):
+            raise ValueError("summary contains non-finite values")
         z = (s - self._s_mu) / self._s_sd
         phi = self._basis(z)
         mu = (phi @ self._w_mean)[0]
