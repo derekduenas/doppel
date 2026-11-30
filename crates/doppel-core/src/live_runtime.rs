@@ -291,10 +291,11 @@ pub mod http {
                 let t_http = Instant::now();
                 let resp = b.send().await.map_err(|e| format!("send: {e}"))?;
                 let status = resp.status();
+                let ver = format!("{:?}", resp.version());
                 let text = resp.text().await.unwrap_or_default();
                 let http_ms = t_http.elapsed().as_secs_f64() * 1000.0;
                 if is_pmus_order {
-                    eprintln!("pmus_order_telemetry: sign_us={sign_us} http_ms={http_ms:.2} status={}", status.as_u16());
+                    eprintln!("pmus_order_telemetry: sign_us={sign_us} http_ms={http_ms:.2} ver={ver} status={}", status.as_u16());
                 }
                 if !status.is_success() {
                     let snippet: String = text.replace(['\r', '\n'], " ").chars().take(300).collect();

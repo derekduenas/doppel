@@ -36,11 +36,13 @@ pub struct TakerConfig {
     pub min_entry_c: f64,
     /// Maximum contract entry price (cents) allowed for a new taker entry (e.g. 80.0c).
     pub max_entry_c: f64,
+    /// Optional IOC cross-tolerance (cents) added to limit price (e.g. 1.0c) when touch edge clears adverse_buffer_c.
+    pub slippage_c: f64,
 }
 
 impl Default for TakerConfig {
     fn default() -> Self {
-        Self { adverse_buffer_c: 0.75, max_qty: 50.0, max_inventory: 200.0, min_entry_c: 1.0, max_entry_c: 99.0 }
+        Self { adverse_buffer_c: 0.75, max_qty: 50.0, max_inventory: 200.0, min_entry_c: 1.0, max_entry_c: 99.0, slippage_c: 0.0 }
     }
 }
 
@@ -87,7 +89,8 @@ pub fn eval_taker_snipe_directed(
             let fee_c = pmus_taker_fee_cents(book.best_ask_c / 100.0, buy_qty, now_ns);
             let net_edge_c = gross_edge_c - fee_c;
             if net_edge_c >= cfg.adverse_buffer_c {
-                return Some(TakerOrderIntent { side: Side::BuyUp, limit_c: book.best_ask_c, qty: buy_qty, net_edge_c });
+                let limit_c = (book.best_ask_c + cfg.slippage_c.max(0.0)).min(99.0);
+                return Some(TakerOrderIntent { side: Side::BuyUp, limit_c, qty: buy_qty, net_edge_c });
             }
         }
     }
@@ -102,7 +105,8 @@ pub fn eval_taker_snipe_directed(
             let fee_c = pmus_taker_fee_cents(book.best_bid_c / 100.0, sell_qty, now_ns);
             let net_edge_c = gross_edge_c - fee_c;
             if net_edge_c >= cfg.adverse_buffer_c {
-                return Some(TakerOrderIntent { side: Side::SellUp, limit_c: book.best_bid_c, qty: sell_qty, net_edge_c });
+                let limit_c = (book.best_bid_c - cfg.slippage_c.max(0.0)).max(1.0);
+                return Some(TakerOrderIntent { side: Side::SellUp, limit_c, qty: sell_qty, net_edge_c });
             }
         }
     }

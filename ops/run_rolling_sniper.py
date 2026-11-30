@@ -216,8 +216,13 @@ def summarize_window_journal(
             for ex in resp["executions"]:
                 if not isinstance(ex, dict):
                     continue
-                cq = _num(ex.get("cumQuantity")) or 0.0
+                ord_obj = ex.get("order") if isinstance(ex.get("order"), dict) else {}
+                cq = _num(ex.get("cumQuantity")) or _num(ord_obj.get("cumQuantity")) or 0.0
                 max_cq = max(max_cq, cq)
+                o_ap = ord_obj.get("avgPx")
+                o_p = _num(o_ap.get("value") if isinstance(o_ap, dict) else o_ap)
+                if o_p and o_p > 0.0:
+                    avg_px = o_p
                 lq = _num(ex.get("lastShares")) or _num(ex.get("quantity")) or 0.0
                 px_obj = ex.get("lastPx")
                 p = _num(px_obj.get("value") if isinstance(px_obj, dict) else px_obj)
@@ -228,7 +233,7 @@ def summarize_window_journal(
                     if p and p > 0.0:
                         sum_pq += p * lq
             qty = max_cq if max_cq > 0.0 else sum_lq
-            if sum_lq > 0.0 and sum_pq > 0.0:
+            if avg_px is None and sum_lq > 0.0 and sum_pq > 0.0:
                 avg_px = sum_pq / sum_lq
             elif avg_px is None:
                 avg_px = last_p
@@ -337,6 +342,8 @@ def build_exec_command(
         f"{qty:g}",
         "--taker-adverse-buffer-c",
         f"{preset.adverse_buffer_c:g}",
+        "--taker-slippage-c",
+        "1.0",
         "--taker-exit-after-ms",
         str(preset.exit_after_ms),
         "--taker-cooldown-ms",
