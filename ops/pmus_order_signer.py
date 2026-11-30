@@ -104,7 +104,9 @@ def main(argv: list[str] | None = None) -> int:
         if not cdir:
             print("refused: CREDENTIALS_DIRECTORY not set and --credential omitted", file=sys.stderr)
             return 2
-        cred_path = Path(cdir) / "pmus-trading-key"
+        cred_path = Path(cdir) / "pmus-retail-trading-key"
+        if not cred_path.exists():
+            cred_path = Path(cdir) / "pmus-trading-key"
     access_key, key = load_credential(cred_path)
     serve(args.socket, access_key, key)
     return 0
