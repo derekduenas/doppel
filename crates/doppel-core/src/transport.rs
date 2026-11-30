@@ -40,6 +40,11 @@ fn dollars(c: f64) -> String {
     format!("{:.4}", (c / 100.0).clamp(0.0001, 0.9999))
 }
 
+fn pmus_dollars(c: f64) -> String {
+    let cents = c.round().clamp(1.0, 99.0);
+    format!("{:.2}", cents / 100.0)
+}
+
 fn rfc3339_utc(ns: i64) -> String {
     let secs = ns.div_euclid(1_000_000_000);
     let ms = ns.rem_euclid(1_000_000_000) / 1_000_000;
@@ -72,7 +77,7 @@ pub fn encode_wire_request(cmd: VenueWireCommand, ctx: &WireCtx, now_ns: i64) ->
                 "marketSlug": ctx.pmus_slug,
                 "intent": intent_s,
                 "type": "ORDER_TYPE_LIMIT",
-                "price": { "value": dollars(limit_c), "currency": "USD" },
+                "price": { "value": pmus_dollars(limit_c), "currency": "USD" },
                 "quantity": (qty * 100.0).floor() / 100.0,
             });
             match tif {
@@ -272,21 +277,23 @@ pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp:
     if !(qty.is_finite() && qty > 0.0) {
         return None;
     }
-    let fill_leg_c = avg_px_usd.map(|p| if p <= 1.0 { p * 100.0 } else { p }).unwrap_or(limit_c).clamp(0.01, 99.99);
+    let fill_up_c = avg_px_usd.map(|p| if p <= 1.0 { p * 100.0 } else { p }).unwrap_or(limit_c).clamp(0.01, 99.99);
+    // Per `docs.polymarket.us`, `avgPx` and `lastPx` are ALWAYS expressed on the YES (Up) side baseline.
     let (side, price_up_c) = match intent {
-        PmusIntent::BuyLong => (Side::BuyUp, fill_leg_c),
-        PmusIntent::SellLong => (Side::SellUp, fill_leg_c),
-        PmusIntent::BuyShort => (Side::SellUp, (100.0 - fill_leg_c).clamp(0.01, 99.99)),
-        PmusIntent::SellShort => (Side::BuyUp, (100.0 - fill_leg_c).clamp(0.01, 99.99)),
+        PmusIntent::BuyLong => (Side::BuyUp, fill_up_c),
+        PmusIntent::SellLong => (Side::SellUp, fill_up_c),
+        PmusIntent::BuyShort => (Side::SellUp, fill_up_c),
+        PmusIntent::SellShort => (Side::BuyUp, fill_up_c),
     };
     // PM US deducts the upfront billed fee (0.0695, cent-half-even rounded) from buyingPower; the 70% API
     // rebate is credited separately. Booking the upfront billed fee keeps cash reconciliation exact.
-    let p_leg = (fill_leg_c / 100.0).clamp(0.0, 1.0);
+    // Note `p * (1 - p)` is symmetric in YES vs NO price.
+    let p_up = (fill_up_c / 100.0).clamp(0.0, 1.0);
     let fee_usd = root
         .get("fee")
         .or_else(|| root.get("feeUsd"))
         .and_then(num)
-        .unwrap_or_else(|| round_cent_half_even(PMUS_BASE_TAKER_COEF * qty * p_leg * (1.0 - p_leg)));
+        .unwrap_or_else(|| round_cent_half_even(PMUS_BASE_TAKER_COEF * qty * p_up * (1.0 - p_up)));
     let _ = ts_ns;
     Some(MarketEvent::Fill { ts_ns, venue: Venue::Pmus, side, price_up_c, qty, fee_usd })
 }
@@ -318,7 +325,7 @@ mod tests {
         let r = encode_wire_request(cmd, &ctx(), 1_796_000_400_000_000_000).unwrap();
         assert_eq!((r.method, r.path.as_str()), ("POST", "/v1/orders"));
         assert_eq!(r.body["intent"], "ORDER_INTENT_BUY_SHORT");
-        assert_eq!(r.body["price"]["value"], "0.5200");
+        assert_eq!(r.body["price"]["value"], "0.52");
         assert_eq!(r.body["participateDontInitiate"], true);
         assert_eq!(r.body["goodTillTime"], "2026-11-30T01:00:20.000Z");
         assert!(r.body.get("clientOrderId").is_none());
@@ -383,7 +390,7 @@ mod tests {
         match parse_pmus_order_fill(PmusIntent::BuyShort, 46.0, 1, &short_resp).expect("short fill parsed") {
             MarketEvent::Fill { side, price_up_c, qty, .. } => {
                 assert_eq!(side, Side::SellUp);
-                assert!((price_up_c - 54.0).abs() < 1e-6);
+                assert!((price_up_c - 46.0).abs() < 1e-6);
                 assert!((qty - 10.0).abs() < 1e-6);
             }
             other => panic!("{other:?}"),

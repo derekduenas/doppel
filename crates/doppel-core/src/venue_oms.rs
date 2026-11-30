@@ -4,7 +4,8 @@
 //!   ticker of the market that closes at the same instant ([`WireCtx`]).
 //! - PM US orders are position-aware (audit H2, `docs.polymarket.us` create-order): Up is the YES leg.
 //!   Buying Up while short (holding No) first closes No (`SELL_SHORT`); selling Up while long closes Up
-//!   (`SELL_LONG`), and any remainder opens No (`BUY_SHORT`). No-side prices are 100 - Up price.
+//!   (`SELL_LONG`), and any remainder opens No (`BUY_SHORT`). Per `docs.polymarket.us`, `price.value` is
+//!   ALWAYS the YES (Up) side price even for `BUY_SHORT` and `SELL_SHORT`.
 //! - Neither venue offers a REST dead-man's switch, so every resting order is sent with a time-to-live
 //!   (`PostOnlyTtl`): if this process dies, its quotes expire on their own within `ttl_s`.
 //! - Every Kalshi order carries self-trade prevention; the core never rests a bid and an ask that cross
@@ -69,7 +70,7 @@ impl ClientOrderIdGen {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VenueWireCommand {
-    /// PM US: `limit_c` is the price of the contract the intent names (No price for `*_SHORT`).
+    /// PM US: `limit_c` is ALWAYS the YES (Up) contract price for all intents (including `*_SHORT`).
     PmusOrder {
         client_order_id: ClientOrderId,
         intent: PmusIntent,
@@ -142,18 +143,18 @@ impl WireBatch {
 
 /// PM US orders for "trade `qty` Up on `side` at Up price `up_c`", given Up inventory `inv`.
 /// Returns the closing part first and the opening part second (either may be absent).
+/// Per `docs.polymarket.us`, PM US `price.value` is ALWAYS the YES (Up) price for both long and short intents.
 pub fn pmus_orders(side: Side, up_c: f64, qty: f64, inv: f64) -> [Option<(PmusIntent, f64, f64)>; 2] {
-    let no_c = 100.0 - up_c;
     match side {
         Side::BuyUp => {
             let close = if inv < 0.0 { qty.min(-inv) } else { 0.0 };
             let open = qty - close;
-            [(close >= 0.01).then_some((PmusIntent::SellShort, no_c, close)), (open >= 0.01).then_some((PmusIntent::BuyLong, up_c, open))]
+            [(close >= 0.01).then_some((PmusIntent::SellShort, up_c, close)), (open >= 0.01).then_some((PmusIntent::BuyLong, up_c, open))]
         }
         Side::SellUp => {
             let close = if inv > 0.0 { qty.min(inv) } else { 0.0 };
             let open = qty - close;
-            [(close >= 0.01).then_some((PmusIntent::SellLong, up_c, close)), (open >= 0.01).then_some((PmusIntent::BuyShort, no_c, open))]
+            [(close >= 0.01).then_some((PmusIntent::SellLong, up_c, close)), (open >= 0.01).then_some((PmusIntent::BuyShort, up_c, open))]
         }
     }
 }
@@ -241,7 +242,7 @@ mod tests {
             matches!(got[0], VenueWireCommand::PmusOrder { intent: PmusIntent::SellLong, qty, limit_c, .. } if qty == 10.0 && limit_c == 48.0)
         );
         assert!(
-            matches!(got[1], VenueWireCommand::PmusOrder { intent: PmusIntent::BuyShort, qty, limit_c, .. } if qty == 15.0 && limit_c == 52.0)
+            matches!(got[1], VenueWireCommand::PmusOrder { intent: PmusIntent::BuyShort, qty, limit_c, .. } if qty == 15.0 && limit_c == 48.0)
         );
     }
 
