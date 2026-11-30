@@ -23,8 +23,9 @@ import math
 import re
 import time
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import orjson
 
@@ -33,7 +34,7 @@ from ..tape.universe import HORIZONS, pmus_slug
 from ..twin.tape import Book, Trade, ws_event
 
 NS = 1_000_000_000
-ET = timezone(timedelta(hours=-5))  # Kalshi tickers use US Eastern; EST from 2026-11-01 to 2027-03-14
+ET = ZoneInfo("America/New_York")  # Handles US Eastern EST/EDT DST transitions automatically
 KALSHI_RE = re.compile(r"^KXBTC15M-(\d{2})([A-Z]{3})(\d{2})(\d{2})(\d{2})-")
 MONTHS = {m: i for i, m in enumerate(("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1)}
 WS_STREAMS = {"5m": "pmus_ws_5m", "15m": "pmus_ws_15m"}

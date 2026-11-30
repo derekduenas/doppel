@@ -189,11 +189,21 @@ def test_foreign_host_header_is_refused(served):
     {"Content-Type": "text/plain", "X-Doppel-Desk": "kill"},             # form-style cross-site post
     {"Content-Type": "application/json"},                                 # no desk header
     {"Content-Type": "application/json", "X-Doppel-Desk": "kill", "Origin": "https://evil.example"},
+    {"Content-Type": "application/json", "X-Doppel-Desk": "kill", "Origin": "null"},
 ])
 def test_kill_refuses_cross_site_shapes(served, headers):
     _, port, tmp = served
     st, _, _ = _req(port, "POST", "/api/kill", b'{"scope":"all"}', headers)
     assert st == 403 and not (tmp / "control" / "ALL.KILL").exists()
+
+
+def test_kalshi_close_s_handles_est_and_edt_dst():
+    from doppel.desk.live_feed import kalshi_close_s
+
+    # Winter (EST = UTC-5): 2026-11-30 12:00 EST == 2026-11-30 17:00 UTC
+    assert kalshi_close_s("KXBTC15M-26NOV301200-00") == 1796058000
+    # Summer (EDT = UTC-4): 2027-07-15 12:00 EDT == 2027-07-15 16:00 UTC
+    assert kalshi_close_s("KXBTC15M-27JUL151200-00") == 1815667200
 
 
 def test_kill_writes_the_file_the_paper_units_watch(served):
