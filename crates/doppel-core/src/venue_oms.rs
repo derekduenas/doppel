@@ -1,8 +1,14 @@
-//! Live Venue OMS Wire Protocol & Dead-Man's Switch Adapter (PM US & Kalshi).
+//! Venue order adapter: [`CoreAction`] -> venue wire commands (PM US and Kalshi).
 //!
-//! Translates sub-microsecond [`CoreAction`] outputs from [`crate::runner::ExecutionCore`]
-//! into idempotent, venue-specific wire commands with strict `post_only` enforcement for
-//! 0%-fee maker legs and exchange-side cancel-on-disconnect heartbeat scheduling.
+//! - Each venue gets its own market id (audit P6): a PM US market slug and, for the pair, the Kalshi
+//!   ticker of the market that closes at the same instant ([`WireCtx`]).
+//! - PM US orders are position-aware (audit H2, `docs.polymarket.us` create-order): Up is the YES leg.
+//!   Buying Up while short (holding No) first closes No (`SELL_SHORT`); selling Up while long closes Up
+//!   (`SELL_LONG`), and any remainder opens No (`BUY_SHORT`). No-side prices are 100 - Up price.
+//! - Neither venue offers a REST dead-man's switch, so every resting order is sent with a time-to-live
+//!   (`PostOnlyTtl`): if this process dies, its quotes expire on their own within `ttl_s`.
+//! - Every Kalshi order carries self-trade prevention; the core never rests a bid and an ask that cross
+//!   because a changed quote is a cancel-and-replace (audit M10).
 
 use crate::engines::Side;
 use crate::runner::CoreAction;
@@ -15,13 +21,22 @@ pub enum Venue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeInForce {
-    /// Immediate-Or-Cancel (Engine B taker snipes & Engine C Kalshi hedge leg).
     Ioc,
-    /// Good-Til-Cancelled with `post_only = true` (0%-fee Engine A & Engine C PM US maker legs).
-    PostOnlyGtc,
+    /// Post-only, expiring `ttl_s` seconds after it is sent.
+    PostOnlyTtl {
+        ttl_s: u32,
+    },
 }
 
-/// Deterministic, zero-collision idempotent client order ID (`u64` session + `u64` monotonic seq).
+/// PM US order intent (YES = Up).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmusIntent {
+    BuyLong,
+    SellLong,
+    BuyShort,
+    SellShort,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientOrderId {
     pub session_id: u64,
@@ -29,7 +44,6 @@ pub struct ClientOrderId {
 }
 
 impl ClientOrderId {
-    /// Format as compact ASCII string `"dpl-<16-hex>-<seq>"` for exchange `client_order_id`.
     pub fn to_wire_string(&self) -> String {
         format!("dpl-{:016x}-{}", self.session_id, self.seq)
     }
@@ -46,7 +60,6 @@ impl ClientOrderIdGen {
         Self { session_id, next_seq: 1 }
     }
 
-    #[inline]
     pub fn next_id(&mut self) -> ClientOrderId {
         let id = ClientOrderId { session_id: self.session_id, seq: self.next_seq };
         self.next_seq = self.next_seq.saturating_add(1);
@@ -56,42 +69,64 @@ impl ClientOrderIdGen {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VenueWireCommand {
-    PlaceOrder { venue: Venue, client_order_id: ClientOrderId, side: Side, limit_c: f64, qty: f64, tif: TimeInForce, post_only: bool },
-    CancelAll { venue: Venue, reason: &'static str },
-    DeadMansSwitchHeartbeat { venue: Venue, ttl_ms: u64 },
+    /// PM US: `limit_c` is the price of the contract the intent names (No price for `*_SHORT`).
+    PmusOrder {
+        client_order_id: ClientOrderId,
+        intent: PmusIntent,
+        limit_c: f64,
+        qty: f64,
+        tif: TimeInForce,
+    },
+    /// Kalshi: YES leg; `buy` = bid for YES, else ask (sell YES = buy NO). `limit_c` is the YES price.
+    KalshiOrder {
+        client_order_id: ClientOrderId,
+        buy: bool,
+        limit_c: f64,
+        qty: f64,
+        tif: TimeInForce,
+    },
+    CancelAll {
+        venue: Venue,
+    },
 }
 
-/// Fixed-capacity stack batch of wire commands (max 4 per tick — zero heap allocation).
+/// What the adapter needs to know besides the action.
+#[derive(Clone, Debug)]
+pub struct WireCtx {
+    pub pmus_slug: String,
+    pub kalshi_ticker: Option<String>,
+    /// Filled PM US Up inventory before this action (negative = holding No).
+    pub inv_up: f64,
+    pub quote_ttl_s: u32,
+}
+
+pub const MAX_BATCH: usize = 8;
+
 #[derive(Clone, Copy, Debug)]
 pub struct WireBatch {
-    items: [Option<VenueWireCommand>; 4],
+    items: [Option<VenueWireCommand>; MAX_BATCH],
     len: usize,
 }
 
 impl WireBatch {
     pub const fn empty() -> Self {
-        Self { items: [None; 4], len: 0 }
+        Self { items: [None; MAX_BATCH], len: 0 }
     }
 
-    #[inline]
     pub fn push(&mut self, cmd: VenueWireCommand) {
-        if self.len < 4 {
-            self.items[self.len] = Some(cmd);
-            self.len += 1;
-        }
+        assert!(self.len < MAX_BATCH, "wire batch overflow");
+        self.items[self.len] = Some(cmd);
+        self.len += 1;
     }
 
-    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    #[inline]
     pub fn get(&self, idx: usize) -> Option<VenueWireCommand> {
         if idx < self.len {
             self.items[idx]
@@ -99,212 +134,141 @@ impl WireBatch {
             None
         }
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = VenueWireCommand> + '_ {
+        self.items[..self.len].iter().flatten().copied()
+    }
 }
 
-/// Translate a [`CoreAction`] into zero-allocation venue wire commands.
-#[inline]
-pub fn translate_action(action: CoreAction, id_gen: &mut ClientOrderIdGen) -> WireBatch {
-    let mut batch = WireBatch::empty();
+/// PM US orders for "trade `qty` Up on `side` at Up price `up_c`", given Up inventory `inv`.
+/// Returns the closing part first and the opening part second (either may be absent).
+pub fn pmus_orders(side: Side, up_c: f64, qty: f64, inv: f64) -> [Option<(PmusIntent, f64, f64)>; 2] {
+    let no_c = 100.0 - up_c;
+    match side {
+        Side::BuyUp => {
+            let close = if inv < 0.0 { qty.min(-inv) } else { 0.0 };
+            let open = qty - close;
+            [(close >= 0.01).then_some((PmusIntent::SellShort, no_c, close)), (open >= 0.01).then_some((PmusIntent::BuyLong, up_c, open))]
+        }
+        Side::SellUp => {
+            let close = if inv > 0.0 { qty.min(inv) } else { 0.0 };
+            let open = qty - close;
+            [(close >= 0.01).then_some((PmusIntent::SellLong, up_c, close)), (open >= 0.01).then_some((PmusIntent::BuyShort, no_c, open))]
+        }
+    }
+}
+
+fn push_pmus(batch: &mut WireBatch, ids: &mut ClientOrderIdGen, side: Side, up_c: f64, qty: f64, inv: f64, tif: TimeInForce) {
+    for (intent, limit_c, q) in pmus_orders(side, up_c, qty, inv).into_iter().flatten() {
+        batch.push(VenueWireCommand::PmusOrder { client_order_id: ids.next_id(), intent, limit_c, qty: q, tif });
+    }
+}
+
+/// Translate one core action into wire commands.
+pub fn translate_action(action: CoreAction, ids: &mut ClientOrderIdGen, ctx: &WireCtx) -> WireBatch {
+    let mut b = WireBatch::empty();
+    let rest = TimeInForce::PostOnlyTtl { ttl_s: ctx.quote_ttl_s };
     match action {
         CoreAction::None => {}
-        CoreAction::CancelAll { reason } => {
-            batch.push(VenueWireCommand::CancelAll { venue: Venue::Pmus, reason });
-        }
+        CoreAction::CancelAll { .. } => b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus }),
         CoreAction::EmergencyKill { .. } => {
-            batch.push(VenueWireCommand::CancelAll { venue: Venue::Pmus, reason: "riskd_emergency_kill" });
-            batch.push(VenueWireCommand::CancelAll { venue: Venue::Kalshi, reason: "riskd_emergency_kill" });
+            b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus });
+            if ctx.kalshi_ticker.is_some() {
+                b.push(VenueWireCommand::CancelAll { venue: Venue::Kalshi });
+            }
         }
-        CoreAction::PlaceTaker(intent) | CoreAction::PlaceRatchetLock(intent) => {
-            batch.push(VenueWireCommand::PlaceOrder {
-                venue: Venue::Pmus,
-                client_order_id: id_gen.next_id(),
-                side: intent.side,
-                limit_c: intent.limit_c,
-                qty: intent.qty,
-                tif: TimeInForce::Ioc,
-                post_only: false,
-            });
+        CoreAction::PlaceTaker(t) | CoreAction::PlaceRatchetLock(t) | CoreAction::FlattenPmus(t) => {
+            push_pmus(&mut b, ids, t.side, t.limit_c, t.qty, ctx.inv_up, TimeInForce::Ioc);
         }
         CoreAction::PlaceSweepReload(sr) => {
-            // 1. Cancel opposite resting side to eliminate adverse pickoff.
-            batch.push(VenueWireCommand::CancelAll { venue: Venue::Pmus, reason: "predatory_sweep_cancel_opposite" });
-            // 2. Fire IOC taker sweep.
-            batch.push(VenueWireCommand::PlaceOrder {
-                venue: Venue::Pmus,
-                client_order_id: id_gen.next_id(),
-                side: sr.sweep.side,
-                limit_c: sr.sweep.limit_c,
-                qty: sr.sweep.qty,
-                tif: TimeInForce::Ioc,
-                post_only: false,
-            });
-            // 3. Reload 1-sided 0%-fee post-only maker quote behind sweep if inventory room allows.
+            b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus });
+            push_pmus(&mut b, ids, sr.sweep.side, sr.sweep.limit_c, sr.sweep.qty, ctx.inv_up, TimeInForce::Ioc);
             if sr.reload_qty >= 1.0 {
-                batch.push(VenueWireCommand::PlaceOrder {
-                    venue: Venue::Pmus,
-                    client_order_id: id_gen.next_id(),
-                    side: sr.reload_side,
-                    limit_c: sr.reload_limit_c,
-                    qty: sr.reload_qty,
-                    tif: TimeInForce::PostOnlyGtc,
-                    post_only: true,
-                });
+                let after = ctx.inv_up + if sr.sweep.side == Side::BuyUp { sr.sweep.qty } else { -sr.sweep.qty };
+                push_pmus(&mut b, ids, sr.reload_side, sr.reload_limit_c, sr.reload_qty, after, rest);
             }
         }
-        CoreAction::PlaceMaker(quote) => {
-            if let Some(bid_c) = quote.bid_c {
-                batch.push(VenueWireCommand::PlaceOrder {
-                    venue: Venue::Pmus,
-                    client_order_id: id_gen.next_id(),
-                    side: Side::BuyUp,
-                    limit_c: bid_c,
-                    qty: quote.bid_size,
-                    tif: TimeInForce::PostOnlyGtc,
-                    post_only: true,
-                });
+        CoreAction::PlaceMaker { quote, replace } => {
+            if replace {
+                b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus });
             }
-            if let Some(ask_c) = quote.ask_c {
-                batch.push(VenueWireCommand::PlaceOrder {
-                    venue: Venue::Pmus,
-                    client_order_id: id_gen.next_id(),
-                    side: Side::SellUp,
-                    limit_c: ask_c,
-                    qty: quote.ask_size,
-                    tif: TimeInForce::PostOnlyGtc,
-                    post_only: true,
-                });
+            if let Some(px) = quote.bid_c {
+                push_pmus(&mut b, ids, Side::BuyUp, px, quote.bid_size, ctx.inv_up, rest);
+            }
+            if let Some(px) = quote.ask_c {
+                push_pmus(&mut b, ids, Side::SellUp, px, quote.ask_size, ctx.inv_up, rest);
             }
         }
-        CoreAction::PlaceS6Arb(arb) => {
-            // Rest 0%-fee post-only maker leg on lagging PM US; Kalshi hedge fires upon PM US fill receipt.
-            batch.push(VenueWireCommand::PlaceOrder {
-                venue: Venue::Pmus,
-                client_order_id: id_gen.next_id(),
-                side: arb.pmus_maker_side,
-                limit_c: arb.pmus_limit_c,
-                qty: arb.qty,
-                tif: TimeInForce::PostOnlyGtc,
-                post_only: true,
-            });
+        CoreAction::PlacePairLeg(arb) => {
+            push_pmus(&mut b, ids, arb.pmus_maker_side, arb.pmus_limit_c, arb.qty, ctx.inv_up, rest);
         }
-        CoreAction::PlaceS6KalshiHedge { pmus_filled_side, kalshi_hedge_ask_c, qty } => {
-            batch.push(build_s6_kalshi_hedge(pmus_filled_side, kalshi_hedge_ask_c, qty, id_gen));
+        CoreAction::PlacePairHedge { pmus_filled_side, limit_c, qty } => {
+            // PM US bought Up -> buy Down on Kalshi at `limit_c` = sell YES at 100 - limit_c, and vice versa.
+            let (buy, yes_c) = match pmus_filled_side {
+                Side::BuyUp => (false, 100.0 - limit_c),
+                Side::SellUp => (true, limit_c),
+            };
+            if ctx.kalshi_ticker.is_some() {
+                b.push(VenueWireCommand::KalshiOrder { client_order_id: ids.next_id(), buy, limit_c: yes_c, qty, tif: TimeInForce::Ioc });
+            }
         }
     }
-    batch
-}
-
-/// Build the immediate Kalshi WS IOC hedge leg upon receiving a PM US fill for an S6 arb.
-#[inline]
-pub fn build_s6_kalshi_hedge(
-    pmus_filled_side: Side,
-    kalshi_hedge_ask_c: f64,
-    filled_qty: f64,
-    id_gen: &mut ClientOrderIdGen,
-) -> VenueWireCommand {
-    // Opposite leg on Kalshi locks the $1.00 binary payout.
-    let hedge_side = match pmus_filled_side {
-        Side::BuyUp => Side::SellUp,
-        Side::SellUp => Side::BuyUp,
-    };
-    VenueWireCommand::PlaceOrder {
-        venue: Venue::Kalshi,
-        client_order_id: id_gen.next_id(),
-        side: hedge_side,
-        limit_c: kalshi_hedge_ask_c,
-        qty: filled_qty,
-        tif: TimeInForce::Ioc,
-        post_only: false,
-    }
-}
-
-/// Exchange-side Cancel-on-Disconnect (Dead-Man's Switch) heartbeat scheduler.
-#[derive(Clone, Copy, Debug)]
-pub struct DeadMansSwitch {
-    pub interval_ns: i64,
-    pub ttl_ms: u64,
-    last_sent_ns: i64,
-}
-
-impl DeadMansSwitch {
-    pub fn new(interval_ns: i64, ttl_ms: u64, start_ns: i64) -> Self {
-        Self { interval_ns, ttl_ms, last_sent_ns: start_ns }
-    }
-
-    #[inline]
-    pub fn poll(&mut self, now_ns: i64, venue: Venue) -> Option<VenueWireCommand> {
-        if now_ns - self.last_sent_ns >= self.interval_ns {
-            self.last_sent_ns = now_ns;
-            Some(VenueWireCommand::DeadMansSwitchHeartbeat { venue, ttl_ms: self.ttl_ms })
-        } else {
-            None
-        }
-    }
+    b
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::{MakerQuoteIntent, S6ArbIntent};
+    use crate::engines::{MakerQuoteIntent, TakerOrderIntent};
     use crate::oms::RiskLatch;
 
+    fn ctx(inv: f64) -> WireCtx {
+        WireCtx {
+            pmus_slug: "btc-updown-15m-x".into(),
+            kalshi_ticker: Some("KXBTC15M-26NOV292015-15".into()),
+            inv_up: inv,
+            quote_ttl_s: 20,
+        }
+    }
+
     #[test]
-    fn maker_and_s6_legs_strictly_enforce_post_only_and_kill_cancels_both_venues() {
-        let mut gen = ClientOrderIdGen::new(0xdeadbeef);
-        let maker_batch = translate_action(
-            CoreAction::PlaceMaker(MakerQuoteIntent {
-                bid_c: Some(48.0),
-                ask_c: Some(52.0),
-                bid_size: 25.0,
-                ask_size: 25.0,
-                lr_score_bid: 20.0,
-                lr_score_ask: 20.0,
-            }),
-            &mut gen,
+    fn selling_up_without_a_long_buys_no() {
+        let mut ids = ClientOrderIdGen::new(1);
+        let t = TakerOrderIntent { side: Side::SellUp, limit_c: 48.0, qty: 25.0, net_edge_c: 1.0 };
+        let b = translate_action(CoreAction::PlaceTaker(t), &mut ids, &ctx(10.0));
+        let got: Vec<_> = b.iter().collect();
+        assert!(
+            matches!(got[0], VenueWireCommand::PmusOrder { intent: PmusIntent::SellLong, qty, limit_c, .. } if qty == 10.0 && limit_c == 48.0)
         );
-        assert_eq!(maker_batch.len(), 2);
-        for i in 0..2 {
-            match maker_batch.get(i).unwrap() {
-                VenueWireCommand::PlaceOrder { venue, tif, post_only, client_order_id, .. } => {
-                    assert_eq!(venue, Venue::Pmus);
-                    assert_eq!(tif, TimeInForce::PostOnlyGtc);
-                    assert!(post_only);
-                    assert!(client_order_id.to_wire_string().starts_with("dpl-00000000deadbeef-"));
-                }
-                other => panic!("unexpected cmd: {other:?}"),
-            }
-        }
-
-        let s6_batch = translate_action(
-            CoreAction::PlaceS6Arb(S6ArbIntent {
-                pmus_maker_side: Side::BuyUp,
-                pmus_limit_c: 48.0,
-                kalshi_hedge_ask_c: 48.0,
-                qty: 25.0,
-                locked_profit_c: 2.2,
-            }),
-            &mut gen,
+        assert!(
+            matches!(got[1], VenueWireCommand::PmusOrder { intent: PmusIntent::BuyShort, qty, limit_c, .. } if qty == 15.0 && limit_c == 52.0)
         );
-        assert_eq!(s6_batch.len(), 1);
-        let hedge = build_s6_kalshi_hedge(Side::BuyUp, 48.0, 25.0, &mut gen);
-        match hedge {
-            VenueWireCommand::PlaceOrder { venue, side, tif, post_only, .. } => {
-                assert_eq!(venue, Venue::Kalshi);
-                assert_eq!(side, Side::SellUp);
-                assert_eq!(tif, TimeInForce::Ioc);
-                assert!(!post_only);
-            }
-            other => panic!("unexpected hedge: {other:?}"),
-        }
+    }
 
-        let kill_batch = translate_action(CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }, &mut gen);
-        assert_eq!(kill_batch.len(), 2);
+    #[test]
+    fn replace_cancels_first_and_quotes_expire() {
+        let mut ids = ClientOrderIdGen::new(1);
+        let q =
+            MakerQuoteIntent { bid_c: Some(48.0), ask_c: Some(52.0), bid_size: 25.0, ask_size: 25.0, lr_score_bid: 0.0, lr_score_ask: 0.0 };
+        let b = translate_action(CoreAction::PlaceMaker { quote: q, replace: true }, &mut ids, &ctx(0.0));
+        let got: Vec<_> = b.iter().collect();
+        assert_eq!(got[0], VenueWireCommand::CancelAll { venue: Venue::Pmus });
+        assert_eq!(got.len(), 3);
+        assert!(got[1..].iter().all(|c| matches!(c, VenueWireCommand::PmusOrder { tif: TimeInForce::PostOnlyTtl { ttl_s: 20 }, .. })));
+    }
 
-        let mut dms = DeadMansSwitch::new(2_000_000_000, 5_000, 0);
-        assert!(dms.poll(1_000_000_000, Venue::Pmus).is_none());
-        assert_eq!(
-            dms.poll(2_000_000_000, Venue::Pmus),
-            Some(VenueWireCommand::DeadMansSwitchHeartbeat { venue: Venue::Pmus, ttl_ms: 5_000 })
-        );
+    #[test]
+    fn hedge_after_buying_up_sells_yes_on_kalshi() {
+        let mut ids = ClientOrderIdGen::new(1);
+        let b =
+            translate_action(CoreAction::PlacePairHedge { pmus_filled_side: Side::BuyUp, limit_c: 51.0, qty: 25.0 }, &mut ids, &ctx(25.0));
+        assert!(matches!(b.get(0), Some(VenueWireCommand::KalshiOrder { buy: false, limit_c, .. }) if limit_c == 49.0));
+    }
+
+    #[test]
+    fn kill_cancels_both_venues() {
+        let mut ids = ClientOrderIdGen::new(1);
+        let b = translate_action(CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }, &mut ids, &ctx(0.0));
+        assert_eq!(b.len(), 2);
     }
 }

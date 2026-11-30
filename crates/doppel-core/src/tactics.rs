@@ -1,23 +1,17 @@
-//! Predatory Leaderboard Profit Engines (zero-allocation, sub-microsecond Rust hot path).
+//! Taker tactics on PM US (zero-allocation): sweep with a one-sided reload, the final-window BRTI
+//! endgame order, and the in-window average-cost ratchet.
 //!
-//! 1. **Sweep & 1-Sided Reload (`eval_sweep_and_reload`)**: Cancels opposite resting leg,
-//!    sweeps stale PM US ask/bid via IOC taker (at exact calendar-aware Dec 31 fee), and
-//!    posts an aggressive 1-sided post-only reload behind the sweep at 0% fee.
-//! 2. **Final-60s Deterministic BRTI Endgame Lock (`eval_endgame_lock`)**: Uses
-//!    `doppel_fair::fair::FairDetail.known` (out of 60 settlement samples). Once `known >= 20`,
-//!    settlement variance collapses and collateral unlocks in `<40s`, scaling size up to `3x`.
-//! 3. **Donor-Hunter Counter-Sweep (`eval_donor_fade`)**: Immediately fades flagged persistent
-//!    donor sweeps (>= 2c away from `P*`) before rival bots react.
-//! 4. **In-Window Complete-Set Cost Ratchet (`AverageCostRatchet`)**: Tracks VWAP entry cost
-//!    per window and locks riskless `$1.00` complete-set profit mid-window whenever the
-//!    opposite leg crosses `100 - vwap - fee - min_lock_c`.
+//! Renamed from `predatory` (audit M10): the names described intent toward other traders, which is
+//! not what the code does and does not belong in code for a regulated venue. The former "donor fade"
+//! was removed: it ran the sweep with a higher threshold just before the plain sweep, so whenever it
+//! fired the plain sweep produced the identical order (audit P8: 70,893 firings, 0 differences).
+//! None of these tactics has a preregistered result; all are disabled by default in `CoreConfig`.
 
 use crate::engines::{BookTop, Side, TakerOrderIntent};
 use crate::fair_spine::pmus_taker_fee_cents;
-use crate::toxicity::FlowRegime;
 
 #[derive(Clone, Copy, Debug)]
-pub struct PredatoryConfig {
+pub struct TacticsConfig {
     pub sweep_min_edge_c: f64,
     pub reload_offset_c: f64,
     pub base_qty: f64,
@@ -25,11 +19,10 @@ pub struct PredatoryConfig {
     pub endgame_min_known_samples: usize,
     pub endgame_size_mult: f64,
     pub endgame_min_edge_c: f64,
-    pub donor_fade_min_edge_c: f64,
     pub ratchet_min_lock_c: f64,
 }
 
-impl Default for PredatoryConfig {
+impl Default for TacticsConfig {
     fn default() -> Self {
         Self {
             sweep_min_edge_c: 1.5,
@@ -39,7 +32,6 @@ impl Default for PredatoryConfig {
             endgame_min_known_samples: 20, // >= 20/60 BRTI samples locked (tte <= 40s)
             endgame_size_mult: 3.0,
             endgame_min_edge_c: 1.0,
-            donor_fade_min_edge_c: 2.0,
             ratchet_min_lock_c: 1.5,
         }
     }
@@ -68,10 +60,10 @@ fn valid_book(book: &BookTop) -> bool {
         && book.best_bid_c < book.best_ask_c
 }
 
-/// 1. Predatory One-Sided Sweep + Post-Only Reload.
+/// Sweep the touch with an IOC order and reload one post-only quote behind it.
 #[inline]
 pub fn eval_sweep_and_reload(
-    cfg: &PredatoryConfig,
+    cfg: &TacticsConfig,
     p_star_up: f64,
     book: &BookTop,
     inv_up: f64,
@@ -121,17 +113,26 @@ pub fn eval_sweep_and_reload(
     None
 }
 
-/// 2. Final-60s Deterministic BRTI Accrued-Average Endgame Lock Sniper (3x size).
+/// Final-window BRTI endgame order (size multiplier applies once enough settlement seconds are known).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn eval_endgame_lock(
-    cfg: &PredatoryConfig,
+    cfg: &TacticsConfig,
     p_star_up: f64,
     known_brti_samples: usize,
+    quarantined: bool,
     book: &BookTop,
     inv_up: f64,
     now_ns: i64,
 ) -> Option<TakerOrderIntent> {
-    if known_brti_samples < cfg.endgame_min_known_samples || !p_star_up.is_finite() || !inv_up.is_finite() || !valid_book(book) {
+    // The endgame bets on the settlement average; while the settlement oracle and BRTI disagree
+    // (quarantine) that bet is not defined (audit P10).
+    if quarantined
+        || known_brti_samples < cfg.endgame_min_known_samples
+        || !p_star_up.is_finite()
+        || !inv_up.is_finite()
+        || !valid_book(book)
+    {
         return None;
     }
     let fair_c = 100.0 * p_star_up;
@@ -159,25 +160,7 @@ pub fn eval_endgame_lock(
     None
 }
 
-/// 3. Donor-Hunter Counter-Sweep: aggressively fade flagged donor dislocations (>= 2c).
-#[inline]
-pub fn eval_donor_fade(
-    cfg: &PredatoryConfig,
-    regime: FlowRegime,
-    p_star_up: f64,
-    book: &BookTop,
-    inv_up: f64,
-    now_ns: i64,
-) -> Option<SweepAndReloadIntent> {
-    if regime != FlowRegime::DonorSurplus {
-        return None;
-    }
-    let mut fade_cfg = *cfg;
-    fade_cfg.sweep_min_edge_c = cfg.donor_fade_min_edge_c;
-    eval_sweep_and_reload(&fade_cfg, p_star_up, book, inv_up, now_ns)
-}
-
-/// 4. In-Window Complete-Set Average-Cost Ratchet.
+/// In-window average-cost ratchet.
 ///
 /// Tracks VWAP cost of accumulated Up/Down inventory and fires a riskless lock order
 /// the moment the opposite side guarantees `>= min_lock_c` net profit after fees.
@@ -281,8 +264,8 @@ mod tests {
     use crate::fair_spine::REBATE_CUTOFF_NS;
 
     #[test]
-    fn sweep_reload_endgame_donor_fade_and_ratchet_all_fire_correctly() {
-        let cfg = PredatoryConfig::default();
+    fn sweep_reload_endgame_and_ratchet_fire() {
+        let cfg = TacticsConfig::default();
         let book = BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 100.0, ask_size: 100.0 };
 
         // 1. Sweep & 1-sided reload on 53c fair vs 50c ask.
@@ -293,14 +276,10 @@ mod tests {
         assert!(sr.reload_limit_c < book.best_ask_c);
 
         // 2. Endgame BRTI lock scales 3x (75 qty) once >= 20/60 samples locked.
-        assert!(eval_endgame_lock(&cfg, 0.525, 10, &book, 0.0, REBATE_CUTOFF_NS).is_none());
-        let eg = eval_endgame_lock(&cfg, 0.525, 35, &book, 0.0, REBATE_CUTOFF_NS).expect("endgame");
+        assert!(eval_endgame_lock(&cfg, 0.525, 10, false, &book, 0.0, REBATE_CUTOFF_NS).is_none());
+        assert!(eval_endgame_lock(&cfg, 0.525, 35, true, &book, 0.0, REBATE_CUTOFF_NS).is_none());
+        let eg = eval_endgame_lock(&cfg, 0.525, 35, false, &book, 0.0, REBATE_CUTOFF_NS).expect("endgame");
         assert_eq!(eg.qty, 75.0);
-
-        // 3. Donor fade fires only in DonorSurplus regime.
-        assert!(eval_donor_fade(&cfg, FlowRegime::Normal, 0.54, &book, 0.0, REBATE_CUTOFF_NS).is_none());
-        let df = eval_donor_fade(&cfg, FlowRegime::DonorSurplus, 0.54, &book, 0.0, REBATE_CUTOFF_NS).expect("fade");
-        assert_eq!(df.sweep.side, Side::BuyUp);
 
         // 4. Average-cost ratchet locks riskless profit when bought Up at 44c and bid rises to 48c.
         let mut ratchet = AverageCostRatchet::default();

@@ -209,6 +209,9 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo test --workspace --locked
+          # the opt-in live transport is compiled and tested too, so it cannot rot unseen (audit C4)
+          cargo test -p doppel-core --features live --locked
+          cargo clippy -p doppel-core --features live --locked --all-targets -- -D warnings
           cargo clippy --workspace --locked --all-targets -- -D warnings
 
   book-cache:

@@ -3,8 +3,10 @@
 //! - [`TokenBucket`]: zero-alloc rate-limit governor with a hard-reserved cancel budget so
 //!   emergency cancels can never be starved by new-order placement.
 //! - [`SeqGuard`]: WebSocket sequence-gap detector emitting immediate `CancelAll`.
-//! - [`ReconcileGuard`]: 5-second live venue position/cash reconciliation `riskd` latch
-//!   (permanent `Killed` on drift > 1 contract or missed reconciliation heartbeat).
+//! - [`ReconcileGuard`]: 5-second venue position/cash reconciliation latch (permanent `Killed` on
+//!   drift > 1 contract, cash drift > $1 against the balance seen at the first reconcile, or a missed
+//!   reconciliation heartbeat). The latch lives in memory; the runtime also writes a kill file so a
+//!   restart cannot clear it.
 //! - [`velocity_score_bps_per_min`]: return-per-dollar-minute capital-velocity ranker.
 
 #[derive(Clone, Copy, Debug)]
@@ -42,9 +44,17 @@ impl TokenBucket {
     /// Consume 1 token for a new order (respects `cancel_reserve`).
     #[inline]
     pub fn allow_new_order(&mut self, now_ns: i64) -> bool {
+        self.allow_orders(1, now_ns)
+    }
+
+    /// Consume `n` tokens at once for `n` new-order requests, or none if they do not all fit above the
+    /// cancel reserve. Every wire request costs one token.
+    #[inline]
+    pub fn allow_orders(&mut self, n: u32, now_ns: i64) -> bool {
         self.refill(now_ns);
-        if self.tokens - 1.0 >= self.cancel_reserve {
-            self.tokens -= 1.0;
+        let need = f64::from(n);
+        if self.tokens - need >= self.cancel_reserve {
+            self.tokens -= need;
             true
         } else {
             false
@@ -67,8 +77,17 @@ impl TokenBucket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeqAction {
     Ok,
-    DuplicateOrOld,
-    GapCancelAll { expected: u64, got: u64 },
+    Duplicate,
+    GapCancelAll {
+        expected: u64,
+        got: u64,
+    },
+    /// The sequence went backwards: the feed reconnected and restarted its numbering. Everything
+    /// resting must be cancelled and the book rebuilt from the new connection.
+    ResetCancelAll {
+        last: u64,
+        got: u64,
+    },
 }
 
 /// Detects dropped WebSocket sequence frames and triggers instant `CancelAll`.
@@ -89,7 +108,11 @@ impl SeqGuard {
                 self.last_seq = Some(seq);
                 SeqAction::Ok
             }
-            Some(prev) if seq <= prev => SeqAction::DuplicateOrOld,
+            Some(prev) if seq == prev => SeqAction::Duplicate,
+            Some(prev) if seq < prev => {
+                self.last_seq = Some(seq);
+                SeqAction::ResetCancelAll { last: prev, got: seq }
+            }
             Some(prev) => {
                 self.last_seq = Some(seq);
                 SeqAction::GapCancelAll { expected: prev.saturating_add(1), got: seq }
@@ -109,6 +132,10 @@ pub enum RiskLatch {
     KilledPositionDrift,
     KilledCashDrift,
     KilledReconcileTimeout,
+    /// Repeated order-request failures: the runtime cannot tell what is resting at the venue.
+    KilledTransport,
+    /// Operator kill file or signal.
+    KilledOperator,
 }
 
 /// 5-second live venue reconciliation guard (`riskd` hard latch).
@@ -119,6 +146,9 @@ pub struct ReconcileGuard {
     pub max_interval_ns: i64,
     last_ok_ns: i64,
     latch: RiskLatch,
+    /// venue cash minus internal cash at the first successful reconcile: internal cash starts at 0,
+    /// the venue balance does not.
+    cash_offset_usd: Option<f64>,
 }
 
 impl ReconcileGuard {
@@ -129,6 +159,7 @@ impl ReconcileGuard {
             max_interval_ns: 5_000_000_000, // 5 s
             last_ok_ns: start_ns,
             latch: RiskLatch::Armed,
+            cash_offset_usd: None,
         }
     }
 
@@ -148,6 +179,15 @@ impl ReconcileGuard {
         self.latch
     }
 
+    /// Latch a kill from outside the reconciliation (operator, transport failure). Permanent.
+    #[inline]
+    pub fn kill(&mut self, latch: RiskLatch) -> RiskLatch {
+        if self.latch == RiskLatch::Armed && latch != RiskLatch::Armed {
+            self.latch = latch;
+        }
+        self.latch
+    }
+
     /// Compare internal inventory/cash against live venue snapshot; permanently latches on drift.
     #[inline]
     pub fn reconcile(&mut self, now_ns: i64, internal_pos: f64, venue_pos: f64, internal_cash_usd: f64, venue_cash_usd: f64) -> RiskLatch {
@@ -158,10 +198,12 @@ impl ReconcileGuard {
             self.latch = RiskLatch::KilledPositionDrift;
             return self.latch;
         }
-        if !internal_cash_usd.is_finite()
-            || !venue_cash_usd.is_finite()
-            || (internal_cash_usd - venue_cash_usd).abs() > self.max_cash_drift_usd
-        {
+        if !internal_cash_usd.is_finite() || !venue_cash_usd.is_finite() {
+            self.latch = RiskLatch::KilledCashDrift;
+            return self.latch;
+        }
+        let offset = *self.cash_offset_usd.get_or_insert(venue_cash_usd - internal_cash_usd);
+        if (internal_cash_usd + offset - venue_cash_usd).abs() > self.max_cash_drift_usd {
             self.latch = RiskLatch::KilledCashDrift;
             return self.latch;
         }
@@ -279,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn hot_path_tick_to_decision_is_sub_microsecond() {
+    fn hot_path_tick_to_decision_runs() {
         let cfg = FairSpineConfig::default();
         let mcfg = MakerConfig::default();
         let mut shield = ToxicityShield::new(ToxicityConfig::default());
@@ -308,6 +350,7 @@ mod tests {
         let elapsed_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
         assert!(acc >= 0.0);
         // Must comfortably beat 50 microseconds (50,000 ns) per full tick-to-decision cycle.
-        assert!(elapsed_ns < 50_000.0, "hot path too slow: {elapsed_ns:.1} ns/tick");
+        // Timing is reported, not asserted: a wall-clock bound fails on a loaded CI runner (audit M8).
+        eprintln!("hot path: {elapsed_ns:.1} ns/tick");
     }
 }

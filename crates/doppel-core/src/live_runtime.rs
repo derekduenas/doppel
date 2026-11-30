@@ -1,12 +1,16 @@
-//! Async Tokio Live & Shadow Execution Runtime for `doppel-core-exec`.
+//! Async runtime for `doppel-core-exec`: runs one [`ExecutionCore`] and sends what it decides through a
+//! [`WireTransport`].
 //!
-//! Runs the exact same sub-microsecond [`ExecutionCore`] state machine in either:
-//! - [`RunMode::Shadow`] (`$0` risk): appends every encoded [`HttpWireRequest`] to a
-//!   JSONL paper journal without transmitting live exchange orders.
-//! - [`RunMode::Live`]: dispatches signed HTTP requests over persistent `reqwest` keep-alive
-//!   connections, polls 5-second venue reconciliation snapshots, schedules exchange
-//!   Dead-Man's Switch heartbeats, and executes dual-venue `DELETE` kill-to-cancel on any
-//!   `KILL` file, reconciliation drift, or malformed snapshot timeout.
+//! Default builds contain only [`ShadowJournalTransport`], which appends every request it would send to
+//! a JSONL journal and sends nothing. The HTTP transport exists only with `--features live`, and the
+//! binary additionally refuses live mode without an owner-signed riskd arming receipt (`bin/`).
+//!
+//! Kill path (audit C4). Triggers: the kill file, SIGTERM / SIGINT / SIGHUP, a risk latch in the core,
+//! a reconciliation timeout, or `max_send_failures` consecutive failed requests.
+//! 1. The kill file is written FIRST (if absent), so a restart refuses to trade until an operator removes it.
+//! 2. Cancel-all is sent to every venue, retried with backoff on failure.
+//! 3. Each venue is then asked what still rests; the halt is CONFIRMED only when every venue reports zero.
+//!    An unconfirmed halt is returned as such and the binary exits non-zero, so nothing reports success.
 
 use std::fs::OpenOptions;
 use std::future::Future;
@@ -21,8 +25,10 @@ use tokio::sync::mpsc;
 
 use crate::oms::RiskLatch;
 use crate::runner::{CoreAction, CoreConfig, ExecutionCore, MarketEvent};
-use crate::transport::{encode_wire_request, parse_reconcile_snapshot, HttpWireRequest, KALSHI_REST_BASE, PMUS_REST_BASE};
-use crate::venue_oms::{translate_action, ClientOrderIdGen, DeadMansSwitch, Venue};
+use crate::transport::{
+    encode_wire_request, open_orders_request, parse_open_orders, parse_reconcile_snapshot, reconcile_requests, HttpWireRequest,
+};
+use crate::venue_oms::{translate_action, ClientOrderIdGen, Venue, WireCtx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
@@ -33,41 +39,51 @@ pub enum RunMode {
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     pub mode: RunMode,
-    pub market_ticker: String,
+    pub ctx: WireCtx,
     pub kill_file: PathBuf,
     pub journal_path: Option<PathBuf>,
     pub reconcile_interval: Duration,
     pub kill_poll_interval: Duration,
-    pub dms_interval_ns: i64,
-    pub dms_ttl_ms: u64,
+    pub max_send_failures: u32,
+    pub cancel_attempts: u32,
+    pub cancel_backoff: Duration,
     pub core: CoreConfig,
 }
 
 impl RuntimeConfig {
-    pub fn shadow_default(market_ticker: impl Into<String>, kill_file: PathBuf) -> Self {
+    pub fn shadow_default(pmus_slug: impl Into<String>, kill_file: PathBuf) -> Self {
         Self {
             mode: RunMode::Shadow,
-            market_ticker: market_ticker.into(),
+            ctx: WireCtx { pmus_slug: pmus_slug.into(), kalshi_ticker: None, inv_up: 0.0, quote_ttl_s: 20 },
             kill_file,
             journal_path: None,
             reconcile_interval: Duration::from_secs(2),
             kill_poll_interval: Duration::from_millis(250),
-            dms_interval_ns: 2_000_000_000,
-            dms_ttl_ms: 5_000,
+            max_send_failures: 3,
+            cancel_attempts: 4,
+            cancel_backoff: Duration::from_millis(200),
             core: CoreConfig::default(),
         }
+    }
+
+    fn venues(&self) -> Vec<Venue> {
+        let mut v = vec![Venue::Pmus];
+        if self.ctx.kalshi_ticker.is_some() {
+            v.push(Venue::Kalshi);
+        }
+        v
     }
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Pluggable async venue transport (real HTTP in production, JSONL recorder in Shadow, mock in tests).
+/// Sends one request and returns the venue's JSON answer.
 pub trait WireTransport: Send + Sync {
     fn send_request<'a>(&'a self, req: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>>;
-    fn fetch_reconcile<'a>(&'a self, venue: Venue, ticker: &'a str) -> BoxFuture<'a, Result<(Value, Value), String>>;
 }
 
-/// Shadow `$0` transport: records every wire request to JSONL and never sends live orders.
+/// Shadow: records every request it would send and sends nothing. It answers like a venue with no
+/// positions, no cash and nothing resting.
 pub struct ShadowJournalTransport {
     journal: Mutex<Option<std::fs::File>>,
 }
@@ -90,222 +106,276 @@ impl ShadowJournalTransport {
 impl WireTransport for ShadowJournalTransport {
     fn send_request<'a>(&'a self, req: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            let entry = json!({
-                "mode": "shadow",
-                "ts_ns": wall_ns(),
-                "venue": format!("{:?}", req.venue),
-                "method": req.method,
-                "path": req.path,
-                "body": req.body,
-            });
+            let entry = json!({"mode": "shadow", "ts_ns": wall_ns(), "venue": format!("{:?}", req.venue),
+                               "method": req.method, "path": req.path, "body": req.body});
             if let Ok(mut guard) = self.journal.lock() {
-                if let Some(ref mut f) = *guard {
-                    let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
-                    writeln!(f, "{line}").map_err(|e| e.to_string())?;
+                if let Some(f) = guard.as_mut() {
+                    writeln!(f, "{entry}").map_err(|e| e.to_string())?;
                     f.flush().map_err(|e| e.to_string())?;
                 }
             }
-            Ok(json!({"shadow_recorded": true}))
+            Ok(match (req.venue, req.method, req.path.as_str()) {
+                (Venue::Pmus, "GET", "/v1/portfolio/positions") => json!({"positions": {}, "eof": true}),
+                (Venue::Pmus, "GET", _) => json!({"balances": [{"buyingPower": "0"}]}),
+                (Venue::Pmus, "POST", "/v1/orders/open/cancel") => json!({"canceledOrderIds": []}),
+                (Venue::Kalshi, "GET", p) if p.starts_with("/trade-api/v2/portfolio/positions") => json!({"market_positions": []}),
+                (Venue::Kalshi, "GET", p) if p.starts_with("/trade-api/v2/portfolio/orders") => json!({"orders": []}),
+                (Venue::Kalshi, "GET", _) => json!({"balance": 0}),
+                _ => json!({"shadow_recorded": true}),
+            })
         })
     }
+}
 
-    fn fetch_reconcile<'a>(&'a self, venue: Venue, ticker: &'a str) -> BoxFuture<'a, Result<(Value, Value), String>> {
-        let ticker = ticker.to_string();
-        Box::pin(async move {
-            match venue {
-                Venue::Pmus => Ok((json!({"positions": [{"marketSlug": ticker, "netQuantity": 0.0}]}), json!({"availableUsd": 0.0}))),
-                Venue::Kalshi => Ok((json!({"market_positions": [{"ticker": ticker, "position": 0.0}]}), json!({"balance": 0.0}))),
+#[cfg(feature = "live")]
+pub mod http {
+    //! Real HTTP transport. Built only with `--features live`. It signs Kalshi requests with a
+    //! credential the operator supplies and REFUSES to construct for PM US, because no PM US REST signer
+    //! is available (see `auth_feeds`).
+    use super::*;
+    use crate::transport::{KALSHI_REST_BASE, PMUS_REST_BASE};
+
+    pub struct HttpVenueTransport {
+        client: reqwest::Client,
+        kalshi: Option<doppel_tape::kalshi::Credential>,
+    }
+
+    impl HttpVenueTransport {
+        pub fn new(venues: &[Venue], kalshi: Option<doppel_tape::kalshi::Credential>) -> Result<Self, String> {
+            if venues.contains(&Venue::Pmus) {
+                return Err("refused: no PM US REST order signer exists (the market-data signer signs only the \
+                            WebSocket handshake, and the retail trading key must not be used)"
+                    .into());
             }
-        })
-    }
-}
-
-/// Real keep-alive `reqwest` HTTP transport for PM US & Kalshi live execution with live signing.
-pub struct HttpVenueTransport {
-    client: reqwest::Client,
-    pmus_base: String,
-    kalshi_base: String,
-    pmus_signer_sock: Option<String>,
-    kalshi_cred: Option<doppel_tape::kalshi::Credential>,
-}
-
-impl HttpVenueTransport {
-    pub fn new() -> Result<Self, String> {
-        Self::with_auth(None, None)
+            if venues.contains(&Venue::Kalshi) && kalshi.is_none() {
+                return Err("refused: Kalshi requires a trading credential".into());
+            }
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .user_agent("doppel-core-exec/0.2")
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(Self { client, kalshi })
+        }
     }
 
-    pub fn with_auth(pmus_signer_sock: Option<String>, kalshi_cred: Option<doppel_tape::kalshi::Credential>) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(3))
-            .user_agent("doppel-core-exec/0.1")
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self { client, pmus_base: PMUS_REST_BASE.to_string(), kalshi_base: KALSHI_REST_BASE.to_string(), pmus_signer_sock, kalshi_cred })
-    }
-
-    fn base_for(&self, venue: Venue) -> &str {
-        match venue {
-            Venue::Pmus => &self.pmus_base,
-            Venue::Kalshi => &self.kalshi_base,
+    impl WireTransport for HttpVenueTransport {
+        fn send_request<'a>(&'a self, req: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
+            Box::pin(async move {
+                let base = match req.venue {
+                    Venue::Pmus => PMUS_REST_BASE,
+                    Venue::Kalshi => KALSHI_REST_BASE,
+                };
+                let url = format!("{base}{}", req.path);
+                let mut b = match req.method {
+                    "POST" => self.client.post(&url).body(req.body.to_string()),
+                    "DELETE" => self.client.delete(&url),
+                    "GET" => self.client.get(&url),
+                    other => return Err(format!("unsupported method {other}")),
+                };
+                b = b.header("Content-Type", "application/json");
+                for (k, v) in &req.headers {
+                    b = b.header(*k, v);
+                }
+                if req.venue == Venue::Kalshi {
+                    let cred = self.kalshi.as_ref().ok_or("no Kalshi credential")?;
+                    let path = req.path.split('?').next().unwrap_or(&req.path);
+                    for (k, v) in crate::auth_feeds::signing::sign_kalshi_http_headers(cred, req.method, path, wall_ns() / 1_000_000) {
+                        b = b.header(k, v);
+                    }
+                }
+                let resp = b.send().await.map_err(|e| format!("send: {e}"))?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(format!("http {status}"));
+                }
+                if text.trim().is_empty() {
+                    return Ok(json!({}));
+                }
+                serde_json::from_str(&text).map_err(|_| "non-JSON response".to_string())
+            })
         }
     }
 }
 
-impl WireTransport for HttpVenueTransport {
-    fn send_request<'a>(&'a self, req: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async move {
-            let url = format!("{}{}", self.base_for(req.venue), req.path);
-            let mut builder = match req.method {
-                "POST" => self.client.post(&url).body(req.body.to_string()),
-                "DELETE" => self.client.delete(&url).body(req.body.to_string()),
-                "GET" => self.client.get(&url),
-                other => return Err(format!("unsupported HTTP method: {other}")),
-            };
-            builder = builder.header("Content-Type", "application/json");
-            match req.venue {
-                Venue::Pmus => {
-                    if let Some(ref sock) = self.pmus_signer_sock {
-                        let hdrs = crate::auth_feeds::fetch_pmus_http_headers(sock, Duration::from_millis(500)).await?;
-                        for (k, v) in hdrs {
-                            builder = builder.header(k, v);
-                        }
-                    }
-                }
-                Venue::Kalshi => {
-                    if let Some(ref cred) = self.kalshi_cred {
-                        for (k, v) in crate::auth_feeds::sign_kalshi_http_headers(cred, req.method, &req.path) {
-                            builder = builder.header(k, v);
-                        }
-                    }
-                }
-            }
-            let resp = builder.send().await.map_err(|e| format!("http send error: {e}"))?;
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(format!("http {status}: {text}"));
-            }
-            serde_json::from_str(&text).or_else(|_| Ok(json!({"raw": text})))
-        })
-    }
-
-    fn fetch_reconcile<'a>(&'a self, venue: Venue, _ticker: &'a str) -> BoxFuture<'a, Result<(Value, Value), String>> {
-        Box::pin(async move {
-            let (pos_path, bal_path) = match venue {
-                Venue::Pmus => ("/v1/portfolio/positions", "/v1/portfolio/balance"),
-                Venue::Kalshi => ("/trade-api/v2/portfolio/positions", "/trade-api/v2/portfolio/balance"),
-            };
-            let pos_req = HttpWireRequest { venue, method: "GET", path: pos_path.to_string(), body: Value::Null };
-            let bal_req = HttpWireRequest { venue, method: "GET", path: bal_path.to_string(), body: Value::Null };
-            let pos = self.send_request(&pos_req).await?;
-            let bal = self.send_request(&bal_req).await?;
-            Ok((pos, bal))
-        })
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillOutcome {
+    /// Every venue answered that nothing rests.
+    pub confirmed: bool,
+    /// Per venue: resting order count after the last attempt, or the last error.
+    pub venues: Vec<(Venue, Result<usize, String>)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HaltReason {
+    /// The market-data channel closed and nothing was resting.
     ChannelClosed,
-    KillFileDetected,
-    RiskLatch(RiskLatch),
+    Killed {
+        latch: RiskLatch,
+        why: &'static str,
+        outcome: KillOutcome,
+    },
 }
 
 pub fn wall_ns() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
 
-async fn dispatch_action<T: WireTransport>(transport: &T, ticker: &str, action: CoreAction, id_gen: &mut ClientOrderIdGen) {
-    let batch = translate_action(action, id_gen);
-    for i in 0..batch.len() {
-        if let Some(cmd) = batch.get(i) {
-            let req = encode_wire_request(ticker, cmd);
-            let _ = transport.send_request(&req).await;
-        }
+fn write_latch(path: &PathBuf, why: &str) {
+    if path.exists() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create_new(true).write(true).open(path) {
+        let _ = writeln!(f, "{}", json!({"latched_by": "doppel-core-exec", "why": why, "ts_ns": wall_ns()}));
+        let _ = f.sync_all();
     }
 }
 
-/// Run the unified async Tokio execution loop until halted by `KILL` file, risk latch, or stream close.
+/// Write the latch, cancel everything on every venue, and confirm nothing rests.
+pub async fn kill_all<T: WireTransport>(cfg: &RuntimeConfig, transport: &T, why: &'static str) -> KillOutcome {
+    write_latch(&cfg.kill_file, why);
+    let mut venues = Vec::new();
+    for venue in cfg.venues() {
+        let cancel = crate::venue_oms::VenueWireCommand::CancelAll { venue };
+        let mut last: Result<usize, String> = Err("not attempted".into());
+        let mut wait = cfg.cancel_backoff;
+        for attempt in 0..cfg.cancel_attempts.max(1) {
+            if attempt > 0 {
+                tokio::time::sleep(wait).await;
+                wait *= 3;
+            }
+            if let Some(req) = encode_wire_request(cancel, &cfg.ctx, wall_ns()) {
+                if let Err(e) = transport.send_request(&req).await {
+                    last = Err(format!("cancel: {e}"));
+                    continue;
+                }
+            }
+            let check = open_orders_request(venue, &cfg.ctx);
+            last = match transport.send_request(&check).await {
+                Ok(v) => parse_open_orders(venue, &v).map_err(|e| e.to_string()),
+                Err(e) => Err(format!("verify: {e}")),
+            };
+            if last == Ok(0) {
+                break;
+            }
+        }
+        venues.push((venue, last));
+    }
+    let confirmed = venues.iter().all(|(_, r)| *r == Ok(0));
+    KillOutcome { confirmed, venues }
+}
+
+async fn halt<T: WireTransport>(cfg: &RuntimeConfig, transport: &T, latch: RiskLatch, why: &'static str) -> HaltReason {
+    let outcome = kill_all(cfg, transport, why).await;
+    HaltReason::Killed { latch, why, outcome }
+}
+
+#[cfg(unix)]
+async fn termination() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (mut term, mut hup) = match (signal(SignalKind::terminate()), signal(SignalKind::hangup())) {
+        (Ok(t), Ok(h)) => (t, h),
+        _ => {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = hup.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn termination() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Run until the channel closes or a kill trigger fires.
 pub async fn run_event_loop<T: WireTransport>(
-    cfg: RuntimeConfig,
+    mut cfg: RuntimeConfig,
     transport: &T,
     mut rx: mpsc::Receiver<MarketEvent>,
     start_ns: i64,
 ) -> HaltReason {
     let mut core = ExecutionCore::new(cfg.core, start_ns);
-    let mut id_gen = ClientOrderIdGen::new(start_ns as u64 ^ (std::process::id() as u64));
-    let mut dms = DeadMansSwitch::new(cfg.dms_interval_ns, cfg.dms_ttl_ms, start_ns);
-
-    // Fail-closed startup check: never enter the loop if KILL latch already exists.
+    let mut ids = ClientOrderIdGen::new(start_ns as u64 ^ u64::from(std::process::id()));
     if cfg.kill_file.exists() {
-        dispatch_action(transport, &cfg.market_ticker, CoreAction::EmergencyKill { latch: RiskLatch::KilledReconcileTimeout }, &mut id_gen)
-            .await;
-        return HaltReason::KillFileDetected;
+        return halt(&cfg, transport, RiskLatch::KilledOperator, "kill_file_present_at_start").await;
     }
-
+    let mut failures = 0u32;
     let mut kill_tick = tokio::time::interval(cfg.kill_poll_interval);
     kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut rec_tick = tokio::time::interval(cfg.reconcile_interval);
     rec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume immediate initial ticks so we wait a full interval before first reconcile.
     kill_tick.tick().await;
     rec_tick.tick().await;
+    let term = termination();
+    tokio::pin!(term);
 
     loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                dispatch_action(
-                    transport,
-                    &cfg.market_ticker,
-                    CoreAction::EmergencyKill { latch: RiskLatch::KilledReconcileTimeout },
-                    &mut id_gen,
-                ).await;
-                return HaltReason::KillFileDetected;
-            }
+        let action = tokio::select! {
+            _ = &mut term => return halt(&cfg, transport, RiskLatch::KilledOperator, "signal").await,
             _ = kill_tick.tick() => {
                 if cfg.kill_file.exists() {
-                    dispatch_action(
-                        transport,
-                        &cfg.market_ticker,
-                        CoreAction::EmergencyKill { latch: RiskLatch::KilledReconcileTimeout },
-                        &mut id_gen,
-                    ).await;
-                    return HaltReason::KillFileDetected;
+                    return halt(&cfg, transport, RiskLatch::KilledOperator, "kill_file").await;
                 }
-                let now = wall_ns();
-                if let Some(hb_cmd) = dms.poll(now, Venue::Pmus) {
-                    let req = encode_wire_request(&cfg.market_ticker, hb_cmd);
-                    let _ = transport.send_request(&req).await;
-                }
+                continue;
             }
             _ = rec_tick.tick() => {
                 let now = wall_ns();
-                if let Ok((pos_j, bal_j)) = transport.fetch_reconcile(Venue::Pmus, &cfg.market_ticker).await {
-                    if let Ok(snap_ev) = parse_reconcile_snapshot(Venue::Pmus, &cfg.market_ticker, now, &pos_j, &bal_j) {
-                        let act = core.on_event(snap_ev);
-                        if let CoreAction::EmergencyKill { latch } = act {
-                            dispatch_action(transport, &cfg.market_ticker, act, &mut id_gen).await;
-                            return HaltReason::RiskLatch(latch);
+                let venues = cfg.venues();
+                let mut act = CoreAction::None;
+                for venue in venues {
+                    let market = match venue { Venue::Pmus => cfg.ctx.pmus_slug.clone(), Venue::Kalshi => cfg.ctx.kalshi_ticker.clone().unwrap_or_default() };
+                    let (pos_req, bal_req) = reconcile_requests(venue);
+                    let snap = match (transport.send_request(&pos_req).await, transport.send_request(&bal_req).await) {
+                        (Ok(p), Ok(b)) => parse_reconcile_snapshot(venue, &market, now, &p, &b).ok(),
+                        _ => None,
+                    };
+                    // A failed or malformed reconcile does not refresh the heartbeat; it times out instead.
+                    if let Some(ev) = snap {
+                        act = core.on_event(ev);
+                        if matches!(act, CoreAction::EmergencyKill { .. }) {
+                            break;
                         }
                     }
                 }
-                // If fetch or parse failed, heartbeat timeout trips without invoking any trading engine.
-                let hb = core.check_reconcile_heartbeat(now);
-                if let CoreAction::EmergencyKill { latch } = hb {
-                    dispatch_action(transport, &cfg.market_ticker, hb, &mut id_gen).await;
-                    return HaltReason::RiskLatch(latch);
+                if act == CoreAction::None {
+                    act = core.check_reconcile_heartbeat(now);
                 }
+                act
             }
-            maybe_ev = rx.recv() => {
-                match maybe_ev {
-                    None => return HaltReason::ChannelClosed,
-                    Some(ev) => {
-                        let act = core.on_event(ev);
-                        dispatch_action(transport, &cfg.market_ticker, act, &mut id_gen).await;
-                        if let CoreAction::EmergencyKill { latch } = act {
-                            return HaltReason::RiskLatch(latch);
-                        }
+            ev = rx.recv() => match ev {
+                None => {
+                    if core.has_resting() {
+                        return halt(&cfg, transport, RiskLatch::KilledOperator, "market_data_closed_with_orders_resting").await;
+                    }
+                    return HaltReason::ChannelClosed;
+                }
+                Some(ev) => core.on_event(ev),
+            },
+        };
+        if let CoreAction::EmergencyKill { latch } = action {
+            return halt(&cfg, transport, latch, "risk_latch").await;
+        }
+        cfg.ctx.inv_up = core.internal_pos;
+        let batch = translate_action(action, &mut ids, &cfg.ctx);
+        for cmd in batch.iter() {
+            let Some(req) = encode_wire_request(cmd, &cfg.ctx, wall_ns()) else { continue };
+            match transport.send_request(&req).await {
+                Ok(_) => failures = 0,
+                Err(e) => {
+                    failures += 1;
+                    eprintln!("request failed ({failures}/{}): {} {}: {e}", cfg.max_send_failures, req.method, req.path);
+                    if failures >= cfg.max_send_failures {
+                        core.kill(RiskLatch::KilledTransport);
+                        return halt(&cfg, transport, RiskLatch::KilledTransport, "repeated_send_failures").await;
                     }
                 }
             }
@@ -318,100 +388,153 @@ mod tests {
     use super::*;
     use crate::engines::BookTop;
     use crate::fair_spine::{SpineInput, REBATE_CUTOFF_NS};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct MockTransport {
+    struct Mock {
         sent: Mutex<Vec<HttpWireRequest>>,
-        malformed_reconcile: bool,
+        fail_cancels: usize,
+        cancels_seen: AtomicUsize,
+        resting_until_attempt: usize,
+        fail_orders: bool,
     }
 
-    impl WireTransport for MockTransport {
+    impl Mock {
+        fn new() -> Self {
+            Self {
+                sent: Mutex::new(Vec::new()),
+                fail_cancels: 0,
+                cancels_seen: AtomicUsize::new(0),
+                resting_until_attempt: 0,
+                fail_orders: false,
+            }
+        }
+    }
+
+    impl WireTransport for Mock {
         fn send_request<'a>(&'a self, req: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
-            let cloned = req.clone();
+            let r = req.clone();
             Box::pin(async move {
-                self.sent.lock().unwrap().push(cloned);
-                Ok(json!({"ok": true}))
-            })
-        }
-
-        fn fetch_reconcile<'a>(&'a self, _venue: Venue, ticker: &'a str) -> BoxFuture<'a, Result<(Value, Value), String>> {
-            let malformed = self.malformed_reconcile;
-            let t = ticker.to_string();
-            Box::pin(async move {
-                if malformed {
-                    Ok((json!({}), json!({"availableUsd": 0.0})))
-                } else {
-                    Ok((json!({"positions": [{"marketSlug": t, "netQuantity": 0.0}]}), json!({"availableUsd": 0.0})))
+                self.sent.lock().unwrap().push(r.clone());
+                let is_cancel = r.path == "/v1/orders/open/cancel" || (r.method == "DELETE" && r.path.ends_with("/events/orders"));
+                if is_cancel {
+                    let n = self.cancels_seen.fetch_add(1, Ordering::SeqCst);
+                    if n < self.fail_cancels {
+                        return Err("http 503".into());
+                    }
+                    let left = usize::from(n < self.resting_until_attempt);
+                    return Ok(json!({"canceledOrderIds": vec!["x"; left]}));
                 }
+                if r.path.starts_with("/trade-api/v2/portfolio/orders") {
+                    return Ok(json!({"orders": []}));
+                }
+                if r.method == "POST" && self.fail_orders {
+                    return Err("http 500".into());
+                }
+                if r.method == "GET" && r.path == "/v1/portfolio/positions" {
+                    return Ok(json!({"positions": {}, "eof": true}));
+                }
+                if r.method == "GET" {
+                    return Ok(json!({"balances": [{"buyingPower": "100"}]}));
+                }
+                Ok(json!({}))
             })
         }
     }
 
-    #[tokio::test]
-    async fn kill_file_triggers_dual_venue_delete_and_halts_cleanly() {
-        let dir = std::env::temp_dir().join(format!("doppel-kill-test-{}", wall_ns()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let kill_file = dir.join("KILL");
-        let mut cfg = RuntimeConfig::shadow_default("btc-updown-5m-live", kill_file.clone());
-        cfg.kill_poll_interval = Duration::from_millis(20);
-        cfg.reconcile_interval = Duration::from_secs(60);
+    fn cfg(dir: &std::path::Path) -> RuntimeConfig {
+        let mut c = RuntimeConfig::shadow_default("cpc-btc-updown-5m-x", dir.join("KILL"));
+        c.kill_poll_interval = Duration::from_millis(10);
+        c.reconcile_interval = Duration::from_secs(60);
+        c.cancel_backoff = Duration::from_millis(1);
+        c
+    }
 
-        let transport = Arc::new(MockTransport { sent: Mutex::new(Vec::new()), malformed_reconcile: false });
-        let (tx, rx) = mpsc::channel(16);
-        let t0 = REBATE_CUTOFF_NS - 10_000_000_000;
-
-        tx.send(MarketEvent::PmusBook {
-            ts_ns: t0 + 10,
-            seq: 1,
-            book: BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 100.0, ask_size: 100.0 },
-        })
-        .await
-        .unwrap();
-        tx.send(MarketEvent::FairTick {
-            ts_ns: t0 + 20,
-            spine: SpineInput {
-                brti_fair_up: 0.54,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s: 120.0,
-                oracle_basis_abs_c: 0.0,
-            },
-        })
-        .await
-        .unwrap();
-
-        let kf_clone = kill_file.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            std::fs::write(&kf_clone, b"KILL\n").unwrap();
-        });
-
-        let reason = run_event_loop(cfg, transport.as_ref(), rx, t0).await;
-        assert_eq!(reason, HaltReason::KillFileDetected);
-        let sent = transport.sent.lock().unwrap();
-        assert!(sent.iter().any(|r| r.method == "POST" && r.path == "/v1/orders"));
-        assert!(sent.iter().any(|r| r.method == "POST" && r.path == "/v1/orders/open/cancel"));
-        assert!(sent.iter().any(|r| r.method == "DELETE" && r.path == "/trade-api/v2/portfolio/events/orders"));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("doppel-core-{name}-{}-{}", std::process::id(), wall_ns()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
     }
 
     #[tokio::test]
-    async fn malformed_reconcile_trips_timeout_kill_and_cancels_both_venues() {
-        let dir = std::env::temp_dir().join(format!("doppel-rec-test-{}", wall_ns()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut cfg = RuntimeConfig::shadow_default("btc-updown-5m-rec", dir.join("KILL"));
-        cfg.reconcile_interval = Duration::from_millis(20);
-        cfg.kill_poll_interval = Duration::from_secs(60);
+    async fn kill_file_cancels_confirms_and_reports() {
+        let d = tmp("kill");
+        let c = cfg(&d);
+        let t = Mock { resting_until_attempt: 1, ..Mock::new() };
+        let (_tx, rx) = mpsc::channel::<MarketEvent>(4);
+        let k = c.kill_file.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            std::fs::write(&k, b"KILL\n").unwrap();
+        });
+        match run_event_loop(c, &t, rx, wall_ns()).await {
+            HaltReason::Killed { latch, outcome, .. } => {
+                assert_eq!(latch, RiskLatch::KilledOperator);
+                assert!(outcome.confirmed, "{outcome:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
-        let transport = MockTransport { sent: Mutex::new(Vec::new()), malformed_reconcile: true };
-        let (_tx, rx) = mpsc::channel(4);
-        // Start timestamp 10 seconds in the past so the first malformed reconcile trips timeout immediately.
-        let reason = run_event_loop(cfg, &transport, rx, wall_ns() - 10_000_000_000).await;
-        assert_eq!(reason, HaltReason::RiskLatch(RiskLatch::KilledReconcileTimeout));
-        let sent = transport.sent.lock().unwrap();
-        assert!(sent.iter().any(|r| r.method == "POST" && r.path == "/v1/orders/open/cancel"));
-        assert!(sent.iter().any(|r| r.method == "DELETE" && r.path == "/trade-api/v2/portfolio/events/orders"));
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn failing_cancels_are_retried_then_reported_unconfirmed() {
+        let d = tmp("unconfirmed");
+        let c = cfg(&d);
+        let t = Mock { fail_cancels: 100, ..Mock::new() };
+        let out = kill_all(&c, &t, "test").await;
+        assert!(!out.confirmed);
+        assert_eq!(t.cancels_seen.load(Ordering::SeqCst), c.cancel_attempts as usize, "one try per attempt");
+        assert!(c.kill_file.exists(), "the latch is written before any cancel");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn repeated_send_failures_latch_a_kill() {
+        let d = tmp("sendfail");
+        let mut c = cfg(&d);
+        c.core.enable_taker = true;
+        let t = Mock { fail_orders: true, ..Mock::new() };
+        let (tx, rx) = mpsc::channel::<MarketEvent>(64);
+        let t0 = REBATE_CUTOFF_NS - 3_600_000_000_000;
+        tx.send(MarketEvent::PmusBook {
+            ts_ns: wall_ns(),
+            seq: 1,
+            book: BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 500.0, ask_size: 500.0 },
+        })
+        .await
+        .unwrap();
+        for i in 0..8 {
+            let _ = t0;
+            tx.send(MarketEvent::FairTick {
+                ts_ns: wall_ns() + i * 300_000_000,
+                spine: SpineInput {
+                    brti_fair_up: 0.56,
+                    delta_meta_logit: 0.0,
+                    delta_kalshi_logit: 0.0,
+                    delta_perp_logit: 0.0,
+                    tte_s: 200.0,
+                    oracle_basis_abs_c: 0.0,
+                },
+            })
+            .await
+            .unwrap();
+        }
+        match run_event_loop(c, &t, rx, wall_ns()).await {
+            HaltReason::Killed { latch, .. } => assert_eq!(latch, RiskLatch::KilledTransport),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn an_existing_latch_refuses_to_start() {
+        let d = tmp("latched");
+        let c = cfg(&d);
+        std::fs::write(&c.kill_file, b"x").unwrap();
+        let t = Mock::new();
+        let (_tx, rx) = mpsc::channel::<MarketEvent>(4);
+        assert!(matches!(run_event_loop(c, &t, rx, wall_ns()).await, HaltReason::Killed { why: "kill_file_present_at_start", .. }));
+        assert!(t.sent.lock().unwrap().iter().all(|r| !r.path.contains("/v1/orders") || r.path.contains("cancel")), "no order may be sent");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

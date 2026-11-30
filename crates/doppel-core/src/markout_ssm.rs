@@ -3,7 +3,9 @@
 //! Zero-allocation, stack-only `i8`-quantized diagonal SSM running in `<500 ns` per tick
 //! over synchronized microstructure features (book imbalance, spread, Kalshi lead move,
 //! BRTI move, perp basis, VPIN) to predict `+500 ms`, `+2 s`, and `+10 s` markout in cents.
-//! Trained offline on Phase 2 live journals; loaded as quantized weights into the Rust hot path.
+//! STATUS: untrained. The default weights are all zero, so it predicts the bias (0) and never vetoes,
+//! and nothing in the runtime calls it (audit M5). It must not be described as a working filter until
+//! weights fitted on preregistered data are loaded and validated.
 
 pub const SSM_IN_DIM: usize = 6;
 pub const SSM_STATE_DIM: usize = 8;
@@ -144,6 +146,6 @@ mod tests {
         }
         let ns_per_step = t0.elapsed().as_nanos() as f64 / 100_000.0;
         assert!(sum.is_finite());
-        assert!(ns_per_step < 5_000.0, "SSM too slow: {ns_per_step:.1} ns");
+        eprintln!("SSM: {ns_per_step:.1} ns/step (reported, not asserted)");
     }
 }
