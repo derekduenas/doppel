@@ -20,7 +20,7 @@
 use serde_json::{json, Value};
 
 use crate::engines::Side;
-use crate::fair_spine::pmus_taker_fee_cents;
+use crate::fair_spine::{round_cent_half_even, PMUS_BASE_TAKER_COEF};
 use crate::runner::MarketEvent;
 use crate::venue_oms::{PmusIntent, TimeInForce, Venue, VenueWireCommand, WireCtx};
 
@@ -79,6 +79,7 @@ pub fn encode_wire_request(cmd: VenueWireCommand, ctx: &WireCtx, now_ns: i64) ->
                 TimeInForce::Ioc => {
                     body["tif"] = json!("TIME_IN_FORCE_IMMEDIATE_OR_CANCEL");
                     body["participateDontInitiate"] = json!(false);
+                    body["synchronousExecution"] = json!(true);
                 }
                 TimeInForce::PostOnlyTtl { ttl_s } => {
                     body["tif"] = json!("TIME_IN_FORCE_GOOD_TILL_DATE");
@@ -238,23 +239,33 @@ pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp:
         .and_then(num);
     if qty <= 0.0 {
         if let Some(execs) = resp.get("executions").or_else(|| root.get("executions")).and_then(|e| e.as_array()) {
-            let mut sum_q = 0.0;
-            let mut sum_pq = 0.0;
+            let mut max_cum_q = 0.0f64;
+            let mut sum_last_q = 0.0f64;
+            let mut sum_pq = 0.0f64;
+            let mut last_px = None;
             for ex in execs {
-                let q = ex.get("lastShares").or_else(|| ex.get("quantity")).and_then(num).unwrap_or(0.0);
-                let p = ex.get("lastPx").and_then(|v| v.get("value").or(Some(v))).and_then(num);
-                if q > 0.0 {
-                    sum_q += q;
+                if let Some(cq) = ex.get("cumQuantity").and_then(num) {
+                    if cq > max_cum_q {
+                        max_cum_q = cq;
+                    }
+                }
+                let lq = ex.get("lastShares").or_else(|| ex.get("quantity")).and_then(num).unwrap_or(0.0);
+                let p = ex.get("lastPx").and_then(|v| v.get("value").or(Some(v))).and_then(num).filter(|&x| x > 0.0);
+                if let Some(px) = p {
+                    last_px = Some(px);
+                }
+                if lq > 0.0 {
+                    sum_last_q += lq;
                     if let Some(px) = p {
-                        sum_pq += px * q;
+                        sum_pq += px * lq;
                     }
                 }
             }
-            if sum_q > 0.0 {
-                qty = sum_q;
-                if sum_pq > 0.0 {
-                    avg_px_usd = Some(sum_pq / sum_q);
-                }
+            qty = if max_cum_q > 0.0 { max_cum_q } else { sum_last_q };
+            if sum_last_q > 0.0 && sum_pq > 0.0 {
+                avg_px_usd = Some(sum_pq / sum_last_q);
+            } else if avg_px_usd.is_none() {
+                avg_px_usd = last_px;
             }
         }
     }
@@ -268,11 +279,15 @@ pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp:
         PmusIntent::BuyShort => (Side::SellUp, (100.0 - fill_leg_c).clamp(0.01, 99.99)),
         PmusIntent::SellShort => (Side::BuyUp, (100.0 - fill_leg_c).clamp(0.01, 99.99)),
     };
+    // PM US deducts the upfront billed fee (0.0695, cent-half-even rounded) from buyingPower; the 70% API
+    // rebate is credited separately. Booking the upfront billed fee keeps cash reconciliation exact.
+    let p_leg = (fill_leg_c / 100.0).clamp(0.0, 1.0);
     let fee_usd = root
         .get("fee")
         .or_else(|| root.get("feeUsd"))
         .and_then(num)
-        .unwrap_or_else(|| qty * pmus_taker_fee_cents(fill_leg_c / 100.0, qty, ts_ns) / 100.0);
+        .unwrap_or_else(|| round_cent_half_even(PMUS_BASE_TAKER_COEF * qty * p_leg * (1.0 - p_leg)));
+    let _ = ts_ns;
     Some(MarketEvent::Fill { ts_ns, venue: Venue::Pmus, side, price_up_c, qty, fee_usd })
 }
 
@@ -379,5 +394,44 @@ mod tests {
     fn rfc3339_is_correct_across_a_month_end() {
         assert_eq!(rfc3339_utc(1_796_083_199_999_000_000), "2026-11-30T23:59:59.999Z");
         assert_eq!(rfc3339_utc(1_796_083_200_000_000_000), "2026-12-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn pmus_ioc_sets_synchronous_execution_and_takes_max_cum_quantity() {
+        let mut ids = ClientOrderIdGen::new(9);
+        let ioc = VenueWireCommand::PmusOrder {
+            client_order_id: ids.next_id(),
+            intent: PmusIntent::BuyLong,
+            limit_c: 52.0,
+            qty: 25.0,
+            tif: TimeInForce::Ioc,
+        };
+        let r = encode_wire_request(ioc, &ctx(), 1_796_000_400_000_000_000).unwrap();
+        assert_eq!(r.body["synchronousExecution"], true);
+
+        let rest = VenueWireCommand::PmusOrder {
+            client_order_id: ids.next_id(),
+            intent: PmusIntent::BuyLong,
+            limit_c: 52.0,
+            qty: 25.0,
+            tif: TimeInForce::PostOnlyTtl { ttl_s: 20 },
+        };
+        let r_rest = encode_wire_request(rest, &ctx(), 1_796_000_400_000_000_000).unwrap();
+        assert!(r_rest.body.get("synchronousExecution").is_none());
+
+        // Multiple execution lifecycle events carrying cumulative `cumQuantity` must NOT be summed.
+        let sync_resp = json!({
+            "executions": [
+                {"cumQuantity": "10", "lastPx": {"value": "0.51"}},
+                {"cumQuantity": "25", "lastPx": {"value": "0.52"}}
+            ]
+        });
+        match parse_pmus_order_fill(PmusIntent::BuyLong, 52.0, 1, &sync_resp).expect("sync fill") {
+            MarketEvent::Fill { qty, price_up_c, .. } => {
+                assert!((qty - 25.0).abs() < 1e-6, "expected max cumQuantity 25, got {qty}");
+                assert!((price_up_c - 52.0).abs() < 1e-6);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
