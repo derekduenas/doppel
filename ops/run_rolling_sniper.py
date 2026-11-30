@@ -343,7 +343,7 @@ def build_exec_command(
         "--taker-adverse-buffer-c",
         f"{preset.adverse_buffer_c:g}",
         "--taker-slippage-c",
-        "1.0",
+        "2.0",
         "--taker-exit-after-ms",
         str(preset.exit_after_ms),
         "--taker-cooldown-ms",
