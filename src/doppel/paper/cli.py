@@ -22,7 +22,7 @@ import orjson
 from ..twin.cli import parse_ts
 from ..twin.engine import SimConfig
 from ..strategy.shadow_admission import AdmissionRejected
-from .journal import JournalError, iter_records
+from .journal import JournalError, files as journal_files, iter_records
 from .runtime import PaperRuntime, RecoveryError, Settings, check_binding, check_genome, load_genome
 from .shadow import RELEASE_ROOT
 from .tail import TapeError
@@ -46,7 +46,8 @@ def _run(a) -> int:
                         kill_files=tuple(str(p) for p in a.kill_file) or (str(a.journal / "KILL"),),
                         perelman_src=str(a.perelman) if a.perelman else None)
     rt = PaperRuntime(g, a.data, a.journal, cfg, settings, shadow_bundle=a.shadow_bundle)
-    from_s = int(time.time()) if a.from_now else a.t_from
+    fresh = a.from_now or (a.from_now_if_new and not journal_files(a.journal))
+    from_s = int(time.time()) if fresh else a.t_from
     try:
         rt.start(from_s)
     except AdmissionRejected as exc:
@@ -82,6 +83,8 @@ def main(argv=None) -> int:
     r.add_argument("--journal", type=Path, required=True)
     src = r.add_mutually_exclusive_group()
     src.add_argument("--from-now", action="store_true")
+    src.add_argument("--from-now-if-new", action="store_true",
+                     help="start a new journal now if the journal directory has none, else resume it (for units)")
     src.add_argument("--from", dest="t_from", type=parse_ts, help="start a new journal at TS (catch-up from the tape)")
     r.add_argument("--until", type=parse_ts, help="stop once the watermark reaches TS")
     r.add_argument("--latency-ms", type=float, default=SimConfig().latency_ms)
