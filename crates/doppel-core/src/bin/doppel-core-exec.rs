@@ -1,18 +1,18 @@
 //! `doppel-core-exec`: runs one execution core for one PM US window.
 //!
 //!     doppel-core-exec --self-test
-//!     doppel-core-exec [--mode shadow] --slug SLUG [--kalshi-ticker T] [--journal FILE] [--kill-file FILE]
-//!     doppel-core-exec --mode live --arming RECEIPT ...      (only in a `--features live` build)
+//!     doppel-core-exec [--mode shadow] --slug SLUG [--feed-jsonl FILE] [--replay-once]
+//!                      [--enable-maker] [--maker-min-edge-c C] [--maker-size Q] [--maker-skew-c S]
+//!                      [--max-inventory Q] [--kalshi-ticker T] [--journal FILE] [--kill-file FILE]
+//!     doppel-core-exec --mode live --arming RECEIPT --pmus-signer-sock SOCK ...  (`--features live`)
 //!
 //! Shadow (the default and the only mode of a default build) journals every request it would send and
-//! sends nothing. No market-data feed is wired into this binary yet: it processes only events given to
-//! its channel, so today it starts, watches the kill file and signals, and stops.
+//! sends nothing. All revenue engines are OFF by default and must be explicitly enabled via CLI flags.
 //!
 //! Live mode requires all of: a `--features live` build; a riskd arming receipt (JSON) signed by the
 //! owner's Ed25519 key, whose public half is at `/etc/doppel/riskd/owner-arming.pub` (64 hex chars) and
 //! whose signature is `RECEIPT.sig` (128 hex chars over the receipt's exact bytes); an unexpired
-//! `not_after_ns`; and a transport that can authenticate every venue named. No such key exists on any
-//! host, and no PM US order signer exists, so live mode cannot start today. That is intended.
+//! `not_after_ns`; and a host-isolated PM US order signer Unix socket (`--pmus-signer-sock`).
 //!
 //! Exit codes: 0 stopped with nothing resting; 2 refused (usage, arming, build); 10 halted and every
 //! venue confirmed nothing rests; 11 halted WITHOUT confirmation: an operator must check the venues.
@@ -20,9 +20,11 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use doppel_core::engines::BookTop;
 use doppel_core::fair_spine::{SpineInput, REBATE_CUTOFF_NS};
+use doppel_core::feed_producer::spawn_jsonl_feed_tailer;
 use doppel_core::live_runtime::{run_event_loop, wall_ns, HaltReason, RunMode, RuntimeConfig, ShadowJournalTransport};
 use doppel_core::runner::{CoreAction, CoreConfig, ExecutionCore, MarketEvent};
 use doppel_core::transport::encode_wire_request;
@@ -69,6 +71,17 @@ fn self_test() -> Result<(), String> {
 
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn flag_f64(args: &[String], name: &str) -> Result<Option<f64>, String> {
+    let Some(raw) = flag(args, name) else {
+        return Ok(None);
+    };
+    let val: f64 = raw.parse().map_err(|_| format!("invalid float for {name}: {raw:?}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("{name} must be finite and non-negative, got {raw:?}"));
+    }
+    Ok(Some(val))
 }
 
 #[cfg(feature = "live")]
@@ -133,11 +146,56 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let kill_file = flag(&args, "--kill-file").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib/doppel-core/KILL"));
-    let mut cfg = RuntimeConfig::shadow_default(slug, kill_file);
+    let mut cfg = RuntimeConfig::shadow_default(slug.clone(), kill_file);
     cfg.mode = mode;
     cfg.ctx.kalshi_ticker = flag(&args, "--kalshi-ticker");
     cfg.journal_path = flag(&args, "--journal").map(PathBuf::from);
-    let (_tx, rx) = mpsc::channel::<MarketEvent>(1024);
+    if args.iter().any(|a| a == "--enable-maker") {
+        cfg.core.enable_maker = true;
+    }
+    match flag_f64(&args, "--maker-min-edge-c") {
+        Ok(Some(v)) => cfg.core.maker.min_edge_c = v,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    match flag_f64(&args, "--maker-size") {
+        Ok(Some(v)) => cfg.core.maker.quote_size = v,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    match flag_f64(&args, "--maker-skew-c") {
+        Ok(Some(v)) => cfg.core.maker.inv_skew_c_per_qty = v,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    match flag_f64(&args, "--max-inventory") {
+        Ok(Some(v)) => cfg.core.maker.max_inventory = v,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    let (tx, rx) = mpsc::channel::<MarketEvent>(1024);
+    let _feed_handle = if let Some(feed_path) = flag(&args, "--feed-jsonl").map(PathBuf::from) {
+        let follow = !args.iter().any(|a| a == "--replay-once");
+        Some(spawn_jsonl_feed_tailer(feed_path, slug, follow, Duration::from_millis(25), tx))
+    } else {
+        // Keep sender alive so channel stays open until kill-file or signal.
+        Some(tokio::spawn(async move {
+            let _keep_open = tx;
+            std::future::pending::<()>().await;
+        }))
+    };
     let halt = match mode {
         RunMode::Shadow => match ShadowJournalTransport::new(cfg.journal_path.as_ref()) {
             Ok(t) => run_event_loop(cfg, &t, rx, wall_ns()).await,
@@ -166,7 +224,8 @@ async fn main() -> ExitCode {
                     eprintln!("refused: {e}");
                     return ExitCode::from(2);
                 }
-                match doppel_core::live_runtime::http::HttpVenueTransport::new(&venues, None) {
+                let pmus_signer_sock = flag(&args, "--pmus-signer-sock").map(PathBuf::from);
+                match doppel_core::live_runtime::http::HttpVenueTransport::new(&venues, None, pmus_signer_sock) {
                     Ok(t) => run_event_loop(cfg, &t, rx, wall_ns()).await,
                     Err(e) => {
                         eprintln!("{e}");
