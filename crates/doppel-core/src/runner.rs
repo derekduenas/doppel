@@ -56,6 +56,8 @@ pub struct CoreConfig {
     pub ioc_inflight_ns: i64,
     /// When > 0, automatically flattens open PM US inventory via IOC after this many ns (e.g. 2s/5s snipe-and-exit).
     pub taker_exit_after_ns: i64,
+    /// When > 0, minimum nanoseconds between actual taker IOC entries (only armed when PlaceTaker fires).
+    pub taker_cooldown_ns: i64,
 }
 
 impl Default for CoreConfig {
@@ -81,6 +83,7 @@ impl Default for CoreConfig {
             max_book_age_ns: 2 * NS,
             ioc_inflight_ns: 2 * NS,
             taker_exit_after_ns: 0,
+            taker_cooldown_ns: 0,
         }
     }
 }
@@ -224,6 +227,7 @@ pub struct ExecutionCore {
     pub kalshi_cash_usd: f64,
     pos_opened_ns: Option<i64>,
     last_exit_sent_ns: i64,
+    last_taker_sent_ns: i64,
 }
 
 impl ExecutionCore {
@@ -254,6 +258,7 @@ impl ExecutionCore {
             kalshi_cash_usd: 0.0,
             pos_opened_ns: None,
             last_exit_sent_ns: i64::MIN / 2,
+            last_taker_sent_ns: i64::MIN / 2,
             cfg,
         }
     }
@@ -408,6 +413,7 @@ impl ExecutionCore {
                 self.resting_cancel_pending = false;
                 self.pos_opened_ns = None;
                 self.last_exit_sent_ns = i64::MIN / 2;
+                self.last_taker_sent_ns = i64::MIN / 2;
                 CoreAction::None
             }
             MarketEvent::PmusFeedReset { ts_ns } => {
@@ -648,9 +654,12 @@ impl ExecutionCore {
             }
         }
 
-        if self.cfg.enable_taker {
+        if self.cfg.enable_taker
+            && (self.cfg.taker_cooldown_ns <= 0 || ts_ns.saturating_sub(self.last_taker_sent_ns) >= self.cfg.taker_cooldown_ns)
+        {
             if let Some(intent) = eval_taker_snipe_directed(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns, allowed_side) {
                 if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(intent)) {
+                    self.last_taker_sent_ns = ts_ns;
                     self.track_ioc(ts_ns, intent.side, intent.qty);
                     return a;
                 }
@@ -1071,5 +1080,32 @@ mod tests {
             }),
             CoreAction::EmergencyKill { latch: RiskLatch::KilledCashDrift }
         ));
+    }
+
+    #[test]
+    fn taker_cooldown_only_arms_when_order_actually_fires() {
+        let mut cfg = CoreConfig { enable_taker: true, taker_cooldown_ns: 60 * NS, ..CoreConfig::default() };
+        cfg.taker.adverse_buffer_c = 3.0;
+        let mut core = ExecutionCore::new(cfg, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        // Rejected tick (insufficient edge: fair 0.51 vs 50c ask) must NOT arm the 60s trade cooldown.
+        assert_eq!(
+            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 2, spine: spine(0.51, 150.0, 0.0), allowed_side: Side::BuyUp }),
+            CoreAction::None
+        );
+        // 5s later (with fresh book & reconcile heartbeat), real breakout (fair 0.58 vs 50c ask) MUST still fire!
+        core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 4 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 5 * NS - 1, seq: 2, book: book(48.0, 50.0) });
+        assert!(matches!(
+            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 5 * NS, spine: spine(0.58, 145.0, 0.0), allowed_side: Side::BuyUp }),
+            CoreAction::PlaceTaker(_)
+        ));
+        // 4s later (inside 60s trade cooldown, with fresh book), another breakout MUST be suppressed.
+        core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 8 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 9 * NS - 1, seq: 3, book: book(48.0, 50.0) });
+        assert_eq!(
+            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 9 * NS, spine: spine(0.62, 141.0, 0.0), allowed_side: Side::BuyUp }),
+            CoreAction::None
+        );
     }
 }

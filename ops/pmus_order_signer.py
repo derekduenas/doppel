@@ -39,8 +39,11 @@ ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
 
 def load_credential(cred_path: Path) -> tuple[str, Ed25519PrivateKey]:
     doc = json.loads(cred_path.read_text(encoding="utf-8"))
-    access_key = str(doc["access_key"]).strip()
-    raw = base64.b64decode(str(doc["private_key_b64"]).strip())
+    access_key = str(doc.get("access_key") or doc.get("key_id") or "").strip()
+    priv_b64 = str(doc.get("private_key_b64") or doc.get("secret_key") or "").strip()
+    if not priv_b64:
+        raise ValueError("credential JSON must contain private_key_b64 (or secret_key)")
+    raw = base64.b64decode(priv_b64)
     if len(raw) == 64:
         raw = raw[:32]
     if len(raw) != 32:
