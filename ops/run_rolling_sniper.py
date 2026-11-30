@@ -239,9 +239,9 @@ def summarize_window_journal(
         leg_px = avg_px if (avg_px is not None and 0.0 < avg_px < 1.0) else limit_px
         if leg_px > 1.0:
             leg_px /= 100.0
-        up_px = leg_px if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_LONG") else (1.0 - leg_px)
+        up_px = leg_px
         signed_q = qty if intent in ("ORDER_INTENT_BUY_LONG", "ORDER_INTENT_SELL_SHORT") else -qty
-        fee = _pmus_fee_usd(leg_px, qty, rebated=rebated_fees)
+        fee = _pmus_fee_usd(up_px, qty, rebated=rebated_fees)
         net_pos_up += signed_q
         cash_flow_usd -= signed_q * up_px + fee
         fees_usd += fee

@@ -297,6 +297,7 @@ pub mod http {
                     eprintln!("pmus_order_telemetry: sign_us={sign_us} http_ms={http_ms:.2} status={}", status.as_u16());
                 }
                 if !status.is_success() {
+                    let snippet: String = text.replace(['\r', '\n'], " ").chars().take(300).collect();
                     if is_pmus_order {
                         if let Ok(mut guard) = self.journal.lock() {
                             if let Some(f) = guard.as_mut() {
@@ -307,13 +308,14 @@ pub mod http {
                                         "mode": "live", "ts_ns": wall_ns(), "venue": "Pmus",
                                         "method": req.method, "path": req.path, "body": req.body,
                                         "status": status.as_u16(), "sign_us": sign_us, "http_ms": http_ms,
+                                        "error_body": snippet,
                                     })
                                 );
                                 let _ = f.flush();
                             }
                         }
                     }
-                    return Err(format!("http {status}"));
+                    return Err(format!("http {status}: {snippet}"));
                 }
                 let parsed: Value = if text.trim().is_empty() {
                     json!({})
