@@ -1,14 +1,16 @@
 [Unit]
 Description=DOPPEL host-isolated PM US REST order signer (allowlisted trading & reconcile paths only)
+ConditionPathExists=/etc/credstore.encrypted/pmus-riskd-retail-trading-key.cred
 After=network-online.target
 
 [Service]
 Type=simple
-User=pmus-riskd-signer
+DynamicUser=yes
+User=pmus-riskd-order-signer
 Group=pmus-order-exec
 RuntimeDirectory=pmus-riskd-order-signer
 RuntimeDirectoryMode=0750
-LoadCredential=pmus-trading-key:/etc/doppel/riskd/pmus-trading-key.json
+LoadCredentialEncrypted=pmus-retail-trading-key:/etc/credstore.encrypted/pmus-riskd-retail-trading-key.cred
 ExecStart=/opt/doppel/.venv/bin/python /opt/doppel/ops/pmus_order_signer.py --socket /run/pmus-riskd-order-signer/orders.sock
 Restart=on-failure
 RestartSec=2
@@ -17,6 +19,9 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 RestrictAddressFamilies=AF_UNIX
+UMask=0077
+LimitCORE=0
+MemoryMax=64M
 
 [Install]
 WantedBy=multi-user.target
