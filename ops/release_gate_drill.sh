@@ -19,8 +19,12 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/doppel-drill.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/4] Binary checksum & --self-test"
-shasum -a 256 "$BIN"
+echo "[1/5] Binary checksum & --self-test"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$BIN"
+else
+  shasum -a 256 "$BIN"
+fi
 "$BIN" --self-test
 
 echo "[2/4] Refuse --mode live without --arming (expect exit 2)"

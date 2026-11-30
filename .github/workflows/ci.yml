@@ -315,4 +315,17 @@ jobs:
           name: doppel-tape-materialize-linux-x86_64-${{ github.sha }}
           path: ${{ runner.temp }}/materializer/*
           if-no-files-found: error
+      - name: Build and drill doppel-core-exec (Linux x86_64 --features live)
+        run: |
+          cargo build --release --locked --package doppel-core --features live --bin doppel-core-exec
+          bash ops/release_gate_drill.sh target/release/doppel-core-exec
+          out="$RUNNER_TEMP/core-exec"
+          install -D -m 0755 target/release/doppel-core-exec "$out/doppel-core-exec"
+          (cd "$out" && sha256sum doppel-core-exec > doppel-core-exec.sha256 && git -C "$GITHUB_WORKSPACE" rev-parse HEAD > SOURCE_COMMIT)
+      - name: Upload doppel-core-exec Linux binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: doppel-core-exec-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/core-exec/*
+          if-no-files-found: error
           retention-days: 7
