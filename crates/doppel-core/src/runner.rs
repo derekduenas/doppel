@@ -228,6 +228,7 @@ pub struct ExecutionCore {
     pos_opened_ns: Option<i64>,
     last_exit_sent_ns: i64,
     last_taker_sent_ns: i64,
+    last_taker_fill_ns: i64,
 }
 
 impl ExecutionCore {
@@ -259,6 +260,7 @@ impl ExecutionCore {
             pos_opened_ns: None,
             last_exit_sent_ns: i64::MIN / 2,
             last_taker_sent_ns: i64::MIN / 2,
+            last_taker_fill_ns: i64::MIN / 2,
             cfg,
         }
     }
@@ -414,6 +416,7 @@ impl ExecutionCore {
                 self.pos_opened_ns = None;
                 self.last_exit_sent_ns = i64::MIN / 2;
                 self.last_taker_sent_ns = i64::MIN / 2;
+                self.last_taker_fill_ns = i64::MIN / 2;
                 CoreAction::None
             }
             MarketEvent::PmusFeedReset { ts_ns } => {
@@ -520,6 +523,7 @@ impl ExecutionCore {
             self.pos_opened_ns = None;
         } else if prev_pos.abs() < 1e-6 || prev_pos.signum() != self.internal_pos.signum() {
             self.pos_opened_ns = Some(ts_ns);
+            self.last_taker_fill_ns = ts_ns;
         }
         self.internal_cash_usd -= signed * price_up_c / 100.0 + fee;
         self.cum_pmus_fees_usd += fee;
@@ -655,8 +659,11 @@ impl ExecutionCore {
             }
         }
 
+        let miss_retry_ns = (10 * NS).min(self.cfg.taker_cooldown_ns.max(0));
         if self.cfg.enable_taker
-            && (self.cfg.taker_cooldown_ns <= 0 || ts_ns.saturating_sub(self.last_taker_sent_ns) >= self.cfg.taker_cooldown_ns)
+            && (self.cfg.taker_cooldown_ns <= 0
+                || (ts_ns.saturating_sub(self.last_taker_fill_ns) >= self.cfg.taker_cooldown_ns
+                    && ts_ns.saturating_sub(self.last_taker_sent_ns) >= miss_retry_ns))
         {
             if let Some(intent) = eval_taker_snipe_directed(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns, allowed_side) {
                 if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(intent)) {
@@ -1101,11 +1108,53 @@ mod tests {
             core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 5 * NS, spine: spine(0.58, 145.0, 0.0), allowed_side: Side::BuyUp }),
             CoreAction::PlaceTaker(_)
         ));
-        // 4s later (inside 60s trade cooldown, with fresh book), another breakout MUST be suppressed.
+        // 4s later (inside 10s miss retry debounce), another breakout is suppressed.
         core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 8 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 9 * NS - 1, seq: 3, book: book(48.0, 50.0) });
         assert_eq!(
             core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 9 * NS, spine: spine(0.62, 141.0, 0.0), allowed_side: Side::BuyUp }),
+            CoreAction::None
+        );
+        // 11s after an UNFILLED IOC miss (still inside 60s full cooldown), bot MUST re-arm and fire again!
+        core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 12 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
+        core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 15 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 16 * NS - 1, seq: 4, book: book(48.0, 50.0) });
+        assert!(matches!(
+            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 16 * NS, spine: spine(0.62, 134.0, 0.0), allowed_side: Side::BuyUp }),
+            CoreAction::PlaceTaker(_)
+        ));
+        // Once an opening FILL arrives, the full 60s cooldown arms (suppressed even 15s later after flat!).
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 16 * NS + 10,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 50.0,
+            qty: 10.0,
+            fee_usd: 0.17,
+        });
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 18 * NS,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 55.0,
+            qty: 10.0,
+            fee_usd: 0.17,
+        });
+        for k in (20..=32).step_by(4) {
+            core.on_event(MarketEvent::ReconcileSnapshot {
+                ts_ns: T0 + k * NS,
+                venue: Venue::Pmus,
+                venue_pos: 0.0,
+                venue_cash_usd: 100.16,
+            });
+        }
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 32 * NS, seq: 5, book: book(48.0, 50.0) });
+        assert_eq!(
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 32 * NS + 1,
+                spine: spine(0.64, 118.0, 0.0),
+                allowed_side: Side::BuyUp
+            }),
             CoreAction::None
         );
     }
