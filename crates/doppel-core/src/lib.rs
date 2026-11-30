@@ -16,6 +16,7 @@
 pub mod auth_feeds;
 pub mod engines;
 pub mod fair_spine;
+pub mod feed_producer;
 pub mod live_runtime;
 pub mod markout_ssm;
 pub mod oms;

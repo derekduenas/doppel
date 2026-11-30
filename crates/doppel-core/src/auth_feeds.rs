@@ -1,9 +1,9 @@
 //! WebSocket book-frame decoders (PM US `marketData`, Kalshi `orderbook_snapshot`) and, behind the
-//! `live` feature only, Kalshi request signing.
+//! `live` feature only, venue request signing (Kalshi REST + host-isolated PM US REST Unix-socket signer).
 //!
-//! There is deliberately no PM US REST signer: the host signer (`pmus-riskd-market-signer`) signs only
-//! the market-data WebSocket handshake (`sign-market-ws`), and the retail trading key must never be used
-//! (audit H2). PM US order requests therefore cannot be authenticated by this crate; live mode refuses.
+//! PM US auth never holds a raw trading key in-process: it requests per-request `X-PM-*` headers
+//! from a dedicated host order-signer Unix socket (`/run/pmus-riskd-order-signer/orders.sock`),
+//! isolated from the market-data WS signer (`/run/pmus-riskd-market-signer/markets.sock`).
 
 use serde_json::Value;
 
@@ -12,7 +12,15 @@ use crate::runner::MarketEvent;
 
 #[cfg(feature = "live")]
 pub mod signing {
+    use std::path::Path;
+    use std::time::Duration;
+
     use doppel_tape::kalshi::Credential as KalshiCredential;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    pub const DEFAULT_PMUS_ORDER_SIGNER_SOCK: &str = "/run/pmus-riskd-order-signer/orders.sock";
+    pub const PMUS_HEADER_NAMES: [&str; 3] = ["X-PM-Access-Key", "X-PM-Timestamp", "X-PM-Signature"];
 
     /// Signed Kalshi REST headers. The signature covers timestamp + method + path.
     pub fn sign_kalshi_http_headers(cred: &KalshiCredential, method: &str, path: &str, now_ms: i64) -> Vec<(String, String)> {
@@ -23,6 +31,57 @@ pub mod signing {
             ("KALSHI-ACCESS-TIMESTAMP".into(), ts_ms),
             ("KALSHI-ACCESS-SIGNATURE".into(), sig),
         ]
+    }
+
+    fn validate_pmus_rest_target(method: &str, path: &str) -> Result<String, String> {
+        if !matches!(method, "GET" | "POST" | "DELETE") {
+            return Err(format!("unsupported PM US method {method:?}"));
+        }
+        let clean = path.split('?').next().unwrap_or(path);
+        if !clean.starts_with('/') || clean.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
+            return Err("invalid PM US REST path".into());
+        }
+        Ok(clean.to_string())
+    }
+
+    /// Ask the host-isolated PM US order signer on a Unix socket for fresh `X-PM-*` headers.
+    /// Wire protocol: request `sign-rest\t<METHOD>\t<PATH>\n` -> reply `access_key\tts_ms\tsignature\n`.
+    /// Error messages never echo any bytes returned by the signer.
+    pub async fn fetch_pmus_rest_headers(
+        sock: &Path,
+        method: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>, String> {
+        let clean_path = validate_pmus_rest_target(method, path)?;
+        let req_line = format!("sign-rest\t{method}\t{clean_path}\n");
+        let mut s = tokio::time::timeout(timeout, UnixStream::connect(sock))
+            .await
+            .map_err(|_| "pmus order signer connect failed: Timeout".to_string())?
+            .map_err(|e| format!("pmus order signer connect failed: {:?}", e.kind()))?;
+        let mut line = Vec::new();
+        let io = async {
+            s.write_all(req_line.as_bytes()).await?;
+            let mut r = BufReader::new(&mut s);
+            r.read_until(b'\n', &mut line).await
+        };
+        tokio::time::timeout(timeout, io)
+            .await
+            .map_err(|_| "pmus order signer read failed: Timeout".to_string())?
+            .map_err(|e| format!("pmus order signer read failed: {:?}", e.kind()))?;
+        if !line.ends_with(b"\n") {
+            return Err("pmus order signer reply malformed".into());
+        }
+        let body = line.strip_suffix(b"\n").unwrap();
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        let parts: Vec<&[u8]> = body.split(|b| *b == b'\t').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) || !parts[1].iter().all(u8::is_ascii_digit) {
+            return Err("pmus order signer reply malformed".into());
+        }
+        if parts.iter().any(|p| p.iter().any(|b| !(0x20..0x7f).contains(b))) {
+            return Err("pmus order signer reply has invalid characters".into());
+        }
+        Ok(PMUS_HEADER_NAMES.iter().zip(parts).map(|(n, p)| (n.to_string(), String::from_utf8(p.to_vec()).expect("ascii"))).collect())
     }
 }
 
@@ -157,5 +216,56 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn pmus_rest_signer_socket_validates_and_signs() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("doppel-pmus-signer-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("orders.sock");
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = UnixListener::bind(&sock).expect("bind unix sock");
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                let mut r = BufReader::new(&mut stream);
+                r.read_line(&mut line).await.unwrap();
+                if line == "sign-rest\tPOST\t/v1/orders\n" {
+                    stream.write_all(b"key-123\t1796000400000\tsig-abc\n").await.unwrap();
+                } else {
+                    stream.write_all(b"bad-reply\n").await.unwrap();
+                }
+            }
+        });
+
+        let headers = signing::fetch_pmus_rest_headers(&sock, "POST", "/v1/orders?foo=bar", Duration::from_secs(1))
+            .await
+            .expect("valid signed headers");
+        assert_eq!(
+            headers,
+            vec![
+                ("X-PM-Access-Key".into(), "key-123".into()),
+                ("X-PM-Timestamp".into(), "1796000400000".into()),
+                ("X-PM-Signature".into(), "sig-abc".into()),
+            ]
+        );
+
+        let err = signing::fetch_pmus_rest_headers(&sock, "GET", "/v1/account/balances", Duration::from_secs(1))
+            .await
+            .expect_err("malformed signer reply must fail");
+        assert!(!err.contains("bad-reply"), "error must not echo signer bytes: {err}");
+
+        assert!(signing::fetch_pmus_rest_headers(&sock, "PUT", "/v1/orders", Duration::from_secs(1)).await.is_err());
+        assert!(signing::fetch_pmus_rest_headers(&sock, "POST", "v1/orders", Duration::from_secs(1)).await.is_err());
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

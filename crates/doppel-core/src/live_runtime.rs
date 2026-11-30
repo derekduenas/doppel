@@ -129,23 +129,33 @@ impl WireTransport for ShadowJournalTransport {
 
 #[cfg(feature = "live")]
 pub mod http {
-    //! Real HTTP transport. Built only with `--features live`. It signs Kalshi requests with a
-    //! credential the operator supplies and REFUSES to construct for PM US, because no PM US REST signer
-    //! is available (see `auth_feeds`).
+    //! Real HTTP transport. Built only with `--features live`.
+    //! - Kalshi requests are signed with an operator-supplied credential.
+    //! - PM US requests are signed via a host-isolated Unix-socket order signer (`pmus_signer_sock`);
+    //!   construction refuses fail-closed if PM US is enabled without a live signer socket path.
     use super::*;
     use crate::transport::{KALSHI_REST_BASE, PMUS_REST_BASE};
 
     pub struct HttpVenueTransport {
         client: reqwest::Client,
         kalshi: Option<doppel_tape::kalshi::Credential>,
+        pmus_signer_sock: Option<PathBuf>,
+        signer_timeout: Duration,
     }
 
     impl HttpVenueTransport {
-        pub fn new(venues: &[Venue], kalshi: Option<doppel_tape::kalshi::Credential>) -> Result<Self, String> {
+        pub fn new(
+            venues: &[Venue],
+            kalshi: Option<doppel_tape::kalshi::Credential>,
+            pmus_signer_sock: Option<PathBuf>,
+        ) -> Result<Self, String> {
             if venues.contains(&Venue::Pmus) {
-                return Err("refused: no PM US REST order signer exists (the market-data signer signs only the \
-                            WebSocket handshake, and the retail trading key must not be used)"
-                    .into());
+                let Some(ref sock) = pmus_signer_sock else {
+                    return Err("refused: PM US live mode requires --pmus-signer-sock pointing to the host order signer socket".into());
+                };
+                if !sock.exists() {
+                    return Err(format!("refused: PM US order signer socket does not exist at {}", sock.display()));
+                }
             }
             if venues.contains(&Venue::Kalshi) && kalshi.is_none() {
                 return Err("refused: Kalshi requires a trading credential".into());
@@ -155,7 +165,7 @@ pub mod http {
                 .user_agent("doppel-core-exec/0.2")
                 .build()
                 .map_err(|e| e.to_string())?;
-            Ok(Self { client, kalshi })
+            Ok(Self { client, kalshi, pmus_signer_sock, signer_timeout: Duration::from_millis(1500) })
         }
     }
 
@@ -177,11 +187,21 @@ pub mod http {
                 for (k, v) in &req.headers {
                     b = b.header(*k, v);
                 }
-                if req.venue == Venue::Kalshi {
-                    let cred = self.kalshi.as_ref().ok_or("no Kalshi credential")?;
-                    let path = req.path.split('?').next().unwrap_or(&req.path);
-                    for (k, v) in crate::auth_feeds::signing::sign_kalshi_http_headers(cred, req.method, path, wall_ns() / 1_000_000) {
-                        b = b.header(k, v);
+                match req.venue {
+                    Venue::Pmus => {
+                        let sock = self.pmus_signer_sock.as_ref().ok_or("no PM US order signer socket")?;
+                        let headers =
+                            crate::auth_feeds::signing::fetch_pmus_rest_headers(sock, req.method, &req.path, self.signer_timeout).await?;
+                        for (k, v) in headers {
+                            b = b.header(k, v);
+                        }
+                    }
+                    Venue::Kalshi => {
+                        let cred = self.kalshi.as_ref().ok_or("no Kalshi credential")?;
+                        let path = req.path.split('?').next().unwrap_or(&req.path);
+                        for (k, v) in crate::auth_feeds::signing::sign_kalshi_http_headers(cred, req.method, path, wall_ns() / 1_000_000) {
+                            b = b.header(k, v);
+                        }
                     }
                 }
                 let resp = b.send().await.map_err(|e| format!("send: {e}"))?;
