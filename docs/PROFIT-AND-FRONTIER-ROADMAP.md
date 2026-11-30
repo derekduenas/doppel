@@ -1,5 +1,8 @@
 # DOPPEL · Profit-Machine & Frontier-Intelligence Roadmap
 
+> Status 2026-11-30: ideas, not commitments. Nothing here is preregistered, and no item may change an
+> acceptance rule without a preregistration. See `docs/V4-SYSTEMS-AUDIT-20261130.md`.
+
 Saved from the 2026-11-29 layer-by-layer code audit. This document captures the post-freeze architecture upgrades needed to turn DOPPEL from a rigorous research lab into a **world-class, self-evolving, frontier-intelligent trading system**.
 
 ---
@@ -31,7 +34,7 @@ Saved from the 2026-11-29 layer-by-layer code audit. This document captures the 
   - **Portfolio-level netting & orthogonality:** Enforce pairwise return correlation $\rho < 0.30$ across active genomes; net opposing orders internally before hitting the exchange; size with uncertainty-scaled fractional Kelly.
 
 ### 5. Separate Production Recording From Research Compute
-- Keep Apex strictly for production recording + paper/live execution. Offload Layer 1 absorption, Layer 5 exams, and simulator sweeps to dedicated burst compute + the Rust `intlbook`/`ordermatch` port.
+- Keep Apex for production recording and paper. **Not planned (owner, 2026-11-30): no AWS, no Modal, no other burst or paid compute.** Heavy jobs run on Apex at low priority or on free GitHub Actions.
 
 ### 6. Close the Feedback Loop With Our Own Decision Journals
 - Feed our own hash-chained `paper/runtime.py` decision journals (100% ground-truth posts, cancels, skips, fills) back into `orderreplay.py` to calibrate fill/queue models to <1% error.

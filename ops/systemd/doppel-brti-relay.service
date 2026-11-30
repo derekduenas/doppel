@@ -1,4 +1,4 @@
-# DOPPEL raw-BRTI relay. FILE ONLY: not installed (the lead installs it via ops/deploy.sh).
+# DOPPEL raw-BRTI relay. Installed by ops/install-desk.sh (the lead runs it after ops/deploy.sh).
 # PERELMAN's stream directory is 0700/0600, owned by PERELMAN's DynamicUser; its permissions stay as
 # they are. This unit reads it with CAP_DAC_READ_SEARCH only, sees nothing else under
 # /var/lib/private, has no network, and writes only the relay output directory, which
@@ -42,6 +42,7 @@ SystemCallFilter=@system-service
 MemoryMax=128M
 CPUQuota=20%
 Nice=5
+OOMScoreAdjust=300
 
 [Install]
 WantedBy=multi-user.target

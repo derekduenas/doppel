@@ -1,7 +1,9 @@
 [Unit]
 Description=DOPPEL M0 tape recorders (intl CLOB shards, RTDS x2, PM US REST+WS, Kalshi books+BRTI, spot)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target pmus-riskd-market-signer.service
+# The PM US market-data signer must start with the recorder: without it pmus_ws_5m/15m record nothing
+# while this unit still looks healthy (2026-11-28 13:15 to 2026-11-29 23:47 UTC, audit C1).
+Wants=network-online.target pmus-riskd-market-signer.service
 
 [Service]
 Type=simple

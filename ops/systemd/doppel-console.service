@@ -1,21 +1,53 @@
+# DOPPEL desk console: live market data and paper trading on 127.0.0.1:8787 (reach it with
+#   ssh -N -L 8787:127.0.0.1:8787 atlas-do   then open http://127.0.0.1:8787).
+# Installed by ops/install-desk.sh. Read-only on the tape, the paper journals and the release; it can
+# write only the paper control directory (kill files). No credentials, no outbound network: loopback only.
 [Unit]
-Description=DOPPEL v4 Unified Control Plane & Live Ops Console
-After=network-online.target doppel-core.service
-Wants=network-online.target
+Description=DOPPEL desk console (live market data + paper trading, no orders)
+After=doppel-tape.service
 
 [Service]
 Type=simple
-DynamicUser=yes
-StateDirectory=doppel-console
-LoadCredential=arm-secret:/etc/doppel/creds/arm-secret
-LoadCredential=alerts-config.json:/etc/doppel/creds/alerts-config.json
-ExecStart=/opt/doppel/.venv/bin/python -m doppel.desk.console
+User=doppel
+WorkingDirectory=/opt/doppel
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/doppel/.venv/bin/python -m doppel.desk.console \
+  --tape /mnt/volume_nyc1_1793485122853/doppel/tape \
+  --paper /mnt/volume_nyc1_1793485122853/doppel/paper \
+  --control /mnt/volume_nyc1_1793485122853/doppel/paper-control \
+  --repo /opt/doppel \
+  --host 127.0.0.1 --port 8787
 Restart=on-failure
-RestartSec=3s
-NoNewPrivileges=yes
-PrivateTmp=yes
+RestartSec=5
+CPUQuota=40%
+CPUWeight=20
+MemoryHigh=384M
+MemoryMax=512M
+Nice=10
+OOMScoreAdjust=500
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=true
+PrivateTmp=true
+InaccessiblePaths=-/etc/edge-engine -/etc/atlas -/etc/doppel -/etc/credstore.encrypted -/var/lib/private
+ReadOnlyPaths=/mnt/volume_nyc1_1793485122853/doppel
+ReadWritePaths=/mnt/volume_nyc1_1793485122853/doppel/paper-control
 
 [Install]
 WantedBy=multi-user.target

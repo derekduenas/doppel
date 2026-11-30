@@ -603,3 +603,23 @@ def test_cli_run_until_then_resume(tmp_path):
     assert kinds(recs, "settle")
     assert paper_main(base + ["--until", str(S + 400)]) == 0      # resumes the same journal
     assert kinds(journal.load(jdir), "resume")
+
+
+def test_from_now_if_new_starts_once_then_resumes(tmp_path):
+    g = maker()
+    data = tmp_path / "data"
+    tape = Tape(data, market(1))
+    tape.until(10**20)
+    tape.close()
+    gp = tmp_path / "g.json"
+    gp.write_bytes(orjson.dumps(to_dict(g)))
+    jdir = tmp_path / "j"
+    base = ["run", "--genome", str(gp), "--data", str(data), "--journal", str(jdir), "--grace-s", "0",
+            "--opening", "published", "--registry", str(REPO), "--poll-s", "0", "--from-now-if-new",
+            "--until", str(S + 400)]
+    assert paper_main(base) == 0
+    first = sorted(p.name for p in jdir.glob("journal-*.jsonl"))
+    assert first and kinds(journal.load(jdir), "run")
+    assert paper_main(base) == 0                                   # resumes: no second run record
+    recs = journal.load(jdir)
+    assert len(kinds(recs, "run")) == 1 and kinds(recs, "resume")

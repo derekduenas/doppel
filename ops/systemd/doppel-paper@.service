@@ -1,14 +1,15 @@
-# DOPPEL paper runtime for one sealed genome (instance = genome name). FILE ONLY: not installed.
-# The lead installs it through ops/deploy.sh after review. Paper only: the unit has no network at
+# DOPPEL paper runtime for one sealed, registered genome (instance = genome name). Installed by
+# ops/install-desk.sh (run by the lead after ops/deploy.sh), which refuses unregistered genomes. Paper only: the unit has no network at
 # all (no address family, private network namespace), no credentials, no market-data group and no
 # view of the credential directories, so it cannot reach any venue even by mistake. It reads the tape
 # and the BRTI relay's output read-only and writes only its own journal directory.
 #   genome:  /mnt/volume_nyc1_1793485122853/doppel/paper/%i/genome.json  (copy of the sealed genome)
 #   journal: /mnt/volume_nyc1_1793485122853/doppel/paper/%i/              (journal-*.jsonl, checkpoints/)
-#   halt:    touch .../paper/%i/KILL (this genome) or .../paper/KILL (every paper run)
+#   halt:    .../paper-control/%i.KILL (this genome) or .../paper-control/ALL.KILL (every paper run); the desk
+#            console writes these. .../paper/%i/KILL also halts it (manual).
 # --opening must be the genome's bound protocol rule (the runtime checks registry/genomes.jsonl and
-# refuses otherwise): received_raw for H1-H4. First start needs --from-now once (a new journal):
-#   systemctl edit doppel-paper@NAME   (add --from-now for the very first start only)
+# refuses otherwise): received_raw for H1-H4. --from-now-if-new starts a new journal only when the
+# directory has none, so the first start needs no drop-in and a restart always resumes.
 # Raw BRTI comes from doppel-brti-relay's output (PERELMAN's own directory is private to its user).
 [Unit]
 Description=DOPPEL paper runtime (genome %i) on the live tape, no orders
@@ -23,11 +24,12 @@ ExecStart=/opt/doppel/.venv/bin/doppel-paper run \
   --genome /mnt/volume_nyc1_1793485122853/doppel/paper/%i/genome.json \
   --data /mnt/volume_nyc1_1793485122853/doppel/tape \
   --journal /mnt/volume_nyc1_1793485122853/doppel/paper/%i \
+  --from-now-if-new \
   --opening received_raw \
   --registry /opt/doppel \
   --perelman /mnt/volume_nyc1_1793485122853/doppel/perelman-relay \
-  --kill-file /mnt/volume_nyc1_1793485122853/doppel/paper/%i/KILL \
-  --kill-file /mnt/volume_nyc1_1793485122853/doppel/paper/KILL
+  --kill-file /mnt/volume_nyc1_1793485122853/doppel/paper-control/%i.KILL \
+  --kill-file /mnt/volume_nyc1_1793485122853/doppel/paper-control/ALL.KILL
 # An invalid or unbound-mismatched genome (2), a journal that fails recovery, or a tape failure (3)
 # must not restart-loop. A halted run with every window settled exits 0 and stays down.
 Restart=on-failure
@@ -37,6 +39,9 @@ CPUQuota=50%
 MemoryHigh=512M
 MemoryMax=1G
 Nice=10
+# Research yields to the recorder: lower CPU share, and the OOM killer takes paper before recorders.
+CPUWeight=20
+OOMScoreAdjust=500
 NoNewPrivileges=true
 PrivateNetwork=true
 RestrictAddressFamilies=none
@@ -59,6 +64,7 @@ PrivateTmp=true
 InaccessiblePaths=-/etc/edge-engine -/etc/atlas -/etc/doppel -/etc/credstore.encrypted
 ReadOnlyPaths=/mnt/volume_nyc1_1793485122853/doppel/tape
 ReadOnlyPaths=/mnt/volume_nyc1_1793485122853/doppel/perelman-relay
+ReadOnlyPaths=-/mnt/volume_nyc1_1793485122853/doppel/paper-control
 ReadWritePaths=/mnt/volume_nyc1_1793485122853/doppel/paper/%i
 
 [Install]

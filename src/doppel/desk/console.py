@@ -1,28 +1,34 @@
-"""DOPPEL v4 Unified Control Plane Daemon & Institutional Command Center v2.
+"""DOPPEL desk console: live market data and paper trading, read-only except for the paper kill switch.
 
-Zero-dependency HTTP/SSE server exposing:
-- ``GET /``                   : 60 FPS HTML5 Canvas + SSE Institutional Command Center.
-- ``GET /api/state``          : Point-in-time JSON telemetry snapshot.
-- ``GET /api/stream``         : Server-Sent Events (SSE) push stream (500 ms cadence).
-- ``POST /api/engine/toggle`` : Granular Engine A/B/C circuit-breaker toggles.
-- ``POST /api/genome/action`` : Per-genome pause / resume / demote controls.
-- ``POST /api/kill``          : Atomic global ``riskd`` KILL latch (disarms all genomes).
-- ``POST /api/arm``           : HMAC-SHA256 authenticated owner arming gate.
+    python -m doppel.desk.console --tape TAPE --paper PAPER_ROOT --control CONTROL_DIR --repo /opt/doppel
+
+What it serves (127.0.0.1 only; reach it through an SSH tunnel):
+- ``GET /``            the page (``console_ui.py``), no external resources, strict CSP.
+- ``GET /api/state``   one JSON snapshot, rebuilt once a second by a background thread.
+- ``GET /api/stream``  the same snapshot as Server-Sent Events, once a second.
+- ``POST /api/kill``   halt paper runtimes: writes ``CONTROL_DIR/ALL.KILL`` or ``CONTROL_DIR/<name>.KILL``,
+  which every ``doppel-paper@`` unit watches. Success means the file was written; the page then shows each
+  runtime's own journal confirming the halt. A halt is permanent for that journal.
+
+There is no order path, no arming, no credential and no simulated P&L here. Market data is what the
+recorder received (``live_feed.py``). Paper numbers are what the paper journals say (``paper_view.py``).
+
+Requests are accepted only with a ``Host`` of 127.0.0.1/localhost on the serving port (blocks DNS
+rebinding). ``POST /api/kill`` also needs ``Content-Type: application/json`` and the header
+``X-Doppel-Desk: kill``, which a cross-site page cannot send without a CORS preflight this server never
+answers, and an ``Origin`` (when present) on the same host.
 """
 
 from __future__ import annotations
 
-import copy
-import hashlib
-import hmac
-import math
+import argparse
 import os
-import random
+import re
+import secrets
+import signal
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,879 +36,261 @@ from typing import Any
 
 import orjson
 
-from .console_ui import COMMAND_CENTER_HTML
+from .console_ui import page
+from .live_feed import LiveFeed
+from .paper_view import PaperDesk
 
-SCHEMA = "doppel.control-plane/v1"
-
-
-def _utc_hms() -> str:
-    return datetime.now(timezone.utc).strftime("%H:%M:%S")
-
-
-def _default_telemetry() -> dict[str, Any]:
-    return {
-        "fair_series": [
-            {"bid_c": 48.0, "ask_c": 50.0, "p_star_c": 49.4, "kalshi_c": 49.6, "edge_c": 0.4}
-            for _ in range(40)
-        ],
-        "markout_curve": {
-            "labels": ["-2s", "0", "+500ms", "+2s", "+10s", "+60s"],
-            "doppel": [0.0, 0.0, 0.85, 1.65, 2.30, 2.85],
-            "snipers": [-0.3, 0.0, 0.65, 1.35, 1.90, 2.15],
-            "donors": [0.2, 0.0, -0.95, -1.85, -2.40, -2.90],
-        },
-        "l2_book": {
-            "pmus_bids": [[48.0, 140.0], [47.0, 260.0], [46.0, 410.0], [45.0, 320.0], [44.0, 500.0]],
-            "pmus_asks": [[50.0, 115.0], [51.0, 240.0], [52.0, 380.0], [53.0, 290.0], [54.0, 460.0]],
-            "kalshi_bids": [[48.0, 120.0], [47.0, 210.0], [46.0, 350.0], [45.0, 280.0], [44.0, 400.0]],
-            "kalshi_asks": [[50.0, 130.0], [51.0, 200.0], [52.0, 310.0], [53.0, 270.0], [54.0, 390.0]],
-            "s6_arb_lock_c": 0.25,
-        },
-        "latency_hist": {
-            "p50_ns": 205,
-            "p95_ns": 340,
-            "p99_ns": 485,
-            "buckets": [
-                {"label": "<250n", "count": 64},
-                {"label": "<500n", "count": 26},
-                {"label": "<1us", "count": 7},
-                {"label": "<5us", "count": 2},
-                {"label": "<50us", "count": 1},
-                {"label": "<1ms", "count": 0},
-                {"label": "<10m", "count": 0},
-            ],
-        },
-        "pnl_summary": {
-            "total_net_usd": 0.0,
-            "realized_usd": 0.0,
-            "unrealized_usd": 0.0,
-            "fees_usd": 0.0,
-            "liquidity_rewards_usd": 0.0,
-            "win_rate_pct": 0.0,
-            "total_fills": 0,
-            "by_engine": {"engine_b": 0.0, "engine_a": 0.0, "engine_c": 0.0},
-        },
-        "pnl_series": [
-            {"total": 0.0, "engine_b": 0.0, "engine_a": 0.0, "engine_c": 0.0}
-            for _ in range(30)
-        ],
-        "open_orders": [],
-        "recent_fills": [],
-    }
+SCHEMA = "doppel.desk-console/v2"
+NS = 1_000_000_000
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
+MAX_STREAMS = 6
+TICK_S = 1.0
 
 
-def _empty_live_telemetry() -> dict[str, Any]:
-    """Zero-fabrication telemetry for non-demo live/shadow mode until real feeds arrive."""
-    return {
-        "fair_series": [],
-        "markout_curve": {"labels": ["-2s", "0", "+500ms", "+2s", "+10s", "+60s"], "doppel": [], "snipers": [], "donors": []},
-        "l2_book": {"pmus_bids": [], "pmus_asks": [], "kalshi_bids": [], "kalshi_asks": [], "s6_arb_lock_c": None},
-        "latency_hist": {"p50_ns": None, "p95_ns": None, "p99_ns": None, "buckets": []},
-        "pnl_summary": {
-            "total_net_usd": 0.0,
-            "realized_usd": 0.0,
-            "unrealized_usd": 0.0,
-            "fees_usd": 0.0,
-            "liquidity_rewards_usd": 0.0,
-            "win_rate_pct": 0.0,
-            "total_fills": 0,
-            "by_engine": {"engine_b": 0.0, "engine_a": 0.0, "engine_c": 0.0},
-        },
-        "pnl_series": [],
-        "open_orders": [],
-        "recent_fills": [],
-    }
-
-
-@dataclass
-class ControlPlaneState:
-    kill_file: Path
-    arm_secret: bytes
-    demo_mode: bool = False
-    recorders: dict[str, dict[str, Any]] = field(default_factory=dict)
-    reconcile_status: str = "UNVERIFIED"
-    toxicity_regime: str = "Normal"
-    toxicity_vpin: float = 0.0
-    toxicity_ssm_2s_c: float = 0.0
-    toxicity_veto_count: int = 0
-    operator_cluster_count: int = 0
-    donor_radar_count: int = 0
-    donor_qualifying_count: int = 0
-    donor_expected_null: float = 0.0
-    sniper_count: int = 0
-    donor_sample: list[str] = field(default_factory=list)
-    sniper_sample: list[str] = field(default_factory=list)
-    upgrade_alerts: list[dict[str, Any]] = field(default_factory=list)
-    meta_oracle_weights: dict[str, float] = field(default_factory=dict)
-    engines: dict[str, bool] = field(
-        default_factory=lambda: {"engine_b": True, "engine_a": True, "engine_c": False}
-    )
-    ladder: list[dict[str, Any]] = field(default_factory=list)
-    telemetry: dict[str, Any] = field(default_factory=_empty_live_telemetry)
-    events: deque[dict[str, str]] = field(default_factory=lambda: deque(maxlen=120))
-    owner_armed: bool = False
-    _used_nonces: set[str] = field(default_factory=set, repr=False)
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-
-    def __post_init__(self) -> None:
-        if self.demo_mode and not self.telemetry.get("fair_series"):
-            self.telemetry = _default_telemetry()
-            self.reconcile_status = "ARMED_DEMO"
-
-    def log_event(self, kind: str, msg: str) -> None:
-        self.events.append({"time": _utc_hms(), "kind": kind, "msg": msg})
-
-    def kill_active(self) -> bool:
-        return self.kill_file.exists()
-
-    def trigger_kill(self, reason: str = "console_manual_kill") -> dict[str, Any]:
-        with self._lock:
-            # Write & fsync the durable KILL latch FIRST before mutating state or claiming success.
-            self.kill_file.parent.mkdir(parents=True, exist_ok=True)
-            payload = orjson.dumps(
-                {"reason": reason, "ts_ns": time.time_ns()}, option=orjson.OPT_SORT_KEYS
-            ) + b"\n"
-            tmp = self.kill_file.with_suffix(".tmp")
-            with tmp.open("wb") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            tmp.replace(self.kill_file)
-
-            self.owner_armed = False
-            self.reconcile_status = "KILL_LATCH_WRITTEN_UNRESOLVED"
-            for k in self.engines:
-                self.engines[k] = False
-            for row in self.ladder:
-                row["owner_armed"] = False
-            self.log_event(
-                "KILL",
-                f"Durable KILL latch written ({reason}) -> awaiting runtime cancel confirmation",
-            )
-            return self.snapshot_unlocked()
-
-    def toggle_engine(self, engine: str, enabled: bool) -> tuple[bool, dict[str, Any]]:
-        with self._lock:
-            if engine not in self.engines:
-                return False, self.snapshot_unlocked()
-            if enabled and self.kill_active():
-                return False, self.snapshot_unlocked()
-            self.engines[engine] = bool(enabled)
-            self.log_event("ENGINE", f"{engine} {'ENABLED' if enabled else 'PAUSED'}")
-            return True, self.snapshot_unlocked()
-
-    def genome_action(self, genome_id: str, action: str) -> tuple[bool, dict[str, Any]]:
-        with self._lock:
-            for row in self.ladder:
-                if row.get("genome_id") == genome_id:
-                    if action == "demote":
-                        row["tier"] = "DEMOTED"
-                        row["owner_armed"] = False
-                        row["allocation_usd"] = 0.0
-                    elif action == "pause":
-                        row["watchdog"] = "PAUSED"
-                        row["allocation_usd"] = 0.0
-                    elif action == "resume" and not self.kill_active():
-                        row["tier"] = "SHADOW"
-                        row["watchdog"] = "UNARMED"
-                    else:
-                        return False, self.snapshot_unlocked()
-                    self.log_event("ENGINE", f"Genome {genome_id} -> {action.upper()}")
-                    return True, self.snapshot_unlocked()
-            return False, self.snapshot_unlocked()
-
-    def verify_arm_token(self, token_hex: str, nonce: str) -> bool:
-        if not token_hex or not nonce:
-            return False
-        expected = hmac.new(
-            self.arm_secret, f"ARM:{nonce}".encode("utf-8"), hashlib.sha256
-        ).hexdigest()
-        return hmac.compare_digest(expected, token_hex.strip().lower())
-
-    def arm(self, token_hex: str, nonce: str) -> tuple[bool, str, dict[str, Any]]:
-        with self._lock:
-            if self.kill_active():
-                return False, "kill_latch_present", self.snapshot_unlocked()
-            if nonce in self._used_nonces:
-                return False, "nonce_replayed", self.snapshot_unlocked()
-            if not self.verify_arm_token(token_hex, nonce):
-                return False, "invalid_arm_signature", self.snapshot_unlocked()
-            if len(self._used_nonces) > 4096:
-                self._used_nonces.clear()
-            self._used_nonces.add(nonce)
-            self.owner_armed = True
-            self.log_event("RECONCILE", f"Owner cryptographic arm verified (nonce={nonce})")
-            return True, "armed", self.snapshot_unlocked()
-
-    def step_demo_telemetry(self, rng: random.Random) -> None:
-        """Advance realistic microstructure telemetry for local demo/inspection mode."""
-        with self._lock:
-            series: list[dict[str, float]] = self.telemetry["fair_series"]
-            last = series[-1]
-            kalshi_move = rng.gauss(0.0, 0.75)
-            kalshi_c = max(12.0, min(88.0, last["kalshi_c"] + kalshi_move))
-            p_star_c = max(12.0, min(88.0, 0.72 * last["p_star_c"] + 0.28 * kalshi_c + rng.gauss(0.0, 0.35)))
-            mid_c = max(12.0, min(88.0, 0.85 * ((last["bid_c"] + last["ask_c"]) * 0.5) + 0.15 * p_star_c))
-            bid_c = round(mid_c - 1.0, 1)
-            ask_c = round(mid_c + 1.0, 1)
-            edge_c = round(p_star_c - ask_c if p_star_c >= mid_c else bid_c - p_star_c, 2)
-            series.append(
-                {
-                    "bid_c": bid_c,
-                    "ask_c": ask_c,
-                    "p_star_c": round(p_star_c, 2),
-                    "kalshi_c": round(kalshi_c, 2),
-                    "edge_c": edge_c,
-                }
-            )
-            if len(series) > 80:
-                del series[: len(series) - 80]
-
-            self.toxicity_vpin = max(0.08, min(0.92, self.toxicity_vpin + rng.gauss(0.0, 0.045)))
-            self.toxicity_ssm_2s_c = round(0.9 - 1.8 * self.toxicity_vpin + rng.gauss(0.0, 0.15), 2)
-            if abs(kalshi_move) >= 1.25 or self.toxicity_vpin >= 0.72:
-                self.toxicity_regime = "ToxicVeto"
-                self.toxicity_veto_count += 1
-                self.log_event("VETO", f"ToxicityShield pulled quotes (Kalshi d={kalshi_move:+.2f}c, VPIN={self.toxicity_vpin:.2f})")
-            elif rng.random() < 0.18:
-                self.toxicity_regime = "DonorSurplus"
-                self.log_event("FILL", f"Donor Radar flow hit -> Engine A tightened spread at {p_star_c:.1f}c")
-            else:
-                self.toxicity_regime = "Normal"
-
-            # Update L2 book and S6 arb spread.
-            s6_lock = round(100.0 - bid_c - (100.0 - kalshi_c + 0.5) - 1.7, 2)
-            self.telemetry["l2_book"] = {
-                "pmus_bids": [[round(bid_c - i, 1), round(90 + rng.uniform(20, 260), 0)] for i in range(5)],
-                "pmus_asks": [[round(ask_c + i, 1), round(90 + rng.uniform(20, 260), 0)] for i in range(5)],
-                "kalshi_bids": [[round(kalshi_c - 1 - i, 1), round(80 + rng.uniform(20, 220), 0)] for i in range(5)],
-                "kalshi_asks": [[round(kalshi_c + 1 + i, 1), round(80 + rng.uniform(20, 220), 0)] for i in range(5)],
-                "s6_arb_lock_c": s6_lock,
-            }
-
-            # Update per-strategy P&L, open orders, and recent fills blotter.
-            pnl = self.telemetry["pnl_summary"]
-            if self.ladder and not self.kill_active():
-                active_rows = [r for r in self.ladder if r.get("tier") != "DEMOTED"][:6]
-                # Refresh working quotes (open orders) when Maker Engine A is enabled and not vetoed.
-                open_orders: list[dict[str, Any]] = []
-                if self.engines.get("engine_a") and self.toxicity_regime != "ToxicVeto" and active_rows:
-                    for idx, row in enumerate(active_rows[:3]):
-                        open_orders.append({
-                            "order_id": f"dpl-demo-{1000 + idx}",
-                            "strategy": row["name"],
-                            "engine": "Engine A",
-                            "venue": "PMUS",
-                            "side": "BUY UP",
-                            "price_c": round(max(1.0, p_star_c - 2.0 - idx * 0.5), 1),
-                            "qty": 25,
-                            "post_only": True,
-                            "edge_c": round(2.0 + idx * 0.5, 2),
-                        })
-                        open_orders.append({
-                            "order_id": f"dpl-demo-{2000 + idx}",
-                            "strategy": row["name"],
-                            "engine": "Engine A",
-                            "venue": "PMUS",
-                            "side": "SELL UP",
-                            "price_c": round(min(99.0, p_star_c + 2.0 + idx * 0.5), 1),
-                            "qty": 25,
-                            "post_only": True,
-                            "edge_c": round(2.0 + idx * 0.5, 2),
-                        })
-                self.telemetry["open_orders"] = open_orders
-
-                # Simulate fills & per-strategy P&L updates when an engine is enabled.
-                if active_rows and rng.random() < 0.45:
-                    row = rng.choice(active_rows)
-                    eng_key = "engine_b" if (row.get("mode") == "TAKER" and self.engines.get("engine_b")) else (
-                        "engine_a" if self.engines.get("engine_a") else ("engine_c" if self.engines.get("engine_c") else None)
-                    )
-                    if eng_key is not None:
-                        qty = rng.choice([10, 25, 50])
-                        side = "BUY UP" if p_star_c >= mid_c else "SELL UP"
-                        px_c = ask_c if eng_key == "engine_b" else (bid_c if side == "BUY UP" else ask_c)
-                        fee_usd = round(0.0052 * qty if eng_key == "engine_b" else 0.0, 3)
-                        mk_2s_c = round(rng.gauss(1.8 if eng_key == "engine_a" else 1.4, 1.3), 2)
-                        fill_pnl = round((mk_2s_c / 100.0) * qty - fee_usd, 2)
-                        lr_usd = round(0.02 * (qty / 25.0), 3) if eng_key == "engine_a" else 0.0
-
-                        row["fills"] = int(row.get("fills", 0)) + 1
-                        row["wins"] = int(row.get("wins", 0)) + (1 if fill_pnl > 0 else 0)
-                        row["inv"] = int(row.get("inv", 0)) + (qty if side == "BUY UP" else -qty)
-                        row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + fill_pnl, 2)
-                        row["unrealized_pnl_usd"] = round(float(row.get("inv", 0)) * (p_star_c - mid_c) / 100.0, 2)
-                        row["fees_usd"] = round(float(row.get("fees_usd", 0.0)) + fee_usd, 3)
-                        row["lr_usd"] = round(float(row.get("lr_usd", 0.0)) + lr_usd, 3)
-
-                        pnl["by_engine"][eng_key] = round(float(pnl["by_engine"].get(eng_key, 0.0)) + fill_pnl + lr_usd, 2)
-                        fills_list: list[dict[str, Any]] = self.telemetry["recent_fills"]
-                        fills_list.insert(0, {
-                            "time": _utc_hms(),
-                            "strategy": row["name"],
-                            "engine": eng_key.replace("_", " ").upper(),
-                            "venue": "PMUS",
-                            "side": side,
-                            "price_c": px_c,
-                            "qty": qty,
-                            "fee_usd": fee_usd,
-                            "markout_2s_c": mk_2s_c,
-                            "net_pnl_usd": fill_pnl,
-                        })
-                        if len(fills_list) > 40:
-                            del fills_list[40:]
-
-                realized = round(math.fsum(float(r.get("realized_pnl_usd", 0.0)) for r in self.ladder), 2)
-                unrealized = round(math.fsum(float(r.get("unrealized_pnl_usd", 0.0)) for r in self.ladder), 2)
-                fees_tot = round(math.fsum(float(r.get("fees_usd", 0.0)) for r in self.ladder), 2)
-                lr_tot = round(math.fsum(float(r.get("lr_usd", 0.0)) for r in self.ladder), 2)
-                tot_fills = sum(int(r.get("fills", 0)) for r in self.ladder)
-                tot_wins = sum(int(r.get("wins", 0)) for r in self.ladder)
-                pnl["realized_usd"] = realized
-                pnl["unrealized_usd"] = unrealized
-                pnl["fees_usd"] = fees_tot
-                pnl["liquidity_rewards_usd"] = lr_tot
-                pnl["total_net_usd"] = round(realized + unrealized + lr_tot, 2)
-                pnl["total_fills"] = tot_fills
-                pnl["win_rate_pct"] = round(100.0 * tot_wins / tot_fills, 1) if tot_fills else 0.0
-
-                pseries: list[dict[str, float]] = self.telemetry["pnl_series"]
-                pseries.append({
-                    "total": pnl["total_net_usd"],
-                    "engine_b": pnl["by_engine"]["engine_b"],
-                    "engine_a": pnl["by_engine"]["engine_a"],
-                    "engine_c": pnl["by_engine"]["engine_c"],
-                })
-                if len(pseries) > 80:
-                    del pseries[: len(pseries) - 80]
-
-            if rng.random() < 0.08:
-                self.log_event("RECONCILE", "5s venue reconciliation OK (drift=0.00 contracts, $0.00 cash)")
-
-    def snapshot_unlocked(self) -> dict[str, Any]:
-        return {
-            "schema": SCHEMA,
-            "ts_ns": time.time_ns(),
-            "demo_mode": self.demo_mode,
-            "kill_active": self.kill_active(),
-            "owner_armed": self.owner_armed and not self.kill_active(),
-            "reconcile_status": self.reconcile_status,
-            "recorders": dict(self.recorders),
-            "engines": dict(self.engines),
-            "toxicity": {
-                "regime": self.toxicity_regime,
-                "vpin": round(self.toxicity_vpin, 4),
-                "ssm_2s_c": self.toxicity_ssm_2s_c,
-                "veto_count": self.toxicity_veto_count,
-            },
-            "intake": {
-                "operator_clusters": self.operator_cluster_count,
-                "donor_radar_count": self.donor_radar_count,
-                "donor_qualifying_count": self.donor_qualifying_count,
-                "donor_expected_null": self.donor_expected_null,
-                "sniper_count": self.sniper_count,
-                "donor_sample": list(self.donor_sample[:8]),
-                "sniper_sample": list(self.sniper_sample[:8]),
-                "upgrade_alerts": list(self.upgrade_alerts[-20:]),
-            },
-            "meta_oracle_weights": dict(self.meta_oracle_weights),
-            "ladder": copy.deepcopy(self.ladder),
-            "telemetry": copy.deepcopy(self.telemetry),
-            "events": list(self.events),
-        }
-
-    def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            return self.snapshot_unlocked()
-
-
-def hydrate_from_repo(state: ControlPlaneState, repo_root: Path) -> None:
-    """Populate ControlPlaneState with real registry genomes and frozen Cohort v2 slices."""
-    reg_path = repo_root / "registry" / "genomes.jsonl"
-    if reg_path.is_file():
-        by_id: dict[str, dict[str, Any]] = {}
-        for line in reg_path.read_bytes().splitlines():
-            if not line.strip():
-                continue
+def _freeze_check(repo: Path | None) -> dict:
+    """Compute the evaluator hash of the code this process runs, and the hash the registry binds H1-H4 to."""
+    try:
+        from ..twin.cli import code_sha256
+        actual = code_sha256()
+    except Exception as exc:  # noqa: BLE001  (shown on the page, never fatal)
+        return {"actual": None, "bound": None, "ok": False, "error": type(exc).__name__}
+    bound = set()
+    p = None if repo is None else Path(repo) / "registry" / "genomes.jsonl"
+    if p is not None and p.is_file():
+        for line in p.read_bytes().splitlines():
             try:
-                rec = orjson.loads(line)
+                r = orjson.loads(line)
             except orjson.JSONDecodeError:
                 continue
-            g = rec.get("genome")
-            if isinstance(g, dict) and g.get("name"):
-                gid = str(rec.get("genome_id") or g.get("id") or "")
-                u = g.get("universe") or {}
-                by_id[gid or g["name"]] = {
-                    "genome_id": gid[:12] if gid else "sealed",
-                    "name": str(g.get("name", "")),
-                    "mode": str(g.get("mode", "")).upper(),
-                    "venue": str(u.get("venue", "pmus")).upper(),
-                    "horizons": ",".join(u.get("horizons", ("5m",))),
-                    "tier": "SHADOW",
-                    "watchdog": "UNARMED",
-                    "e_value": 1.0,
-                    "allocation_usd": 0.0,
-                    "owner_armed": False,
-                }
-        state.ladder = list(by_id.values())
-
-    donors_path = repo_root / "evidence" / "2026-11-28-cohort-v2-freeze" / "cohort-v2-donors.json"
-    snipers_path = repo_root / "evidence" / "2026-11-28-cohort-v2-freeze" / "cohort-v2-snipers.json"
-    if donors_path.is_file():
-        d = orjson.loads(donors_path.read_bytes())
-        state.donor_radar_count = len(d.get("wallets", ()))
-        state.donor_qualifying_count = int((d.get("eligible") or {}).get("donor_qualifying", 0))
-        state.donor_expected_null = float(((d.get("null") or {}).get("donor_floor") or {}).get("expected_null", 0.0))
-        state.donor_sample = [str(w) for w in d.get("wallets", ())[:8]]
-        state.operator_cluster_count = len(set(d.get("wallets", ())) | set(d.get("controls", ())))
-    if snipers_path.is_file():
-        s = orjson.loads(snipers_path.read_bytes())
-        state.sniper_count = len(s.get("wallets", ()))
-        state.sniper_sample = [str(w) for w in s.get("wallets", ())[:8]]
-        state.operator_cluster_count += state.sniper_count
-
-    state.log_event(
-        "RECONCILE",
-        f"Hydrated {len(state.ladder)} sealed genomes, {state.donor_qualifying_count} qual donors, {state.sniper_count} snipers",
-    )
+            if r.get("kind") == "protocol" and isinstance(r.get("protocol"), dict):
+                bound.add(r["protocol"].get("code_sha256"))
+    bound.discard(None)
+    return {"actual": actual, "bound": sorted(bound), "ok": bool(bound) and bound == {actual}}
 
 
-class JournalTailer:
-    """Incrementally tails real ``doppel-paper`` (journal.jsonl) & ``doppel-core-exec`` (shadow.jsonl)."""
+class Desk:
+    """Polls the feeds, keeps the latest snapshot as bytes, and owns the kill switch."""
 
-    def __init__(self, state: ControlPlaneState, journal_dir: Path) -> None:
-        self.state = state
-        self.journal_dir = journal_dir
-        self._offsets: dict[Path, int] = {}
-        self._file_strategy: dict[Path, str] = {}
+    def __init__(self, tape: Path | None, paper_root: Path, control: Path, repo: Path | None, clock=time.time_ns):
+        self.clock = clock
+        self.feed = LiveFeed(tape, clock=clock) if tape is not None else None
+        self.paper = PaperDesk(paper_root, repo, clock=clock)
+        self.control = Path(control)
+        deployed = None
+        if repo is not None and (Path(repo) / "DEPLOYED_COMMIT").is_file():
+            deployed = (Path(repo) / "DEPLOYED_COMMIT").read_text().strip()[:40]
+        self.meta = {"schema": SCHEMA, "started_s": clock() // NS, "deployed_commit": deployed,
+                     "freeze": _freeze_check(repo), "mode": "PAPER", "orders": "none",
+                     "paper_root": str(paper_root), "control": str(self.control)}
+        self.events: deque = deque(maxlen=200)
+        self.kills: deque = deque(maxlen=20)
+        self._prev: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        self._bytes = b"{}"
+        self._tick_cpu_s = 0.0
 
-    def _discover_files(self) -> list[Path]:
-        if not self.journal_dir.exists():
-            return []
-        found: list[Path] = []
-        for pattern in ("journal*.jsonl", "shadow*.jsonl", "*/journal*.jsonl", "*/shadow*.jsonl"):
-            for p in sorted(self.journal_dir.glob(pattern)):
-                if p.is_file() and p not in found:
-                    found.append(p)
-        return found
+    # -------------------------------------------------------------- tick
+    def tick(self) -> None:
+        c0 = time.process_time()
+        if self.feed is not None:
+            self.feed.poll()
+        self.paper.poll()
+        market = self.feed.snapshot() if self.feed is not None else None
+        paper = self.paper.snapshot()
+        self._derive_events(market, paper)
+        self._tick_cpu_s = time.process_time() - c0
+        snap = {**self.meta, "now_s": self.clock() / NS, "market": market, "paper": paper,
+                "kill": {"all_active": (self.control / "ALL.KILL").exists(), "recent": list(self.kills)},
+                "events": list(self.events)[-80:][::-1], "tick_cpu_ms": round(self._tick_cpu_s * 1000, 1)}
+        data = orjson.dumps(snap, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY)
+        with self._lock:
+            self._bytes = data
 
-    def _find_or_create_row(self, strategy_name: str, mode: str = "HYBRID", venue: str = "PMUS") -> dict[str, Any]:
-        for row in self.state.ladder:
-            if row.get("name") == strategy_name or row.get("genome_id") == strategy_name:
-                return row
-        row: dict[str, Any] = {
-            "genome_id": strategy_name[:12],
-            "name": strategy_name,
-            "mode": mode,
-            "venue": venue,
-            "horizons": "5m",
-            "tier": "SHADOW",
-            "watchdog": "LIVE",
-            "e_value": 1.0,
-            "allocation_usd": 0.0,
-            "owner_armed": False,
-            "fills": 0,
-            "wins": 0,
-            "inv": 0,
-            "realized_pnl_usd": 0.0,
-            "unrealized_pnl_usd": 0.0,
-            "fees_usd": 0.0,
-            "lr_usd": 0.0,
-        }
-        self.state.ladder.append(row)
-        return row
+    def state_bytes(self) -> bytes:
+        with self._lock:
+            return self._bytes
 
-    def _recompute_pnl_unlocked(self) -> None:
-        pnl = self.state.telemetry["pnl_summary"]
-        realized = round(math.fsum(float(r.get("realized_pnl_usd", 0.0)) for r in self.state.ladder), 2)
-        unrealized = round(math.fsum(float(r.get("unrealized_pnl_usd", 0.0)) for r in self.state.ladder), 2)
-        fees_tot = round(math.fsum(float(r.get("fees_usd", 0.0)) for r in self.state.ladder), 2)
-        lr_tot = round(math.fsum(float(r.get("lr_usd", 0.0)) for r in self.state.ladder), 2)
-        tot_fills = sum(int(r.get("fills", 0)) for r in self.state.ladder)
-        tot_wins = sum(int(r.get("wins", 0)) for r in self.state.ladder)
-        tot_settled = sum(int(r.get("settled_windows", 0)) for r in self.state.ladder)
-        denom = tot_settled if tot_settled > 0 else tot_fills
-        pnl["realized_usd"] = realized
-        pnl["unrealized_usd"] = unrealized
-        pnl["fees_usd"] = fees_tot
-        pnl["liquidity_rewards_usd"] = lr_tot
-        pnl["total_net_usd"] = round(realized + unrealized + lr_tot, 2)
-        pnl["total_fills"] = tot_fills
-        pnl["win_rate_pct"] = round(100.0 * tot_wins / denom, 1) if denom else 0.0
+    def _event(self, kind: str, msg: str, t: float | None = None) -> None:
+        self.events.append({"t": round(t if t is not None else self.clock() / NS, 3), "kind": kind, "msg": msg})
 
-        pseries: list[dict[str, float]] = self.state.telemetry["pnl_series"]
-        pseries.append({
-            "total": pnl["total_net_usd"],
-            "engine_b": float(pnl["by_engine"].get("engine_b", 0.0)),
-            "engine_a": float(pnl["by_engine"].get("engine_a", 0.0)),
-            "engine_c": float(pnl["by_engine"].get("engine_c", 0.0)),
-        })
-        if len(pseries) > 80:
-            del pseries[: len(pseries) - 80]
-
-    def _apply_record_unlocked(self, path: Path, rec: dict[str, Any]) -> None:
-        kind = rec.get("k")
-        if kind == "run":
-            raw_g = rec.get("genome")
-            g: dict[str, Any] = raw_g if isinstance(raw_g, dict) else {}
-            name = str(rec.get("genome_name") or g.get("name") or path.parent.name or "paper-run")
-            self._file_strategy[path] = name
-            self._find_or_create_row(name, mode=str(g.get("mode", "HYBRID")).upper())
-            self.state.log_event("RECONCILE", f"Attached live paper journal for {name}")
-            return
-
-        if kind == "fill":
-            strat = str(rec.get("strategy") or self._file_strategy.get(path) or path.parent.name or "doppel-paper")
-            is_maker = bool(rec.get("maker", rec.get("role") == "maker"))
-            eng_key = "engine_a" if is_maker else "engine_b"
-            row = self._find_or_create_row(strat, mode="MAKER" if is_maker else "TAKER")
-            qty = float(rec.get("qty", rec.get("size", 0.0)))
-            if "price_c" in rec:
-                raw_px = float(rec["price_c"])
-            elif "px" in rec:
-                raw_px = float(rec["px"]) * 100.0
-            else:
-                raw_px = float(rec.get("price", 0.5)) * 100.0
-            side_raw = str(rec.get("side", "buy")).upper()
-            side = "BUY UP" if side_raw in ("BUY", "BUY_UP", "BUY UP", "BID", "UP") else "SELL UP"
-            fee = float(rec.get("fee", rec.get("fee_usd", 0.0)))
-            mk_2s = float(rec.get("markout_2s_c", 0.0))
-            net_pnl = float(rec.get("net_pnl_usd", -fee))
-
-            row["fills"] = int(row.get("fills", 0)) + 1
-            if "inv" in rec:
-                row["inv"] = round(float(rec["inv"]), 4)
-            else:
-                row["inv"] = round(float(row.get("inv", 0.0)) + (qty if side == "BUY UP" else -qty), 4)
-            row["fees_usd"] = round(float(row.get("fees_usd", 0.0)) + fee, 4)
-            if "net_pnl_usd" in rec:
-                row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + net_pnl, 4)
-                if net_pnl > 0:
-                    row["wins"] = int(row.get("wins", 0)) + 1
-                pnl_by = self.state.telemetry["pnl_summary"]["by_engine"]
-                pnl_by[eng_key] = round(float(pnl_by.get(eng_key, 0.0)) + net_pnl, 2)
-
-            fills_list: list[dict[str, Any]] = self.state.telemetry["recent_fills"]
-            fills_list.insert(0, {
-                "time": _utc_hms(),
-                "strategy": strat,
-                "engine": eng_key.replace("_", " ").upper(),
-                "venue": str(rec.get("venue", "PMUS")).upper(),
-                "side": side,
-                "price_c": round(raw_px, 2),
-                "qty": qty,
-                "fee_usd": round(fee, 4),
-                "markout_2s_c": round(mk_2s, 2),
-                "net_pnl_usd": round(net_pnl, 2),
-            })
-            if len(fills_list) > 40:
-                del fills_list[40:]
-            self._recompute_pnl_unlocked()
-            self.state.log_event("FILL", f"{strat} {side} {qty:g} @ {raw_px:.1f}c (fee ${fee:.3f})")
-            return
-
-        if kind == "settle":
-            strat = str(rec.get("strategy") or self._file_strategy.get(path) or path.parent.name or "doppel-paper")
-            row = self._find_or_create_row(strat)
-            net_usd = float(rec.get("net_usd", 0.0))
-            fees_usd = float(rec.get("fees_usd", 0.0))
-            row["realized_pnl_usd"] = round(float(row.get("realized_pnl_usd", 0.0)) + net_usd, 4)
-            row["unrealized_pnl_usd"] = 0.0
-            final_inv = float(rec.get("final_inventory", 0.0))
-            if final_inv != 0.0:
-                row["inv"] = round(float(row.get("inv", 0.0)) - final_inv, 4)
-            row["settled_windows"] = int(row.get("settled_windows", 0)) + 1
-            if net_usd > 0:
-                row["wins"] = int(row.get("wins", 0)) + 1
-            if fees_usd > 0 and int(row.get("fills", 0)) == 0:
-                row["fees_usd"] = round(float(row.get("fees_usd", 0.0)) + fees_usd, 4)
-            eng_key = "engine_a" if row.get("mode") == "MAKER" else "engine_b"
-            pnl_by = self.state.telemetry["pnl_summary"]["by_engine"]
-            pnl_by[eng_key] = round(float(pnl_by.get(eng_key, 0.0)) + net_usd, 2)
-            self._recompute_pnl_unlocked()
-            self.state.log_event("RECONCILE", f"Settled {rec.get('slug', strat)} net={net_usd:+.2f} USD")
-            return
-
-        if kind == "risk":
-            ev = str(rec.get("event", "risk"))
-            self.state.log_event("KILL" if "loss" in ev or "halt" in ev else "VETO", f"Paper risk event: {ev}")
-            return
-
-        if rec.get("mode") == "shadow":
-            venue = str(rec.get("venue", "PMUS")).upper()
-            method = str(rec.get("method", "POST")).upper()
-            req_path = str(rec.get("path", ""))
-            raw_body = rec.get("body")
-            body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
-            self.state.recorders["doppel-core-exec"] = {
-                "status": "SHADOW_LIVE",
-                "last_ts_ns": int(rec.get("ts_ns", time.time_ns())),
-            }
-            if "heartbeat" in req_path:
-                return
-            if method == "DELETE":
-                self.state.telemetry["open_orders"] = []
-                self.state.log_event("VETO", f"Shadow {venue} DELETE {req_path}")
-            elif method == "POST":
-                post_only = bool(body.get("postOnly", body.get("post_only", False)))
-                oid = str(body.get("clientOrderId", body.get("client_order_id", "shadow-ord")))
-                px_obj = body.get("price", body.get("yes_price", 50.0))
-                if isinstance(px_obj, dict):
-                    px_raw = float(px_obj.get("value", 0.5))
-                else:
-                    px_raw = float(px_obj)
-                px_c = px_raw * 100.0 if px_raw <= 1.0 else px_raw
-                qty = float(body.get("quantity", body.get("count", body.get("size", 1.0))))
-                intent_raw = str(body.get("intent", "")).upper()
-                if "SELL" in intent_raw:
-                    side = "SELL UP"
-                elif "BUY" in intent_raw:
-                    side = "BUY UP"
-                else:
-                    side = str(body.get("side", "BUY")).upper()
-                if post_only:
-                    orders: list[dict[str, Any]] = self.state.telemetry["open_orders"]
-                    orders.insert(0, {
-                        "order_id": oid,
-                        "strategy": "doppel-core-exec",
-                        "engine": "Engine A",
-                        "venue": venue,
-                        "side": side,
-                        "price_c": round(px_c, 2),
-                        "qty": qty,
-                        "post_only": True,
-                        "edge_c": 0.0,
-                    })
-                    if len(orders) > 20:
-                        del orders[20:]
-                self.state.log_event("ENGINE", f"Shadow {venue} POST {side} {qty:g} @ {px_c:.1f}c ({'MAKER' if post_only else 'IOC'})")
-
-    def poll(self) -> int:
-        """Read any newly appended complete JSONL lines across all discovered journals."""
-        processed = 0
-        for path in self._discover_files():
-            offset = self._offsets.get(path, 0)
-            try:
-                size = path.stat().st_size
-            except OSError:
+    def _derive_events(self, market: dict | None, paper: dict) -> None:
+        first = not self._prev
+        if market is not None:
+            src = market["recorder"]["sources"]
+            prev_src = self._prev.get("sources", {})
+            for name, v in src.items():
+                was = prev_src.get(name)
+                if not first and was is not None and was != v["connected"]:
+                    self._event("RECORDER", f"{name} {'reconnected' if v['connected'] else 'DISCONNECTED'}")
+            self._prev["sources"] = {k: v["connected"] for k, v in src.items()}
+        prev_rt = self._prev.get("runtimes", {})
+        now_rt = {}
+        for v in paper["runtimes"]:
+            now_rt[v["name"]] = (v["n_fills"], v["settled_windows"], v["state"])
+            if first or v["name"] not in prev_rt:
                 continue
-            if size < offset:
-                offset = 0
-            if size == offset:
-                continue
-            with path.open("rb") as fh:
-                fh.seek(offset)
-                chunk = fh.read()
-            last_nl = chunk.rfind(b"\n")
-            if last_nl < 0:
-                continue
-            complete = chunk[: last_nl + 1]
-            self._offsets[path] = offset + len(complete)
-            with self.state._lock:
-                for line in complete.splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        rec = orjson.loads(line)
-                    except orjson.JSONDecodeError:
-                        continue
-                    if isinstance(rec, dict):
-                        self._apply_record_unlocked(path, rec)
-                        processed += 1
-        return processed
+            pf, ps, pstate = prev_rt[v["name"]]
+            for f in v["fills"][: max(0, v["n_fills"] - pf)][::-1]:
+                self._event("FILL", f"{v['name']}: {f.get('role')} {f.get('side')} {f.get('qty')} @ {f.get('px')} "
+                                    f"({f.get('slug')})", (f.get("t") or 0) / NS or None)
+            for s in v["recent_settles"][: max(0, v["settled_windows"] - ps)][::-1]:
+                if (s.get("n_fills") or 0) > 0:
+                    self._event("SETTLE", f"{v['name']}: {s.get('slug')} net ${s.get('net_usd')}", (s.get("t") or 0) / NS or None)
+            if v["state"] != pstate:
+                why = f" ({v['halted']})" if v["state"] == "HALTED" and v["halted"] else ""
+                self._event("PAPER", f"{v['name']}: {pstate} -> {v['state']}{why}")
+        self._prev["runtimes"] = now_rt
+
+    # -------------------------------------------------------------- kill
+    def kill(self, scope: str, reason: str) -> dict:
+        if scope != "all" and (not NAME_RE.match(scope) or scope not in self.paper.runtimes):
+            raise ValueError("unknown runtime")
+        self.control.mkdir(parents=True, exist_ok=True)
+        target = self.control / ("ALL.KILL" if scope == "all" else f"{scope}.KILL")
+        body = orjson.dumps({"scope": scope, "reason": reason[:200], "ts_ns": self.clock()}) + b"\n"
+        tmp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        rec = {"t": round(self.clock() / NS, 3), "scope": scope, "file": str(target), "reason": reason[:200]}
+        self.kills.append(rec)
+        self._event("KILL", f"kill file written for {scope}: {target.name}; waiting for each journal to confirm")
+        return rec
 
 
-def make_console_server(
-    state: ControlPlaneState, host: str = "127.0.0.1", port: int = 8787
-) -> ThreadingHTTPServer:
-    """Create a bound ``ThreadingHTTPServer`` serving the DOPPEL v4 Command Center v2."""
-    stop_stream = threading.Event()
+def make_server(desk: Desk, host: str = "127.0.0.1", port: int = 8787) -> ThreadingHTTPServer:
+    nonce = secrets.token_urlsafe(16)
+    html = page(nonce)
+    csp = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; "
+           "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    streams = threading.BoundedSemaphore(MAX_STREAMS)
+    stop = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
+        server_version = "doppel-desk"
+        sys_version = ""
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
-            body = orjson.dumps(obj, option=orjson.OPT_SORT_KEYS)
+        def _host_ok(self) -> bool:
+            port_now = int(getattr(self.server, "server_port", 0))
+            return self.headers.get("Host", "") in (f"127.0.0.1:{port_now}", f"localhost:{port_now}")
+
+        def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if ctype.startswith("text/html"):
+                self.send_header("Content-Security-Policy", csp)
             self.end_headers()
             self.wfile.write(body)
 
-        def do_GET(self) -> None:
+        def _err(self, code: int, msg: str) -> None:
+            self._send(code, orjson.dumps({"error": msg}))
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._host_ok():
+                return self._err(HTTPStatus.MISDIRECTED_REQUEST, "bad host")
             if self.path == "/":
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(COMMAND_CENTER_HTML)))
-                self.end_headers()
-                self.wfile.write(COMMAND_CENTER_HTML)
-                return
+                return self._send(HTTPStatus.OK, html, "text/html; charset=utf-8")
             if self.path == "/api/state":
-                self._send_json(HTTPStatus.OK, state.snapshot())
-                return
+                return self._send(HTTPStatus.OK, desk.state_bytes())
             if self.path == "/api/stream":
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
+                if not streams.acquire(blocking=False):
+                    return self._err(HTTPStatus.SERVICE_UNAVAILABLE, "too many streams")
                 try:
-                    while not stop_stream.is_set():
-                        frame = b"data: " + orjson.dumps(state.snapshot(), option=orjson.OPT_SORT_KEYS) + b"\n\n"
-                        self.wfile.write(frame)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    while not stop.is_set():
+                        self.wfile.write(b"data: " + desk.state_bytes() + b"\n\n")
                         self.wfile.flush()
-                        if stop_stream.wait(0.5):
+                        if stop.wait(TICK_S):
                             break
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    return
-                return
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                except OSError:
+                    pass
+                finally:
+                    streams.release()
+                return None
+            return self._err(HTTPStatus.NOT_FOUND, "not found")
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(min(length, 65_536)) if length > 0 else b"{}"
+            if not self._host_ok():
+                return self._err(HTTPStatus.MISDIRECTED_REQUEST, "bad host")
+            if self.path != "/api/kill":
+                return self._err(HTTPStatus.NOT_FOUND, "not found")
+            origin = self.headers.get("Origin")
+            if origin is not None and origin.split("://", 1)[-1] != self.headers.get("Host"):
+                return self._err(HTTPStatus.FORBIDDEN, "cross-origin")
+            if (self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json"
+                    or self.headers.get("X-Doppel-Desk") != "kill"):
+                return self._err(HTTPStatus.FORBIDDEN, "missing desk header")
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 < n <= 4096:
+                return self._err(HTTPStatus.BAD_REQUEST, "body")
             try:
-                body = orjson.loads(raw) if raw else {}
-            except orjson.JSONDecodeError:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
-                return
-            if not isinstance(body, dict):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "expected_object"})
-                return
-
-            if self.path == "/api/kill":
-                snap = state.trigger_kill(reason=str(body.get("reason", "api_kill")))
-                self._send_json(HTTPStatus.OK, snap)
-                return
-            if self.path == "/api/arm":
-                ok, msg, snap = state.arm(str(body.get("token", "")), str(body.get("nonce", "")))
-                self._send_json(HTTPStatus.OK if ok else HTTPStatus.FORBIDDEN, {"ok": ok, "message": msg, "state": snap})
-                return
-            if self.path == "/api/engine/toggle":
-                ok, snap = state.toggle_engine(str(body.get("engine", "")), bool(body.get("enabled", False)))
-                self._send_json(HTTPStatus.OK if ok else HTTPStatus.FORBIDDEN, {"ok": ok, "state": snap})
-                return
-            if self.path == "/api/genome/action":
-                ok, snap = state.genome_action(str(body.get("genome_id", "")), str(body.get("action", "")))
-                self._send_json(HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST, {"ok": ok, "state": snap})
-                return
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                body = orjson.loads(self.rfile.read(n))
+                scope, reason = str(body.get("scope", "")), str(body.get("reason", "console"))
+                rec = desk.kill(scope, reason)
+            except (orjson.JSONDecodeError, AttributeError, ValueError) as exc:
+                return self._err(HTTPStatus.BAD_REQUEST, str(exc)[:80])
+            except OSError as exc:
+                return self._err(HTTPStatus.INTERNAL_SERVER_ERROR, f"kill file not written: {type(exc).__name__}")
+            return self._send(HTTPStatus.OK, orjson.dumps({"ok": True, **rec}))
 
     server = ThreadingHTTPServer((host, port), Handler)
-    orig_shutdown = server.shutdown
+    server.daemon_threads = True
+    original = server.shutdown
 
-    def _shutdown_with_stream() -> None:
-        stop_stream.set()
-        orig_shutdown()
+    def shutdown() -> None:
+        stop.set()
+        original()
 
-    server.shutdown = _shutdown_with_stream  # type: ignore[method-assign]
+    server.shutdown = shutdown  # type: ignore[method-assign]
     return server
 
 
-def _load_arm_secret(secret_file: Path | None) -> bytes:
-    import os
-
-    if secret_file is not None and secret_file.exists():
-        return secret_file.read_bytes().strip()
-    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
-    if cred_dir:
-        cred_path = Path(cred_dir) / "arm-secret"
-        if cred_path.exists():
-            return cred_path.read_bytes().strip()
-    env_val = os.environ.get("DOPPEL_ARM_SECRET", "")
-    if env_val:
-        return env_val.encode("utf-8")
-    raise RuntimeError(
-        "arm secret missing: provide --arm-secret-file, CREDENTIALS_DIRECTORY/arm-secret, or DOPPEL_ARM_SECRET"
-    )
-
-
 def main(argv: list[str] | None = None) -> int:
-    import argparse
-    import signal
+    ap = argparse.ArgumentParser(prog="doppel-desk-console", description="DOPPEL desk console (paper only)")
+    ap.add_argument("--tape", type=Path, default=None, help="recorder tape root (read only)")
+    ap.add_argument("--paper", type=Path, required=True, help="root holding one directory per paper runtime")
+    ap.add_argument("--control", type=Path, required=True, help="directory the paper units watch for kill files")
+    ap.add_argument("--repo", type=Path, default=None, help="deployed release (registry/, DEPLOYED_COMMIT)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8787)
+    a = ap.parse_args(argv)
+    if a.host not in ("127.0.0.1", "localhost", "::1"):
+        ap.error("the console serves loopback only; reach it through an SSH tunnel")
+    desk = Desk(a.tape, a.paper, a.control, a.repo)
+    halt = threading.Event()
 
-    parser = argparse.ArgumentParser(description="DOPPEL v4 Institutional Command Center v2")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8787)
-    parser.add_argument("--kill-file", type=Path, default=Path("/var/lib/doppel-core/KILL"))
-    parser.add_argument("--arm-secret-file", type=Path, default=None)
-    parser.add_argument("--repo", type=Path, default=None, help="Hydrate registry genomes & Cohort v2 slices")
-    parser.add_argument(
-        "--journal-dir",
-        type=Path,
-        default=None,
-        help="Tail real doppel-paper journal*.jsonl and doppel-core-exec shadow.jsonl files",
-    )
-    parser.add_argument(
-        "--tape-dir",
-        type=Path,
-        default=None,
-        help="Read live APEX tape dir (pmus_books, kalshi_books, ref_brti_live, status.json) for real-time books & Shadow edge eval",
-    )
-    parser.add_argument("--demo-feed", action="store_true", help="Stream simulated microstructure telemetry locally")
-    args = parser.parse_args(argv)
+    def loop() -> None:
+        while not halt.is_set():
+            try:
+                desk.tick()
+            except Exception as exc:  # noqa: BLE001  (a bad poll is shown, never kills the console)
+                desk._event("ERROR", f"tick failed: {type(exc).__name__}: {str(exc)[:160]}")
+            halt.wait(TICK_S)
 
-    secret = _load_arm_secret(args.arm_secret_file)
-    demo_mode = bool(args.demo_feed) and args.journal_dir is None and args.tape_dir is None
-    state = ControlPlaneState(kill_file=args.kill_file, arm_secret=secret, demo_mode=demo_mode)
-    if args.repo is not None:
-        hydrate_from_repo(state, args.repo)
+    threading.Thread(target=loop, daemon=True, name="desk-tick").start()
+    server = make_server(desk, a.host, a.port)
 
-    stop_bg = threading.Event()
-    if args.tape_dir is not None:
-        from .live_tape import LiveTapeFeed
-
-        tape_feed = LiveTapeFeed(state=state, tape_dir=args.tape_dir)
-        tape_feed.poll()
-
-        def _tape_loop() -> None:
-            while not stop_bg.is_set():
-                try:
-                    tape_feed.poll()
-                except Exception as exc:  # noqa: BLE001
-                    with state._lock:
-                        state.log_event("VETO", f"LiveTapeFeed poll error: {exc}")
-                stop_bg.wait(0.75)
-
-        threading.Thread(target=_tape_loop, daemon=True).start()
-
-    if args.journal_dir is not None:
-        tailer = JournalTailer(state, args.journal_dir)
-        tailer.poll()
-
-        def _tail_loop() -> None:
-            while not stop_bg.is_set():
-                try:
-                    tailer.poll()
-                except Exception as exc:  # noqa: BLE001
-                    with state._lock:
-                        state.log_event("VETO", f"JournalTailer poll error: {exc}")
-                stop_bg.wait(0.5)
-
-        threading.Thread(target=_tail_loop, daemon=True).start()
-    elif demo_mode:
-        rng = random.Random(20261129)
-
-        def _demo_loop() -> None:
-            while not stop_bg.is_set():
-                state.step_demo_telemetry(rng)
-                stop_bg.wait(0.5)
-
-        threading.Thread(target=_demo_loop, daemon=True).start()
-
-    server = make_console_server(state, host=args.host, port=args.port)
-
-    def _stop(_signum: int, _frame: Any) -> None:
-        stop_bg.set()
+    def stop(*_: Any) -> None:
+        halt.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, _stop)
-    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     try:
         server.serve_forever()
     finally:
-        stop_bg.set()
         server.server_close()
     return 0
 
