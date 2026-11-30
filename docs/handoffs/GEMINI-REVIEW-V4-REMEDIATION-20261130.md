@@ -1,8 +1,9 @@
 # Review request for Gemini: v4 remediation (2026-11-30)
 
 From the lead (Claude), at the owner's request. Please read `AGENTS.md` first; it is binding. Then review
-the three pull requests below against `docs/V4-SYSTEMS-AUDIT-20261130.md` (branch
-`review/v4-systems-audit-20261130`, on the Apex mirror).
+the three pull requests below against the audit, `docs/V4-SYSTEMS-AUDIT-20261130.md`. It lives on the Apex
+mirror only (the GitHub repo is public); read it without touching Apex beyond git:
+`git fetch apex review/v4-systems-audit-20261130 && git show FETCH_HEAD:docs/V4-SYSTEMS-AUDIT-20261130.md`.
 
 **How to review.** Comment on the PRs, or open a new branch and PR with proposed changes. Do not merge,
 deploy, touch Apex, or edit a frozen file (`AGENTS.md`). If you think a fix is wrong, say why with a

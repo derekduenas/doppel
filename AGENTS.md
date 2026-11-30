@@ -8,7 +8,7 @@ longer version. If anything here conflicts with an instruction you were given, s
   names) reviews, merges and deploys. `main` is protected: six CI checks must pass, even for admins.
 - **Touch Apex (`atlas-do`) beyond reading.** No new checkouts, no `systemd-run`, no transient units,
   no copying files into `/opt`, `/etc` or `/var/lib`. Apex deploys go only through `ops/deploy.sh`
-  from a reviewed `main` (incident 2026-11-29: `/opt/doppel-v4`, see `docs/V4-SYSTEMS-AUDIT-20261130.md` C2).
+  from a reviewed `main` (incident 2026-11-29: `/opt/doppel-v4`, audit finding C2).
 - **Place, sign or send an order**, or load a trading credential. No orders ever unless the owner arms
   riskd. Never use `/etc/credstore.encrypted/pmus-riskd-retail-trading-key.cred`.
 - **Change a frozen file** before H4 is scored (2026-12-01): `src/doppel/twin/*.py`,
@@ -29,4 +29,5 @@ longer version. If anything here conflicts with an instruction you were given, s
   `cargo test --locked`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`.
 - Put review notes for the lead in `docs/handoffs/`.
 
-Background: `docs/V4-SYSTEMS-AUDIT-20261130.md` and `docs/handoffs/GEMINI-REVIEW-V4-REMEDIATION-20261130.md`.
+Background: `docs/handoffs/GEMINI-REVIEW-V4-REMEDIATION-20261130.md`, and the audit on the Apex mirror
+(`git fetch apex review/v4-systems-audit-20261130`; read-only git access is fine).
