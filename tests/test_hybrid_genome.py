@@ -13,28 +13,34 @@ from doppel.strategy.shadow_probability import SCHEMA_V2, ShadowProbability
 from doppel.twin.cli import code_sha256 as code_sha256_v1
 from doppel.twin.features import FeatureConfig, Features, WindowRef
 from doppel.twin.tape import NS, Book, Trade, WindowTape
-from doppel.v2 import (
-    PROTOCOL_VERSION_V2,
+from doppel.hybrid import (
+    PROTOCOL_NAME,
+    PROTOCOL_VERSION,
     SCHEMA_VERSION_V2,
     FairModelV2,
     GenomeV2,
     MakerRuleV2,
-    code_sha256_v2,
+    code_sha256_hybrid,
     evaluate_v2_decision,
     exclusion_v2,
     from_dict_v2,
-    protocol_v2,
+    protocol_sketch,
     to_dict_v2,
     validate_v2,
 )
 
 
-def test_v1_replay_continuity_preserved_and_v2_registered_separately() -> None:
+def test_sketch_never_claims_the_preregistered_evaluator_name() -> None:
     assert code_sha256_v1() == "c2d01f506f6dcb32ab935df3632e500b798bab5444779c910a7a683e0f3d25e4"
-    p2 = protocol_v2()
-    assert p2["version"] == PROTOCOL_VERSION_V2
-    assert p2["code_sha256"] == code_sha256_v2()
-    assert p2["code_sha256"] != code_sha256_v1()
+    p = protocol_sketch()
+    assert p["name"] == PROTOCOL_NAME == "hybrid-decision-sketch" and p["version"] == PROTOCOL_VERSION == 0
+    assert "received-raw-opening" not in p["name"]
+    assert p["code_sha256"] == code_sha256_hybrid() != code_sha256_v1()
+
+
+def test_sketch_hash_covers_only_its_own_two_files() -> None:
+    import doppel.hybrid.decision as d
+    assert d._HASHED == ("decision.py", "genome_v2.py")
 
 
 def test_hybrid_genome_rejected_on_incomplete_trade_feed_just_like_maker() -> None:

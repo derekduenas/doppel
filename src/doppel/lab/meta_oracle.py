@@ -33,6 +33,8 @@ class OperatorModel:
     oos_probs: Sequence[float]
     oos_outcomes: Sequence[int]
     baseline_probs: Sequence[float]
+    # Receive time of each out-of-sample row; required by the CLI to prove the fit ended before replay.
+    oos_ts_ns: Sequence[int] = ()
 
 
 def _clip_p(p: float) -> float:
@@ -157,17 +159,33 @@ def build_meta_oracle(
     max_corr: float = DEFAULT_MAX_CORR,
     min_logloss_skill: float = 0.0,
 ) -> dict:
-    """Select orthogonal positive-skill operators and ensemble them by OOS log-loss skill."""
+    """Select orthogonal positive-skill operators on one half of the out-of-sample rows and weight them on
+    the other half (audit H8): selecting and weighting on the same rows rewards whichever operator was
+    luckiest on them. Rows are split in time order when ``oos_ts_ns`` is given, else by position. An
+    operator must show positive skill on BOTH halves."""
     scored: list[tuple[float, float, OperatorModel, np.ndarray]] = []
     rejected: list[dict] = []
 
+    def halves(c: OperatorModel):
+        n = len(c.oos_probs)
+        order = sorted(range(n), key=lambda i: c.oos_ts_ns[i]) if len(c.oos_ts_ns) == n else list(range(n))
+        a, b = order[: n // 2], order[n // 2:]
+        pick = lambda idx, xs: [xs[i] for i in idx]  # noqa: E731
+        return ((pick(a, c.oos_probs), pick(a, c.oos_outcomes), pick(a, c.baseline_probs)),
+                (pick(b, c.oos_probs), pick(b, c.oos_outcomes), pick(b, c.baseline_probs)))
+
     for cand in candidates:
-        ll_model = log_loss(cand.oos_probs, cand.oos_outcomes)
-        ll_base = log_loss(cand.baseline_probs, cand.oos_outcomes)
-        br_model = brier_score(cand.oos_probs, cand.oos_outcomes)
-        br_base = brier_score(cand.baseline_probs, cand.oos_outcomes)
-        ll_skill = ll_base - ll_model
-        br_skill = br_base - br_model
+        if len(cand.oos_probs) < 4:
+            rejected.append({"operator_id": cand.operator_id, "reason": "too_few_oos_rows"})
+            continue
+        (sp, so, sb), (wp, wo, wb) = halves(cand)
+        select_skill = log_loss(sb, so) - log_loss(sp, so)
+        ll_skill = log_loss(wb, wo) - log_loss(wp, wo)          # weighting half: this sets the weight
+        br_skill = brier_score(wb, wo) - brier_score(wp, wo)
+        if select_skill <= min_logloss_skill:
+            rejected.append({"operator_id": cand.operator_id, "reason": "non_positive_selection_half_skill",
+                             "logloss_skill": round(select_skill, 6)})
+            continue
         if ll_skill <= min_logloss_skill:
             rejected.append(
                 {
@@ -178,10 +196,7 @@ def build_meta_oracle(
                 }
             )
             continue
-        resid = np.array(
-            [_logit(p) - _logit(b) for p, b in zip(cand.oos_probs, cand.baseline_probs, strict=True)],
-            dtype=float,
-        )
+        resid = np.array([_logit(p) - _logit(b) for p, b in zip(sp, sb, strict=True)], dtype=float)
         scored.append((ll_skill, br_skill, cand, resid))
 
     # Greedy orthogonal selection ordered by highest OOS log-loss skill.
@@ -244,6 +259,8 @@ def build_meta_oracle(
         "schema": SCHEMA_META,
         "status": "READY",
         "max_corr": max_corr,
+        "n_candidates": len(candidates),
+        "method": "select on first half, weight on second half (time order when oos_ts_ns is given)",
         "selected": selected_meta,
         "rejected": rejected,
         "intercept": round(comb_intercept, 8),

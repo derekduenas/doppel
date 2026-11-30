@@ -1,8 +1,11 @@
-"""DOPPEL v4 Evaluator v2: Protocol v2, Hybrid Trade-Coverage Gate & Sealed Meta-Oracle Wiring.
+"""Hybrid genome decision sketch: a window filter and a per-decision rule evaluation for ``GenomeV2``.
 
-Registered under `PROTOCOL_NAME_V2 = "received-raw-opening-v2"` (`PROTOCOL_VERSION_V2 = 2`)
-with its own `code_sha256_v2()` so v1 preregistered genomes retain uninterrupted replay
-under `code_sha256() == c2d01f50...`.
+THIS IS NOT AN EVALUATOR, and it is not the preregistered evaluator v2
+(``evidence/prereg/2026-11-28-evaluator-v2-receipt-settlement.md``, Codex draft PR #13). It has no replay,
+no fills, no settlement and no results, so it cannot produce a statistic. It was named "Evaluator v2"
+under the protocol string reserved for that prereg (audit H4); renamed 2026-11-30 so nothing can bind
+to it by mistake. Its protocol string is ``hybrid-decision-sketch`` v0 and its hash covers only this
+file and ``genome_v2.py``.
 """
 
 from __future__ import annotations
@@ -20,26 +23,27 @@ from ..twin.features import WindowRef
 from ..twin.tape import NS, Book, WindowTape
 from .genome_v2 import GenomeV2
 
-PROTOCOL_NAME_V2 = "received-raw-opening-v2"
-PROTOCOL_VERSION_V2 = 2
-_V2_DIR = Path(__file__).resolve().parent
+PROTOCOL_NAME = "hybrid-decision-sketch"
+PROTOCOL_VERSION = 0
+_HASHED = ("decision.py", "genome_v2.py")
+_DIR = Path(__file__).resolve().parent
 
 
-def code_sha256_v2() -> str:
-    """Deterministic SHA-256 over Evaluator v2 + Genome v2 + frozen v1 base digest."""
+def code_sha256_hybrid() -> str:
+    """SHA-256 over the frozen v1 base digest and this sketch's own two files (not the strategy pack)."""
     h = hashlib.sha256()
     h.update(b"v1:" + code_sha256_v1().encode("ascii") + b"\0")
-    for path in sorted(_V2_DIR.glob("*.py")):
-        h.update(path.name.encode("utf-8") + b"\0" + path.read_bytes())
+    for name in _HASHED:
+        h.update(name.encode("utf-8") + b"\0" + (_DIR / name).read_bytes())
     return h.hexdigest()
 
 
-def protocol_v2() -> dict:
-    """Canonical protocol descriptor for v2 registry bindings."""
+def protocol_sketch() -> dict:
+    """Descriptor of this sketch. Not a registry protocol: nothing may be bound to it."""
     return {
-        "name": PROTOCOL_NAME_V2,
-        "version": PROTOCOL_VERSION_V2,
-        "code_sha256": code_sha256_v2(),
+        "name": PROTOCOL_NAME,
+        "version": PROTOCOL_VERSION,
+        "code_sha256": code_sha256_hybrid(),
         "opening_rule": "received_raw",
     }
 

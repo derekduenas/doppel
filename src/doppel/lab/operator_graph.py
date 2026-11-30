@@ -24,6 +24,15 @@ DEFAULT_MIN_WINDOWS = 50
 DEFAULT_MIN_HALF_WINDOWS = 10
 DEFAULT_DONOR_T_MAX = -2.5
 
+# Audit M9 (2026-11-30). One weak link must not merge two operators: bots reacting to the same price
+# trade within seconds of each other by chance. Strong evidence merges alone; weak evidence needs two
+# different kinds on the same pair; synchronized timing must beat a cross-window null (the same two
+# wallets' trades paired across DIFFERENT windows, offsets measured from each window's start):
+# two bots that both trade at every window's open line up across windows too, and are rejected.
+STRONG_KINDS = frozenset(("funding_link", "shared_signer"))
+WEAK_KINDS = frozenset(("shared_funder", "fingerprint_match", "sync_timing"))
+SYNC_NULL_SHIFTS = 8
+
 
 @dataclass(frozen=True)
 class FundingTransfer:
@@ -114,6 +123,7 @@ def cluster_operators(
     uf = _UnionFind(tracked)
     edges: list[dict] = []
     seen_edges: set[tuple[str, str, str]] = set()
+    pair_kinds: dict[tuple[str, str], set[str]] = defaultdict(set)
 
     def _link(a: str, b: str, kind: str, detail: dict) -> None:
         if a == b or a not in tracked_set or b not in tracked_set:
@@ -123,7 +133,7 @@ def cluster_operators(
         if key in seen_edges:
             return
         seen_edges.add(key)
-        uf.union(u, v)
+        pair_kinds[(u, v)].add(kind)
         edges.append({"a": u, "b": v, "kind": kind, "detail": detail})
 
     # 1. Polygon USDC funding ancestry: direct transfers + shared non-hub funder.
@@ -198,6 +208,33 @@ def cluster_operators(
         by_window[st.window].append((st.ts_ns, w))
         wallet_windows[w].add(st.window)
 
+    stamps_by: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for st in trade_stamps:
+        w = _norm(st.wallet)
+        if w in tracked_set:
+            stamps_by[(w, st.window)].append(st.ts_ns)
+    for v in stamps_by.values():
+        v.sort()
+
+    def _offsets(w: str, win: str) -> list[int]:
+        # Up/down windows start on UTC multiples of their length (5m, or 15m when the window id says so).
+        n = 900_000_000_000 if "15m" in win else 300_000_000_000
+        return [t % n for t in stamps_by[(w, win)]]
+
+    def _cross_window_null(u: str, v: str) -> int:
+        """Most windows in which u's trades line up with v's trades from a DIFFERENT window."""
+        wins = sorted(wallet_windows[u] & wallet_windows[v])
+        n = len(wins)
+        best = 0
+        for k in range(1, min(SYNC_NULL_SHIFTS, n - 1) + 1):
+            c = 0
+            for i, win in enumerate(wins):
+                ou, ov = _offsets(u, win), _offsets(v, wins[(i + k) % n])
+                if any(abs(a - b) <= sync_window_ns for a in ou for b in ov):
+                    c += 1
+            best = max(best, c)
+        return best
+
     pair_sync_windows: dict[tuple[str, str], set[str]] = defaultdict(set)
     for win, stamps in by_window.items():
         stamps.sort(key=lambda item: item[0])
@@ -218,7 +255,8 @@ def cluster_operators(
             continue
         union_size = len(wallet_windows[u] | wallet_windows[v])
         jaccard = len(wins) / union_size if union_size > 0 else 0.0
-        if jaccard >= min_sync_jaccard:
+        null_max = _cross_window_null(u, v)
+        if jaccard >= min_sync_jaccard and len(wins) > null_max:
             _link(
                 u,
                 v,
@@ -227,8 +265,14 @@ def cluster_operators(
                     "sync_windows": len(wins),
                     "jaccard": round(jaccard, 4),
                     "sync_window_ns": sync_window_ns,
+                    "null_max_windows": null_max,
                 },
             )
+
+    # Merge only on sufficient evidence per pair.
+    for (u, v), kinds in sorted(pair_kinds.items()):
+        if kinds & STRONG_KINDS or len(kinds & WEAK_KINDS) >= 2:
+            uf.union(u, v)
 
     # Materialize deterministic clusters.
     grouped: dict[str, list[str]] = defaultdict(list)
@@ -259,6 +303,7 @@ def cluster_operators(
         "schema": SCHEMA_GRAPH,
         "n_wallets": len(tracked),
         "n_clusters": len(clusters),
+        "linking_rule": "strong kind alone, or two different weak kinds; sync timing must beat a cross-window null",
         "clusters": clusters,
         "wallet_to_operator": wallet_to_operator,
         "edges": edges,

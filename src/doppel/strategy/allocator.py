@@ -33,6 +33,12 @@ TIER_CAP_USD: dict[Tier, float] = {
 
 DEFAULT_E_PROMOTE = 20.0  # alpha = 0.05 anytime-valid e-value threshold
 DEFAULT_DISCOUNT = 0.98   # non-stationary exponential discount per observation
+# Audit H7 (2026-11-30). A binary contract held to settlement pays 0 or 100 cents, so one window's
+# per-contract return has a standard deviation of tens of cents. The posterior variance may never be
+# assumed below MIN_VAR_C2 (30 c standard deviation), and an arm needs MIN_OBS effective observations
+# in the CURRENT market context before it receives any capital. Nothing unobserved is funded.
+MIN_VAR_C2 = 900.0
+MIN_OBS = 30.0
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,11 @@ class GenomeLadderState:
     owner_armed: bool = False
     posterior_uncertainty: float = 0.25  # from NPE/SBI posterior width in [0, 1]
     tier_entry_windows: int = 0  # n_settled_windows recorded when entering current tier
+    # e-value of the results earned IN the current tier (reset to 1 on every tier change). Promotion out
+    # of a live tier must be earned with that tier's own results, not with Shadow evidence (audit H7).
+    tier_e_value: float = 1.0
+    # True only when admit_shadow() accepted this genome's signed evidence bundle.
+    admitted: bool = False
 
 
 def evaluate_ladder_transition(
@@ -71,7 +82,7 @@ def evaluate_ladder_transition(
         return "DEMOTED"
 
     if st.tier == "DISCOVER":
-        return "SHADOW" if st.e_value >= 1.0 else "DISCOVER"
+        return "SHADOW" if st.admitted else "DISCOVER"
 
     if st.tier == "DEMOTED":
         # Re-entry requires fresh Shadow proof (explicit reset by pipeline).
@@ -94,7 +105,7 @@ def evaluate_ladder_transition(
             return "SHADOW"
         if (
             st.watchdog_state == "HEALTHY"
-            and st.e_value >= e_promote * 2.0
+            and st.tier_e_value >= e_promote
             and windows_in_tier >= min_canary_windows
         ):
             return "SCALED"
@@ -105,7 +116,7 @@ def evaluate_ladder_transition(
             return "SHADOW"
         if (
             st.watchdog_state == "HEALTHY"
-            and st.e_value >= e_promote * 5.0
+            and st.tier_e_value >= e_promote
             and windows_in_tier >= min_scaled_windows
         ):
             return "FULL"
@@ -133,6 +144,7 @@ def apply_ladder_transition(
     )
     if nxt != st.tier:
         st.tier = nxt
+        st.tier_e_value = 1.0
         st.tier_entry_windows = st.n_settled_windows
     return nxt
 
@@ -203,13 +215,13 @@ class ContextualBanditAllocator:
             caps[g.genome_id] = cap
 
             arm = self.posteriors.get((g.genome_id, ckey))
-            if arm is None:
-                sampled_edge = 0.25  # mild optimistic prior for newly admitted live genomes
-                var = 4.0
-            else:
-                var = max(arm.m2 / max(arm.n_eff, 1.0), 0.25)
-                se = math.sqrt(var / max(arm.n_eff, 1.0))
-                sampled_edge = arm.mean if deterministic else float(self._rng.normal(arm.mean, se))
+            if arm is None or arm.n_eff < MIN_OBS:
+                # Unobserved, or too few observations in this context: no capital (audit H7).
+                raw_scores[g.genome_id] = 0.0
+                continue
+            var = max(arm.m2 / max(arm.n_eff, 1.0), MIN_VAR_C2)
+            se = math.sqrt(var / max(arm.n_eff, 1.0))
+            sampled_edge = arm.mean if deterministic else float(self._rng.normal(arm.mean, se))
 
             if sampled_edge <= 0.0:
                 raw_scores[g.genome_id] = 0.0

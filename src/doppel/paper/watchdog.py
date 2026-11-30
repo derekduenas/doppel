@@ -28,6 +28,7 @@ HORIZONS_NS = {"markout_500ms": NS // 2, "markout_2s": 2 * NS,
 OBSERVABLE = ("delta_log_loss", "markout_2s", "markout_10s")
 PROMO_FEE = 0.02085
 MARKETS_PER_BLOCK = 100
+MIN_COVERED_MARKETS = 95
 BASELINE_BLOCKS = 20
 CONFIRM_BLOCKS = 20
 BASELINE_SE = 2.86
@@ -83,22 +84,45 @@ def _realized_net(w: LiveWindow, y: int) -> float:
     return round(w.sim.cash + w.sim.inv * y - fees, 6)
 
 
-def _delta_ll(row: dict) -> float | None:
-    p, mid, y = (row[key] for key in ("p_hat", "p_mkt_mid", "realized_y"))
-    if p is None or mid is None or y is None:
+def _probability(value: float | None) -> float | None:
+    return min(1 - CLIP, max(CLIP, value)) if value is not None and math.isfinite(value) else None
+
+
+def _delta_ll(p: float | None, mid: float | None, y: int | None) -> float | None:
+    if p is None or mid is None or y not in (0, 1):
         return None
-    p, mid = (min(1 - CLIP, max(CLIP, x)) for x in (p, mid))
     return math.log(p) - math.log(mid) if y == 1 else math.log1p(-p) - math.log1p(-mid)
+
+
+def _adverse_delta_ll(p: float | None, mid: float | None) -> float:
+    if p is not None and mid is not None:
+        # Relative to the market forecast, the side favoured by the model is up iff p > mid.
+        return math.log(p) - math.log(mid) if p < mid else math.log1p(-p) - math.log1p(-mid)
+    model_likelihood = CLIP if p is None else min(p, 1 - p)
+    market_likelihood = 1 - CLIP if mid is None else max(mid, 1 - mid)
+    return math.log(model_likelihood) - math.log(market_likelihood)
+
+
+def _adverse_markout(w: LiveWindow) -> float:
+    if not w.sim.fills:
+        return -100.0
+    qty = math.fsum(fill["qty"] for fill in w.sim.fills)
+    # Match the observed aggregation, with the mark set against each fill's side.
+    adverse = math.fsum(100.0 * (-fill["px"] if fill["side"] == "buy" else fill["px"] - 1.0)
+                        * fill["qty"] for fill in w.sim.fills)
+    return round(adverse / qty, 4)
 
 
 @dataclass
 class DecayBlocks:
-    """Screen full block means and confirm a material decline from a sealed live baseline."""
+    """Calibrate on observed means and apply separate WARN and adverse KILL streams."""
 
     sigma_floor: float
     baseline: list[float] = field(default_factory=list)
     recent: deque[float] = field(default_factory=lambda: deque(maxlen=CONFIRM_BLOCKS))
     sensor: dict | None = None
+    kill_recent: deque[float] = field(default_factory=lambda: deque(maxlen=CONFIRM_BLOCKS))
+    kill_sensor: dict | None = None
     mean: float | None = None
     sigma: float | None = None
     completed: int = 0
@@ -108,7 +132,7 @@ class DecayBlocks:
         return (self.mean is not None and self.sigma is not None
                 and self.mean - BASELINE_SE * self.sigma / math.sqrt(BASELINE_BLOCKS) > self.sigma_floor)
 
-    def observe(self, value: float | None) -> tuple[bool, bool]:
+    def observe(self, value: float | None, adverse: float | None = None) -> tuple[bool, bool]:
         if value is None:
             return False, False
         self.completed += 1
@@ -120,16 +144,22 @@ class DecayBlocks:
             return False, False
         if not self.armed:
             return False, False
+        adverse = value if adverse is None else adverse
         self.sensor = watchdog_update(self.sensor, value, sigma=self.sigma)
+        self.kill_sensor = watchdog_update(self.kill_sensor, adverse, sigma=self.sigma)
         self.recent.append(value)
-        g = self.sensor["g"]
-        if g <= LAM / 2 or len(self.recent) < CONFIRM_BLOCKS or self.mean is None or self.mean <= 0:
-            return False, False
-        recent_mean = math.fsum(self.recent) / CONFIRM_BLOCKS
+        self.kill_recent.append(adverse)
+        warn = self.sensor["g"] > LAM / 2 and self._confirmed(self.recent)
+        kill = self.kill_sensor["g"] > LAM and self._confirmed(self.kill_recent)
+        return warn, kill
+
+    def _confirmed(self, recent: deque[float]) -> bool:
+        if len(recent) < CONFIRM_BLOCKS or self.mean is None or self.mean <= 0 or self.sigma is None:
+            return False
+        recent_mean = math.fsum(recent) / CONFIRM_BLOCKS
         se = math.hypot(self.sigma / math.sqrt(BASELINE_BLOCKS),
-                        max(self.sigma_floor, stdev(self.recent)) / math.sqrt(CONFIRM_BLOCKS))
-        confirmed = recent_mean <= self.mean / 2 and self.mean - recent_mean >= DECLINE_SE * se
-        return confirmed, confirmed and g > LAM
+                        max(self.sigma_floor, stdev(recent)) / math.sqrt(CONFIRM_BLOCKS))
+        return recent_mean <= self.mean / 2 and self.mean - recent_mean >= DECLINE_SE * se
 
 
 @dataclass
@@ -143,6 +173,8 @@ class ShadowWatchdog:
         name: DecayBlocks(SIGMA_FLOORS[name]) for name in OBSERVABLE})
     block_rows: int = 0
     block_values: dict[str, list[float]] = field(default_factory=lambda: {name: [] for name in OBSERVABLE})
+    block_missing_losses: dict[str, list[float]] = field(default_factory=lambda: {name: [] for name in OBSERVABLE})
+    insufficient_streak: dict[str, int] = field(default_factory=lambda: dict.fromkeys(OBSERVABLE, 0))
 
     def forecast(self, w: LiveWindow, t: int, now: int, *, active: bool) -> dict:
         offset_s = self.model.offset_s
@@ -185,7 +217,8 @@ class ShadowWatchdog:
             "forecast_sha256": forecast["record_sha256"], "p_hat": forecast["p_hat"],
             "p_mkt_mid": forecast["p_mkt_mid"], "realized_y": outcome,
             "net_return_02085": None if outcome is None else _realized_net(w, outcome),
-            "e_value_running": e_value, **paper_marks(w), "monitor_eligible": active and not w.late,
+            "e_value_running": e_value, **paper_marks(w), "adverse_markout_c": _adverse_markout(w),
+            "monitor_eligible": active and not w.late,
         })
         self.ready[w.slug] = row
         events = []
@@ -198,31 +231,50 @@ class ShadowWatchdog:
         """Consume the reconciliation record in the same form published to JSONL."""
         if self.state == KILL:
             return []
-        if row["monitor_eligible"]:
-            values = {"delta_log_loss": _delta_ll(row), "markout_2s": row["markout_2s"],
-                      "markout_10s": row["markout_10s"]}
-            for name, value in values.items():
-                if value is not None and math.isfinite(value):
-                    self.block_values[name].append(value)
+        p, mid = (_probability(row[key]) for key in ("p_hat", "p_mkt_mid"))
+        values = {"delta_log_loss": _delta_ll(p, mid, row["realized_y"]), "markout_2s": row["markout_2s"],
+                  "markout_10s": row["markout_10s"]}
+        # A missing fill side/price or forecast uses the bounded worst case.
+        markout_loss = row.get("adverse_markout_c", -100.0)
+        if markout_loss is None or not math.isfinite(markout_loss) or not -100.0 <= markout_loss <= 0.0:
+            markout_loss = -100.0
+        for name, value in values.items():
+            if row["monitor_eligible"] and value is not None and math.isfinite(value):
+                self.block_values[name].append(value)
+            else:
+                adverse = _adverse_delta_ll(p, mid) if name == "delta_log_loss" else markout_loss
+                self.block_missing_losses[name].append(adverse)
         self.block_rows += 1
         if self.block_rows < MARKETS_PER_BLOCK:
             return []
-        means = {name: math.fsum(xs) / MARKETS_PER_BLOCK if len(xs) == MARKETS_PER_BLOCK else None
-                 for name, xs in self.block_values.items()}
+        coverage = {name: len(xs) for name, xs in self.block_values.items()}
+        missing = {name: MARKETS_PER_BLOCK - count for name, count in coverage.items()}
+        means, adverse_means, decisions = {}, {}, {}
+        for name, values in self.block_values.items():
+            enough = coverage[name] >= MIN_COVERED_MARKETS
+            self.insufficient_streak[name] = 0 if enough else self.insufficient_streak[name] + 1
+            means[name] = adverse_means[name] = None
+            if enough:
+                means[name] = math.fsum(values) / coverage[name]
+                adverse_means[name] = math.fsum((*values, *self.block_missing_losses[name])) / MARKETS_PER_BLOCK
+                decisions[name] = self.detectors[name].observe(means[name], adverse_means[name])
         self.block_rows = 0
         self.block_values = {name: [] for name in OBSERVABLE}
-        decisions = {name: self.detectors[name].observe(value) for name, value in means.items()}
-        if self.state == UNARMED and all(d.armed for d in self.detectors.values()):
-            self.state = HEALTHY
+        self.block_missing_losses = {name: [] for name in OBSERVABLE}
+        if self.state in (UNARMED, HEALTHY):
+            ready = not any(self.insufficient_streak.values()) and all(metric.armed for metric in self.detectors.values())
+            self.state = HEALTHY if ready else UNARMED
         warns = [name for name, (warn, _) in decisions.items() if warn]
         kills = [name for name, (_, kill) in decisions.items() if kill]
+        report = {"window_id": row["window_id"], "markets_per_block": MARKETS_PER_BLOCK,
+                  "coverage": coverage, "missing": missing, "insufficient_streak": self.insufficient_streak.copy(),
+                  "delta_log_loss": means["delta_log_loss"], "observed_means": means, "adverse_means": adverse_means}
         events = []
         for phase, reasons in ((WARN, warns), (KILL, kills)):
             if reasons and (phase == KILL or self.state in (UNARMED, HEALTHY)):
                 self.state = phase
-                events.append({"state": phase, "window_id": row["window_id"], "metrics": reasons,
-                               "delta_log_loss": means["delta_log_loss"], "markets_per_block": MARKETS_PER_BLOCK})
-        return events
+                events.append({**report, "event": "transition", "state": phase, "metrics": reasons})
+        return events or [{**report, "event": "block", "state": self.state}]
 
     def snapshot(self) -> dict:
         return {"status": self.state,
@@ -231,5 +283,7 @@ class ShadowWatchdog:
                 "metrics": {name: {"complete_blocks": metric.completed, "baseline_mean": metric.mean,
                                    "armed": metric.armed,
                                    "sigma": metric.sigma, "confirmation_blocks": len(metric.recent),
-                                   "g": (metric.sensor or {}).get("g")}
+                                   "g": (metric.sensor or {}).get("g"),
+                                   "kill_g": (metric.kill_sensor or {}).get("g"),
+                                   "insufficient_streak": self.insufficient_streak[name]}
                             for name, metric in self.detectors.items()}}
