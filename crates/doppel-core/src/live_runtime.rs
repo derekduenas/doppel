@@ -270,7 +270,10 @@ pub mod http {
                                 });
                                 h
                             }
-                            None => crate::auth_feeds::signing::fetch_pmus_rest_headers(sock, req.method, &req.path, self.signer_timeout).await?,
+                            None => {
+                                crate::auth_feeds::signing::fetch_pmus_rest_headers(sock, req.method, &req.path, self.signer_timeout)
+                                    .await?
+                            }
                         };
                         for (k, v) in headers {
                             b = b.header(k, v);

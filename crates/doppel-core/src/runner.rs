@@ -1040,8 +1040,22 @@ mod tests {
         let mut core = ExecutionCore::new(CoreConfig { enable_taker: true, ..CoreConfig::default() }, T0);
         core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 1, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 1000.0 });
         // Round-trip 300 shares @ 50c with $10.42 upfront billed fees, but venue credited 70% rebate ($7.29) inline:
-        core.on_event(MarketEvent::Fill { ts_ns: T0 + 10, venue: Venue::Pmus, side: Side::BuyUp, price_up_c: 50.0, qty: 300.0, fee_usd: 5.21 });
-        core.on_event(MarketEvent::Fill { ts_ns: T0 + 20, venue: Venue::Pmus, side: Side::SellUp, price_up_c: 54.0, qty: 300.0, fee_usd: 5.19 });
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 10,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 50.0,
+            qty: 300.0,
+            fee_usd: 5.21,
+        });
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 20,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 54.0,
+            qty: 300.0,
+            fee_usd: 5.19,
+        });
         // Expected upfront cash = 1000 + 12.00 - 10.40 = 1001.60; inline-rebated venue cash = 1001.60 + 7.28 = 1008.88.
         assert_eq!(
             core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 1008.88 }),
@@ -1049,7 +1063,12 @@ mod tests {
         );
         // Any unexpected downside cash loss > $1.00 ($999.00 vs $1001.60 expected) STILL kills immediately!
         assert!(matches!(
-            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 2 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 999.00 }),
+            core.on_event(MarketEvent::ReconcileSnapshot {
+                ts_ns: T0 + 2 * NS,
+                venue: Venue::Pmus,
+                venue_pos: 0.0,
+                venue_cash_usd: 999.00
+            }),
             CoreAction::EmergencyKill { latch: RiskLatch::KilledCashDrift }
         ));
     }
