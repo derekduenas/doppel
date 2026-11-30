@@ -22,7 +22,7 @@ ExecStart=/opt/doppel/.venv/bin/python /opt/doppel/ops/run_rolling_sniper.py \
   --binary /opt/doppel-bin/doppel-core-exec \
   --state-dir /var/lib/doppel/sniper \
   --kill-file /var/lib/doppel/core/KILL \
-  ${SNIPER_EXTRA_ARGS}
+  $SNIPER_EXTRA_ARGS
 Restart=on-failure
 RestartPreventExitStatus=2 10 11
 RestartSec=5
