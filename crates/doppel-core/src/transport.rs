@@ -19,6 +19,8 @@
 
 use serde_json::{json, Value};
 
+use crate::engines::Side;
+use crate::fair_spine::pmus_taker_fee_cents;
 use crate::runner::MarketEvent;
 use crate::venue_oms::{PmusIntent, TimeInForce, Venue, VenueWireCommand, WireCtx};
 
@@ -223,6 +225,57 @@ pub fn parse_reconcile_snapshot(
     Ok(MarketEvent::ReconcileSnapshot { ts_ns, venue, venue_pos, venue_cash_usd })
 }
 
+/// Parse an immediate fill from a PM US `POST /v1/orders` JSON response into [`MarketEvent::Fill`].
+/// Returns `None` when the order rested or filled zero quantity (e.g. shadow mode or IOC miss).
+pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp: &Value) -> Option<MarketEvent> {
+    let root = resp.get("order").unwrap_or(resp);
+    let mut qty =
+        root.get("cumQuantity").or_else(|| root.get("filledQuantity")).or_else(|| root.get("filled_quantity")).and_then(num).unwrap_or(0.0);
+    let mut avg_px_usd = root
+        .get("avgPx")
+        .and_then(|p| p.get("value").or(Some(p)))
+        .or_else(|| root.get("avgPrice").and_then(|p| p.get("value").or(Some(p))))
+        .and_then(num);
+    if qty <= 0.0 {
+        if let Some(execs) = resp.get("executions").or_else(|| root.get("executions")).and_then(|e| e.as_array()) {
+            let mut sum_q = 0.0;
+            let mut sum_pq = 0.0;
+            for ex in execs {
+                let q = ex.get("lastShares").or_else(|| ex.get("quantity")).and_then(num).unwrap_or(0.0);
+                let p = ex.get("lastPx").and_then(|v| v.get("value").or(Some(v))).and_then(num);
+                if q > 0.0 {
+                    sum_q += q;
+                    if let Some(px) = p {
+                        sum_pq += px * q;
+                    }
+                }
+            }
+            if sum_q > 0.0 {
+                qty = sum_q;
+                if sum_pq > 0.0 {
+                    avg_px_usd = Some(sum_pq / sum_q);
+                }
+            }
+        }
+    }
+    if !(qty.is_finite() && qty > 0.0) {
+        return None;
+    }
+    let fill_leg_c = avg_px_usd.map(|p| if p <= 1.0 { p * 100.0 } else { p }).unwrap_or(limit_c).clamp(0.01, 99.99);
+    let (side, price_up_c) = match intent {
+        PmusIntent::BuyLong => (Side::BuyUp, fill_leg_c),
+        PmusIntent::SellLong => (Side::SellUp, fill_leg_c),
+        PmusIntent::BuyShort => (Side::SellUp, (100.0 - fill_leg_c).clamp(0.01, 99.99)),
+        PmusIntent::SellShort => (Side::BuyUp, (100.0 - fill_leg_c).clamp(0.01, 99.99)),
+    };
+    let fee_usd = root
+        .get("fee")
+        .or_else(|| root.get("feeUsd"))
+        .and_then(num)
+        .unwrap_or_else(|| qty * pmus_taker_fee_cents(fill_leg_c / 100.0, qty, ts_ns) / 100.0);
+    Some(MarketEvent::Fill { ts_ns, venue: Venue::Pmus, side, price_up_c, qty, fee_usd })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +348,29 @@ mod tests {
         let kp = json!({"market_positions": [{"ticker": "KXBTC15M-26NOV292015-15", "position_fp": "-25.00"}]});
         match parse_reconcile_snapshot(Venue::Kalshi, "KXBTC15M-26NOV292015-15", 1, &kp, &json!({"balance": 100050})).unwrap() {
             MarketEvent::ReconcileSnapshot { venue_pos, venue_cash_usd, .. } => assert_eq!((venue_pos, venue_cash_usd), (-25.0, 1000.5)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_pmus_ioc_order_fills_and_ignores_shadow_or_zero_fills() {
+        assert!(parse_pmus_order_fill(PmusIntent::BuyLong, 52.0, 1, &json!({"shadow_recorded": true})).is_none());
+        let resp = json!({"order": {"cumQuantity": "25.0", "avgPx": {"value": "0.5200"}}});
+        match parse_pmus_order_fill(PmusIntent::BuyLong, 52.0, 1, &resp).expect("fill parsed") {
+            MarketEvent::Fill { side, price_up_c, qty, .. } => {
+                assert_eq!(side, Side::BuyUp);
+                assert!((price_up_c - 52.0).abs() < 1e-6);
+                assert!((qty - 25.0).abs() < 1e-6);
+            }
+            other => panic!("{other:?}"),
+        }
+        let short_resp = json!({"executions": [{"lastShares": "10", "lastPx": {"value": "0.46"}}]});
+        match parse_pmus_order_fill(PmusIntent::BuyShort, 46.0, 1, &short_resp).expect("short fill parsed") {
+            MarketEvent::Fill { side, price_up_c, qty, .. } => {
+                assert_eq!(side, Side::SellUp);
+                assert!((price_up_c - 54.0).abs() < 1e-6);
+                assert!((qty - 10.0).abs() < 1e-6);
+            }
             other => panic!("{other:?}"),
         }
     }
