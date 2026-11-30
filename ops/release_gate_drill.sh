@@ -86,4 +86,32 @@ if grep -q '"/v1/orders"' "$JOURNAL2"; then
   exit 1
 fi
 
-echo "RELEASE GATE DRILL PASS (4/4)"
+echo "[5/5] Shadow Coinbase spot-impulse replay with --enable-taker -> IOC snipe journaled (expect exit 0)"
+SPOT_FEED="$TMP/spot_feed.jsonl"
+JOURNAL3="$TMP/shadow3.jsonl"
+KILL_FILE3="$TMP/KILL3"
+END_S="$(( (NOW_NS / 1000000000) + 150 ))"
+cat >"$SPOT_FEED" <<EOF
+{"ts_ns":$((NOW_NS + 1000)),"marketSlug":"cpc-btc-updown-5m-drill","marketData":{"bids":[{"px":{"value":"0.48"},"qty":"100"}],"offers":[{"px":{"value":"0.50"},"qty":"100"}]}}
+{"ts_ns":$((NOW_NS + 2000)),"type":"match","product_id":"BTC-USD","price":"90000.00"}
+{"ts_ns":$((NOW_NS + 200000000)),"type":"match","product_id":"BTC-USD","price":"90045.00"}
+EOF
+
+"$BIN" --mode shadow \
+  --slug cpc-btc-updown-5m-drill \
+  --feed-jsonl "$SPOT_FEED" \
+  --replay-once \
+  --enable-taker \
+  --taker-adverse-buffer-c 2.0 \
+  --taker-max-qty 25 \
+  --taker-max-inventory 40 \
+  --window-open-usd 90000 \
+  --window-end-s "$END_S" \
+  --spot-lb-ms 500 \
+  --spot-thresh-usd 25 \
+  --journal "$JOURNAL3" \
+  --kill-file "$KILL_FILE3" >/dev/null 2>&1
+
+grep -q 'TIME_IN_FORCE_IMMEDIATE_OR_CANCEL' "$JOURNAL3" || { echo "FAIL: no IOC taker order recorded in spot-impulse shadow journal" >&2; exit 1; }
+
+echo "RELEASE GATE DRILL PASS (5/5)"
