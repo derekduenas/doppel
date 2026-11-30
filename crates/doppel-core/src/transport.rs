@@ -242,17 +242,45 @@ pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp:
         .and_then(|p| p.get("value").or(Some(p)))
         .or_else(|| root.get("avgPrice").and_then(|p| p.get("value").or(Some(p))))
         .and_then(num);
+    let mut exec_fee_usd: Option<f64> = None;
     if qty <= 0.0 {
         if let Some(execs) = resp.get("executions").or_else(|| root.get("executions")).and_then(|e| e.as_array()) {
             let mut max_cum_q = 0.0f64;
             let mut sum_last_q = 0.0f64;
             let mut sum_pq = 0.0f64;
             let mut last_px = None;
+            let mut order_avg_px = None;
+            let mut max_comm_total = 0.0f64;
+            let mut sum_comm = 0.0f64;
             for ex in execs {
-                if let Some(cq) = ex.get("cumQuantity").and_then(num) {
+                let ord = ex.get("order");
+                if let Some(cq) = ex.get("cumQuantity").or_else(|| ord.and_then(|o| o.get("cumQuantity"))).and_then(num) {
                     if cq > max_cum_q {
                         max_cum_q = cq;
                     }
+                }
+                if let Some(ap) = ord
+                    .and_then(|o| o.get("avgPx").or_else(|| o.get("avgPrice")))
+                    .and_then(|v| v.get("value").or(Some(v)))
+                    .and_then(num)
+                    .filter(|&x| x > 0.0)
+                {
+                    order_avg_px = Some(ap);
+                }
+                if let Some(ct) = ord
+                    .and_then(|o| o.get("commissionNotionalTotalCollected"))
+                    .and_then(|v| v.get("value").or(Some(v)))
+                    .and_then(num)
+                    .filter(|&x| x > 0.0)
+                {
+                    if ct > max_comm_total {
+                        max_comm_total = ct;
+                    }
+                }
+                if let Some(c) =
+                    ex.get("commissionNotionalCollected").and_then(|v| v.get("value").or(Some(v))).and_then(num).filter(|&x| x > 0.0)
+                {
+                    sum_comm += c;
                 }
                 let lq = ex.get("lastShares").or_else(|| ex.get("quantity")).and_then(num).unwrap_or(0.0);
                 let p = ex.get("lastPx").and_then(|v| v.get("value").or(Some(v))).and_then(num).filter(|&x| x > 0.0);
@@ -267,10 +295,17 @@ pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp:
                 }
             }
             qty = if max_cum_q > 0.0 { max_cum_q } else { sum_last_q };
-            if sum_last_q > 0.0 && sum_pq > 0.0 {
+            if order_avg_px.is_some() {
+                avg_px_usd = order_avg_px;
+            } else if sum_last_q > 0.0 && sum_pq > 0.0 {
                 avg_px_usd = Some(sum_pq / sum_last_q);
             } else if avg_px_usd.is_none() {
                 avg_px_usd = last_px;
+            }
+            if max_comm_total > 0.0 {
+                exec_fee_usd = Some(max_comm_total);
+            } else if sum_comm > 0.0 {
+                exec_fee_usd = Some(sum_comm);
             }
         }
     }
@@ -293,6 +328,7 @@ pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp:
         .get("fee")
         .or_else(|| root.get("feeUsd"))
         .and_then(num)
+        .or(exec_fee_usd)
         .unwrap_or_else(|| round_cent_half_even(PMUS_BASE_TAKER_COEF * qty * p_up * (1.0 - p_up)));
     let _ = ts_ns;
     Some(MarketEvent::Fill { ts_ns, venue: Venue::Pmus, side, price_up_c, qty, fee_usd })
@@ -437,6 +473,44 @@ mod tests {
             MarketEvent::Fill { qty, price_up_c, .. } => {
                 assert!((qty - 25.0).abs() < 1e-6, "expected max cumQuantity 25, got {qty}");
                 assert!((price_up_c - 52.0).abs() < 1e-6);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Real live PM US synchronousExecution schema: `cumQuantity`, `avgPx`, and `commissionNotionalTotalCollected`
+        // live inside `executions[].order`!
+        let live_nested_resp = json!({
+            "id": "E1VYYZ0015PB",
+            "executions": [
+                {
+                    "type": "EXECUTION_TYPE_NEW",
+                    "lastShares": "0.0000",
+                    "lastPx": {"value": "0.0000", "currency": "USD"},
+                    "order": {
+                        "cumQuantity": 0,
+                        "avgPx": {"value": "0.0000", "currency": "USD"},
+                        "commissionNotionalTotalCollected": {"value": "0.0000", "currency": "USD"}
+                    }
+                },
+                {
+                    "type": "EXECUTION_TYPE_FILL",
+                    "lastShares": "15.0000",
+                    "lastPx": {"value": "0.6600", "currency": "USD"},
+                    "order": {
+                        "cumQuantity": 15,
+                        "avgPx": {"value": "0.6600", "currency": "USD"},
+                        "commissionNotionalTotalCollected": {"value": "0.2300", "currency": "USD"}
+                    }
+                }
+            ],
+            "pending": false
+        });
+        match parse_pmus_order_fill(PmusIntent::BuyShort, 66.0, 1, &live_nested_resp).expect("nested fill") {
+            MarketEvent::Fill { side, qty, price_up_c, fee_usd, .. } => {
+                assert_eq!(side, Side::SellUp);
+                assert!((qty - 15.0).abs() < 1e-6);
+                assert!((price_up_c - 66.0).abs() < 1e-6);
+                assert!((fee_usd - 0.23).abs() < 1e-6);
             }
             other => panic!("{other:?}"),
         }

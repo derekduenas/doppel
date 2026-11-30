@@ -484,16 +484,17 @@ impl ExecutionCore {
         if self.needs_book_resync || ts_ns - self.pmus_book_ns > self.cfg.max_book_age_ns {
             return CoreAction::None;
         }
+        let slip = self.cfg.taker.slippage_c.max(0.0);
         let (side, limit_c) = if self.internal_pos > 0.0 {
             if !(1.0..=99.0).contains(&book.best_bid_c) {
                 return CoreAction::None;
             }
-            (Side::SellUp, book.best_bid_c)
+            (Side::SellUp, (book.best_bid_c - slip).max(1.0))
         } else {
             if !(1.0..=99.0).contains(&book.best_ask_c) {
                 return CoreAction::None;
             }
-            (Side::BuyUp, book.best_ask_c)
+            (Side::BuyUp, (book.best_ask_c + slip).min(99.0))
         };
         let qty = self.internal_pos.abs();
         self.last_exit_sent_ns = ts_ns;

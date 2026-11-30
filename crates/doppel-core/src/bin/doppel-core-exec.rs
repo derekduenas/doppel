@@ -201,6 +201,7 @@ async fn main() -> ExitCode {
         ("--taker-max-inventory", &mut cfg.core.taker.max_inventory),
         ("--taker-min-entry-c", &mut cfg.core.taker.min_entry_c),
         ("--taker-max-entry-c", &mut cfg.core.taker.max_entry_c),
+        ("--taker-slippage-c", &mut cfg.core.taker.slippage_c),
     ] {
         match flag_f64(&args, name) {
             Ok(Some(v)) => *dst = v,
