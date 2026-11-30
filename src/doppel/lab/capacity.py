@@ -99,14 +99,14 @@ def fit_capacity_curve(
             status="NEGATIVE_EDGE",
         )
 
+    # Common support bound across both branches prevents discontinuous jumps at tiny beta.
+    cap_obs = min(float(max_cap_qty), 2.0 * float(np.max(q_arr)))
     if beta <= 1e-9:
-        # Cap unconstrained extrapolation to 2x max observed size (never blindly jump to max_cap_qty).
-        cap_obs = min(float(max_cap_qty), 2.0 * float(np.max(q_arr)))
         q_star = cap_obs
         q_max = cap_obs
     else:
-        q_star = min(float(max_cap_qty), ((2.0 * alpha) / (3.0 * beta)) ** 2)
-        q_max = min(float(max_cap_qty), (alpha / beta) ** 2)
+        q_star = min(cap_obs, ((2.0 * alpha) / (3.0 * beta)) ** 2)
+        q_max = min(cap_obs, (alpha / beta) ** 2)
 
     ev_at_star = alpha * q_star - beta * (q_star ** 1.5)
     return CapacityEstimate(

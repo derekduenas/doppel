@@ -156,6 +156,7 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
       <span id="status-pill" class="pill pill-warn">SHADOW / UNARMED</span>
       <span id="reconcile-pill" class="pill pill-cyan">5s RECONCILE: ARMED</span>
       <button class="btn" id="audio-btn" onclick="toggleAudio()" title="Toggle desk audio chimes">Audio: OFF</button>
+      <button class="btn" style="border-color:var(--purple);color:var(--purple);" onclick="openSimModal()" title="Open isolated Monte Carlo profit & stress simulator">Sim Lab</button>
       <button class="btn" onclick="exportCsv()" title="Export fills & P&L to CSV">Export CSV</button>
       <button class="btn" onclick="openCmd()">Commands <span class="kbd mono">⌘K</span></button>
       <button class="btn" onclick="openArmModal()">Arm riskd</button>
@@ -206,6 +207,20 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
       <div class="val mono" id="kpi-countdown">-</div>
       <div class="sub mono" id="kpi-s6">S6 Arb Spread: -- c</div>
     </div>
+  </div>
+
+  <!-- Live Signal-to-OMS Frontier Intelligence Pipeline Visualizer -->
+  <div class="card" style="margin-bottom:14px;">
+    <div class="card-hdr">
+      <h2>Frontier Signal-to-OMS Neural Pipeline <span class="mono" style="font-size:10.5px;color:var(--cyan);margin-left:8px;" id="pipe-adapt-badge">ADAPTIVE SPREAD: +0.0c (1.0x)</span></h2>
+      <div class="legend mono">
+        <span><span class="ldot" style="background:#38bdf8;"></span>Market Tick</span>
+        <span><span class="ldot" style="background:#10b981;"></span>Order / Fill Pulse</span>
+        <span><span class="ldot" style="background:#ef4444;"></span>Toxicity Veto</span>
+        <span><span class="ldot" style="background:#f59e0b;"></span>S6 Lock Arb</span>
+      </div>
+    </div>
+    <canvas id="cv-pipe" height="118"></canvas>
   </div>
 
   <!-- Row 0: Cumulative Equity Curve & Per-Engine P&L Attribution + Live Open Orders / Recent Fills Blotter -->
@@ -340,6 +355,27 @@ COMMAND_CENTER_HTML: bytes = """<!doctype html>
   <div class="modal">
     <input id="cmd-input" placeholder="Type a command (toggle engine, arm, kill, filter)..." oninput="renderCmds()">
     <div id="cmd-list" style="display:flex;flex-direction:column;gap:4px;max-height:260px;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<!-- Isolated Frontier Monte Carlo Profit & Stress Simulator (Zero Contamination of Live P&L) -->
+<div class="modal-bg" id="sim-modal" onclick="if(event.target===this)closeSimModal()">
+  <div class="modal" style="width:680px;max-width:95vw;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <div>
+        <h2 style="margin:0;font-size:14px;">Frontier What-If Monte Carlo Simulator <span class="pill pill-purple" style="margin-left:8px;">SIMULATION SANDBOX · ISOLATED</span></h2>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px;">500-window p10/p50/p90 equity fan projection · Never touches real live P&amp;L or orders.</div>
+      </div>
+      <button class="btn" onclick="closeSimModal()">Close</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px;" class="mono">
+      <div><label style="font-size:10px;color:var(--muted);">Capital ($)</label><input id="sim-cap" type="range" min="1000" max="50000" step="1000" value="10000" oninput="runSimLab()"><div id="sim-cap-v" style="font-size:11px;color:var(--cyan);">$10,000</div></div>
+      <div><label style="font-size:10px;color:var(--muted);">PM US Fee Coef</label><input id="sim-fee" type="range" min="0.02085" max="0.0695" step="0.005" value="0.02085" oninput="runSimLab()"><div id="sim-fee-v" style="font-size:11px;color:var(--emerald);">0.02085 (Rebated)</div></div>
+      <div><label style="font-size:10px;color:var(--muted);">Maker Spread (c)</label><input id="sim-spr" type="range" min="1.0" max="3.5" step="0.25" value="2.0" oninput="runSimLab()"><div id="sim-spr-v" style="font-size:11px;color:var(--text);">2.00c</div></div>
+      <div><label style="font-size:10px;color:var(--muted);">Adverse Shock (c)</label><input id="sim-tox" type="range" min="0.0" max="2.5" step="0.25" value="0.5" oninput="runSimLab()"><div id="sim-tox-v" style="font-size:11px;color:var(--amber);">0.50c</div></div>
+    </div>
+    <canvas id="cv-sim" height="210" style="margin-bottom:8px;"></canvas>
+    <div id="sim-stats" class="mono" style="display:flex;justify-content:space-between;font-size:11.5px;padding:8px 10px;background:var(--bg2);border-radius:6px;border:1px solid var(--border);"></div>
   </div>
 </div>
 
@@ -612,6 +648,12 @@ function renderFrame() {
     const s6El = document.getElementById('tk-s6');
     s6El.textContent = `${s6v >= 0 ? '+' : ''}${s6v.toFixed(2)}c`;
     s6El.style.color = s6v >= 1.0 ? 'var(--emerald)' : 'var(--muted)';
+    const adaptEl = document.getElementById('pipe-adapt-badge');
+    if (adaptEl) {
+      const sp = Number(mkt.maker_adaptive_spread_c || 0), sc = Number(mkt.maker_size_scale || 1);
+      adaptEl.textContent = `ADAPTIVE SPREAD: +${sp.toFixed(2)}c (${sc.toFixed(2)}x)`;
+      adaptEl.style.color = sp > 0 ? 'var(--amber)' : 'var(--cyan)';
+    }
   }
   const recs = S.recorders || {};
   const recKeys = Object.keys(recs);
@@ -761,7 +803,120 @@ function renderFrame() {
     </div>`).join('') || '<div style="color:var(--dim);padding:12px;">Awaiting events...</div>';
 }
 
-function loop() { renderFrame(); requestAnimationFrame(loop); }
+// Frontier Signal-to-OMS Particle Visualizer + Isolated Monte Carlo Sim Lab
+const pipeParticles = [];
+let pipeTickPhase = 0;
+function spawnParticle(lane, color) {
+  pipeParticles.push({ lane, t: 0, speed: 0.018 + Math.random() * 0.012, color });
+  if (pipeParticles.length > 48) pipeParticles.shift();
+}
+function drawPipelineCanvas() {
+  const cv = document.getElementById('cv-pipe');
+  if (!cv) return;
+  const { ctx, W, H } = prepCanvas(cv);
+  ctx.clearRect(0, 0, W, H);
+  const cols = [
+    { x: W * 0.08, y: H * 0.50, title: 'LIVE FEEDS', sub: 'BRTI · PMUS · Kalshi', col: '#38bdf8' },
+    { x: W * 0.28, y: H * 0.50, title: 'P* FAIR SPINE', sub: 'Logit Fusion + 60s Q', col: '#38bdf8' },
+    { x: W * 0.50, y: H * 0.50, title: 'TOXICITY SHIELD', sub: (S && S.toxicity ? S.toxicity.regime : 'Normal'), col: (S && S.toxicity && S.toxicity.regime === 'ToxicVeto') ? '#ef4444' : '#10b981' },
+    { x: W * 0.72, y: H * 0.28, title: 'ENG A · MAKER', sub: (S && S.engines && S.engines.engine_a) ? 'ACTIVE' : 'PAUSED', col: '#38bdf8' },
+    { x: W * 0.72, y: H * 0.52, title: 'ENG B · PREDATOR', sub: (S && S.engines && S.engines.engine_b) ? 'ACTIVE' : 'PAUSED', col: '#a78bfa' },
+    { x: W * 0.72, y: H * 0.76, title: 'ENG C · S6 ARB', sub: (S && S.engines && S.engines.engine_c) ? 'ACTIVE' : 'PAUSED', col: '#f59e0b' },
+    { x: W * 0.92, y: H * 0.50, title: 'DUAL-VENUE OMS', sub: (S && S.kill_active) ? 'KILLED' : 'SHADOW / LIVE', col: (S && S.kill_active) ? '#ef4444' : '#10b981' },
+  ];
+  const edges = [[0,1],[1,2],[2,3],[2,4],[2,5],[3,6],[4,6],[5,6]];
+  ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1.6;
+  edges.forEach(([a,b]) => {
+    ctx.beginPath(); ctx.moveTo(cols[a].x, cols[a].y); ctx.lineTo(cols[b].x, cols[b].y); ctx.stroke();
+  });
+  pipeTickPhase++;
+  if (S && !S.kill_active && pipeTickPhase % 14 === 0) {
+    spawnParticle(0, '#38bdf8');
+    spawnParticle(1, '#38bdf8');
+    const tox = S.toxicity && S.toxicity.regime === 'ToxicVeto';
+    if (tox) spawnParticle(2, '#ef4444');
+    else {
+      if (S.engines && S.engines.engine_a) spawnParticle(2, '#10b981');
+      if (S.engines && S.engines.engine_b) spawnParticle(3, '#a78bfa');
+      if (S.engines && S.engines.engine_c) spawnParticle(4, '#f59e0b');
+    }
+  }
+  for (let i = pipeParticles.length - 1; i >= 0; i--) {
+    const p = pipeParticles[i];
+    p.t += p.speed;
+    if (p.t >= 1) {
+      if (p.lane >= 2 && p.lane <= 4 && p.color !== '#ef4444') spawnParticle(p.lane + 3, p.color);
+      pipeParticles.splice(i, 1);
+      continue;
+    }
+    const [a, b] = edges[p.lane % edges.length];
+    const x = cols[a].x + (cols[b].x - cols[a].x) * p.t;
+    const y = cols[a].y + (cols[b].y - cols[a].y) * p.t;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(x, y, 3.2, 0, Math.PI * 2); ctx.fill();
+  }
+  cols.forEach(n => {
+    const bw = 114, bh = 30;
+    ctx.fillStyle = '#0c1322'; ctx.strokeStyle = n.col; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.roundRect(n.x - bw/2, n.y - bh/2, bw, bh, 6); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#e2e8f0'; ctx.font = 'bold 9.5px ui-monospace,monospace'; ctx.textAlign = 'center';
+    ctx.fillText(n.title, n.x, n.y - 2);
+    ctx.fillStyle = n.col; ctx.font = '9px ui-monospace,monospace';
+    ctx.fillText(n.sub, n.x, n.y + 10);
+  });
+  ctx.textAlign = 'left';
+}
+function openSimModal() { document.getElementById('sim-modal').style.display = 'grid'; runSimLab(); }
+function closeSimModal() { document.getElementById('sim-modal').style.display = 'none'; }
+function runSimLab() {
+  const cap = Number(document.getElementById('sim-cap').value);
+  const fee = Number(document.getElementById('sim-fee').value);
+  const spr = Number(document.getElementById('sim-spr').value);
+  const tox = Number(document.getElementById('sim-tox').value);
+  document.getElementById('sim-cap-v').textContent = `$${cap.toLocaleString()}`;
+  document.getElementById('sim-fee-v').textContent = `${fee.toFixed(5)} ${fee <= 0.025 ? '(Rebated)' : '(Post-Dec31)'}`;
+  document.getElementById('sim-spr-v').textContent = `${spr.toFixed(2)}c`;
+  document.getElementById('sim-tox-v').textContent = `${tox.toFixed(2)}c`;
+  const steps = 60, nPaths = 120;
+  const edgeC = Math.max(-1.5, (spr * 0.65 + 1.1) - (fee * 25.0) - tox * 0.75);
+  const qty = Math.min(250, Math.max(10, Math.floor(cap / 200)));
+  const paths = [];
+  let seed = 1337;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
+  for (let p = 0; p < nPaths; p++) {
+    let eq = 0; const arr = [0];
+    for (let s = 1; s <= steps; s++) {
+      const z = (rnd() + rnd() + rnd() - 1.5) * 2.0;
+      eq += ((edgeC + z * 2.8) / 100.0) * qty;
+      arr.push(eq);
+    }
+    paths.push(arr);
+  }
+  const qAt = (idx, q) => { const vs = paths.map(a => a[idx]).sort((a,b) => a - b); return vs[Math.floor(q * (vs.length - 1))]; };
+  const p10 = [], p50 = [], p90 = [];
+  for (let s = 0; s <= steps; s++) { p10.push(qAt(s, 0.1)); p50.push(qAt(s, 0.5)); p90.push(qAt(s, 0.9)); }
+  const { ctx, W, H } = prepCanvas(document.getElementById('cv-sim'));
+  ctx.clearRect(0, 0, W, H);
+  const lo = Math.min(...p10, -5), hi = Math.max(...p90, 10), pad = { l: 48, r: 14, t: 12, b: 22 };
+  const gx = i => pad.l + (i / steps) * (W - pad.l - pad.r);
+  const gy = v => H - pad.b - ((v - lo) / Math.max(1, hi - lo)) * (H - pad.t - pad.b);
+  ctx.fillStyle = 'rgba(16,185,129,0.13)';
+  ctx.beginPath();
+  p90.forEach((v, i) => i ? ctx.lineTo(gx(i), gy(v)) : ctx.moveTo(gx(i), gy(v)));
+  for (let i = steps; i >= 0; i--) ctx.lineTo(gx(i), gy(p10[i]));
+  ctx.closePath(); ctx.fill();
+  const drawL = (arr, col, lw) => { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath(); arr.forEach((v,i)=>i?ctx.lineTo(gx(i),gy(v)):ctx.moveTo(gx(i),gy(v))); ctx.stroke(); };
+  drawL(p90, '#10b98188', 1.2); drawL(p10, '#ef444488', 1.2); drawL(p50, '#10b981', 2.4);
+  const end50 = p50[steps], end10 = p10[steps], end90 = p90[steps];
+  document.getElementById('sim-stats').innerHTML =
+    `<span>Est Edge/Fill: <b style="color:${edgeC>=0?'var(--emerald)':'var(--red)'}">${edgeC>=0?'+':''}${edgeC.toFixed(2)}c</b></span>` +
+    `<span>p10: <b style="color:var(--red)">${fmtUsd(end10)}</b></span>` +
+    `<span>p50 (500w): <b style="color:var(--emerald)">${fmtUsd(end50)}</b></span>` +
+    `<span>p90: <b style="color:var(--cyan)">${fmtUsd(end90)}</b></span>` +
+    `<span>30d Proj (p50): <b style="color:var(--emerald)">${fmtUsd(end50 * 14.4)}</b></span>`;
+}
+
+function loop() { renderFrame(); drawPipelineCanvas(); requestAnimationFrame(loop); }
 requestAnimationFrame(loop);
 
 function connectSSE() {
