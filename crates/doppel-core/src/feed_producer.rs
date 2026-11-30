@@ -34,6 +34,11 @@ pub struct SpotImpulseConfig {
     pub window_end_s: i64,
     pub sigma_per_sqrt_s: f64,
     pub max_tte_s: f64,
+    /// When > 0 alongside `sigma_mult > 0`, enables live realized-sigma threshold `max(min_thresh_bps, sigma_mult * sigma)`.
+    pub min_thresh_bps: f64,
+    pub sigma_mult: f64,
+    /// When true, emits throttled `MarketEvent::SpotFairUpdate` (20 Hz) for edge-convergence exits.
+    pub emit_fair_updates: bool,
 }
 
 /// Instantaneous normal-CDF Up probability from live spot vs window opening price.
@@ -51,27 +56,87 @@ pub fn instant_fair_up(spot_px: f64, open_px: f64, sigma_per_sqrt_s: f64, tte_s:
     p.clamp(0.001, 0.999)
 }
 
-/// Rolling millisecond spot-impulse tracker that emits [`MarketEvent::FairTick`] on breakout.
+/// Rolling millisecond spot-impulse tracker that emits [`MarketEvent::DirectedFairTick`] on breakout
+/// and optional [`MarketEvent::SpotFairUpdate`] ticks for adaptive edge-convergence exits.
 #[derive(Clone, Debug)]
 pub struct SpotImpulseTracker {
     cfg: SpotImpulseConfig,
     ticks: VecDeque<(i64, f64)>,
     last_trigger_ns: i64,
+    last_fair_emit_ns: i64,
+    prev_closed_sec: Option<(i64, f64)>,
+    cur_sec: Option<(i64, f64)>,
+    live_var_sum: f64,
+    live_var_n: u32,
 }
 
 impl SpotImpulseTracker {
     pub fn new(cfg: SpotImpulseConfig) -> Self {
-        Self { cfg, ticks: VecDeque::with_capacity(256), last_trigger_ns: i64::MIN / 2 }
+        Self {
+            cfg,
+            ticks: VecDeque::with_capacity(256),
+            last_trigger_ns: i64::MIN / 2,
+            last_fair_emit_ns: i64::MIN / 2,
+            prev_closed_sec: None,
+            cur_sec: None,
+            live_var_sum: 0.0,
+            live_var_n: 0,
+        }
     }
 
     pub fn product_id(&self) -> &str {
         &self.cfg.product_id
     }
 
+    #[inline]
+    pub fn current_sigma(&self) -> f64 {
+        let base = self.cfg.sigma_per_sqrt_s.max(1e-6);
+        if self.cfg.sigma_mult <= 0.0 {
+            return base;
+        }
+        let prior_var = base * base;
+        let blended_var = (60.0 * prior_var + self.live_var_sum) / (60.0 + f64::from(self.live_var_n));
+        let sig = libm::sqrt(blended_var.max(1e-12));
+        let (min_sig, max_sig) =
+            if self.cfg.product_id == "BTC-USD" { (0.00012, 0.00060) } else { ((0.48 * base).max(0.00010), (2.4 * base).max(0.00060)) };
+        sig.clamp(min_sig, max_sig)
+    }
+
+    fn update_sec_close(&mut self, ts_ns: i64, price: f64) {
+        let sec = ts_ns.div_euclid(NS);
+        match self.cur_sec {
+            None => self.cur_sec = Some((sec, price)),
+            Some((s, _)) if sec == s => self.cur_sec = Some((sec, price)),
+            Some((s, prev_px)) if sec > s => {
+                if let Some((old_s, old_px)) = self.prev_closed_sec {
+                    let dt = s - old_s;
+                    if (1..=5).contains(&dt) && old_px > 0.0 && prev_px > 0.0 {
+                        let lr = libm::log(prev_px / old_px);
+                        self.live_var_sum += (lr * lr) / (dt as f64);
+                        self.live_var_n = self.live_var_n.saturating_add(1);
+                    }
+                }
+                self.prev_closed_sec = Some((s, prev_px));
+                self.cur_sec = Some((sec, price));
+            }
+            _ => {}
+        }
+    }
+
+    fn maybe_passive_fair(&mut self, ts_ns: i64, price: f64, sigma: f64, tte_s: f64) -> Option<MarketEvent> {
+        if !self.cfg.emit_fair_updates || ts_ns.saturating_sub(self.last_fair_emit_ns) < 50_000_000 {
+            return None;
+        }
+        self.last_fair_emit_ns = ts_ns;
+        let fair_up = instant_fair_up(price, self.cfg.window_open_usd, sigma, tte_s.max(1.0));
+        Some(MarketEvent::SpotFairUpdate { ts_ns, fair_up })
+    }
+
     pub fn on_spot_match(&mut self, ts_ns: i64, price: f64) -> Option<MarketEvent> {
         if !price.is_finite() || price <= 0.0 {
             return None;
         }
+        self.update_sec_close(ts_ns, price);
         self.ticks.push_back((ts_ns, price));
         let cutoff = ts_ns.saturating_sub(self.cfg.lookback_ns);
         while let Some(&(t, _)) = self.ticks.front() {
@@ -81,22 +146,30 @@ impl SpotImpulseTracker {
                 break;
             }
         }
-        if self.ticks.len() < 2 {
-            return None;
-        }
-        let dpx = price - self.ticks.front()?.1;
-        if dpx.abs() < self.cfg.thresh_usd {
-            return None;
-        }
+        let sigma = self.current_sigma();
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
+        if self.ticks.len() < 2 {
+            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
+        }
+        let base_px = self.ticks.front()?.1;
+        let dpx = price - base_px;
+        let eff_thresh_usd = if self.cfg.min_thresh_bps > 0.0 && self.cfg.sigma_mult > 0.0 {
+            base_px * (self.cfg.min_thresh_bps / 10_000.0).max(self.cfg.sigma_mult * sigma)
+        } else {
+            self.cfg.thresh_usd
+        };
+        if dpx.abs() < eff_thresh_usd {
+            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
+        }
         if !(15.0..=self.cfg.max_tte_s).contains(&tte_s) {
-            return None;
+            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
         }
         if ts_ns.saturating_sub(self.last_trigger_ns) < self.cfg.cooldown_ns {
-            return None;
+            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
         }
         self.last_trigger_ns = ts_ns;
-        let brti_fair_up = instant_fair_up(price, self.cfg.window_open_usd, self.cfg.sigma_per_sqrt_s, tte_s);
+        self.last_fair_emit_ns = ts_ns;
+        let brti_fair_up = instant_fair_up(price, self.cfg.window_open_usd, sigma, tte_s);
         let allowed_side = if dpx > 0.0 { Side::BuyUp } else { Side::SellUp };
         Some(MarketEvent::DirectedFairTick {
             ts_ns,
@@ -472,6 +545,9 @@ mod tests {
             window_end_s: end_s,
             sigma_per_sqrt_s: 0.00025,
             max_tte_s: 290.0,
+            min_thresh_bps: 0.0,
+            sigma_mult: 0.0,
+            emit_fair_updates: false,
         });
         let mut seq = 0;
 
@@ -496,5 +572,50 @@ mod tests {
         // Immediate follow-up inside 15s cooldown -> suppressed.
         let l4 = format!(r#"{{"ts_ns":{},"type":"match","product_id":"BTC-USD","price":"90070.00"}}"#, t0 + 300_000_000);
         assert!(decode_feed_line_with_spot(&l4, slug, &mut seq, Some(&mut tracker)).is_none());
+    }
+
+    #[test]
+    fn dynamic_sigma_scales_threshold_and_emits_spot_fair_updates() {
+        let end_s = 1_796_000_300i64;
+        let t0 = (end_s - 240) * NS;
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            product_id: "BTC-USD".into(),
+            lookback_ns: 500_000_000,
+            thresh_usd: 25.2, // static 2.8 bps @ $90k
+            cooldown_ns: NS,
+            window_open_usd: 90_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00015, // quiet 1.5 bps/sqrt(s)
+            max_tte_s: 290.0,
+            min_thresh_bps: 2.4, // $21.60 floor @ $90k when 1.15 * 1.5 = 1.725 bps
+            sigma_mult: 1.15,
+            emit_fair_updates: true,
+        });
+
+        // First tick emits passive SpotFairUpdate (~0.50).
+        assert!(matches!(tracker.on_spot_match(t0, 90_000.0), Some(MarketEvent::SpotFairUpdate { .. })));
+        // Tick 10ms later is throttled (< 50ms).
+        assert!(tracker.on_spot_match(t0 + 10_000_000, 90_001.0).is_none());
+        // +$22.50 (+2.5 bps) move inside 200ms clears dynamic 2.4 bps ($21.60) even though < static $25.20!
+        assert!(matches!(
+            tracker.on_spot_match(t0 + 200_000_000, 90_022.5),
+            Some(MarketEvent::DirectedFairTick { allowed_side: Side::BuyUp, .. })
+        ));
+
+        // Feed 120 seconds of violent +/- 5.5 bps/s whip-saws so realized sigma climbs near the 6.0 bps cap.
+        for s in 1..=125i64 {
+            let px = if s % 2 == 0 { 90_000.0 * 1.00055 } else { 90_000.0 / 1.00055 };
+            let _ = tracker.on_spot_match(t0 + s * NS, px);
+        }
+        assert!(tracker.current_sigma() > 0.00045 && tracker.current_sigma() <= 0.00060);
+
+        // Now a +$26 (+2.9 bps) jump inside 200ms is below 1.15 * sigma (> 5.1 bps ~ $46), so it emits
+        // only a passive SpotFairUpdate instead of firing a false-breakout DirectedFairTick!
+        let ts_late = t0 + 130 * NS;
+        let _ = tracker.on_spot_match(ts_late, 90_000.0);
+        match tracker.on_spot_match(ts_late + 200_000_000, 90_026.0) {
+            Some(MarketEvent::SpotFairUpdate { .. }) => {}
+            other => panic!("expected passive SpotFairUpdate under high realized vol, got {other:?}"),
+        }
     }
 }

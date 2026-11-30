@@ -56,8 +56,11 @@ pub struct CoreConfig {
     pub ioc_inflight_ns: i64,
     /// When > 0, automatically flattens open PM US inventory via IOC after this many ns (e.g. 2s/5s snipe-and-exit).
     pub taker_exit_after_ns: i64,
-    /// When > 0, minimum nanoseconds between actual taker IOC entries (only armed when PlaceTaker fires).
+    /// When > 0, minimum nanoseconds between actual taker IOC entries (only armed when an opening fill executes).
     pub taker_cooldown_ns: i64,
+    /// When true alongside `taker_exit_after_ns > 0`, takes profit early (`>= 400ms`) on fair convergence,
+    /// stops out on `-1.5c` spot reversal, and extends up to `4s` while `fair - bid >= 3.0c`.
+    pub enable_edge_conv_exit: bool,
 }
 
 impl Default for CoreConfig {
@@ -84,6 +87,7 @@ impl Default for CoreConfig {
             ioc_inflight_ns: 2 * NS,
             taker_exit_after_ns: 0,
             taker_cooldown_ns: 0,
+            enable_edge_conv_exit: false,
         }
     }
 }
@@ -144,6 +148,11 @@ pub enum MarketEvent {
     /// Periodic wall-clock tick driving time-stopped IOC exits (`taker_exit_after_ns`).
     TimerTick {
         ts_ns: i64,
+    },
+    /// Passive spot fair-probability update used to evaluate adaptive edge-convergence exits.
+    SpotFairUpdate {
+        ts_ns: i64,
+        fair_up: f64,
     },
 }
 
@@ -226,6 +235,8 @@ pub struct ExecutionCore {
     pub kalshi_pos: f64,
     pub kalshi_cash_usd: f64,
     pos_opened_ns: Option<i64>,
+    pos_entry_side_c: Option<f64>,
+    last_spot_fair_up: Option<(i64, f64)>,
     last_exit_sent_ns: i64,
     last_taker_sent_ns: i64,
     last_taker_fill_ns: i64,
@@ -258,6 +269,8 @@ impl ExecutionCore {
             kalshi_pos: 0.0,
             kalshi_cash_usd: 0.0,
             pos_opened_ns: None,
+            pos_entry_side_c: None,
+            last_spot_fair_up: None,
             last_exit_sent_ns: i64::MIN / 2,
             last_taker_sent_ns: i64::MIN / 2,
             last_taker_fill_ns: i64::MIN / 2,
@@ -414,6 +427,8 @@ impl ExecutionCore {
                 self.inflight = [None; MAX_INFLIGHT];
                 self.resting_cancel_pending = false;
                 self.pos_opened_ns = None;
+                self.pos_entry_side_c = None;
+                self.last_spot_fair_up = None;
                 self.last_exit_sent_ns = i64::MIN / 2;
                 self.last_taker_sent_ns = i64::MIN / 2;
                 self.last_taker_fill_ns = i64::MIN / 2;
@@ -445,6 +460,9 @@ impl ExecutionCore {
                     self.pmus_book = Some(book);
                     self.pmus_book_ns = ts_ns;
                     self.needs_book_resync = false;
+                    if self.cfg.enable_edge_conv_exit && self.internal_pos.abs() >= 1.0 {
+                        return self.on_timer(ts_ns);
+                    }
                     CoreAction::None
                 }
             },
@@ -462,9 +480,28 @@ impl ExecutionCore {
                 }
                 CoreAction::None
             }
-            MarketEvent::FairTick { ts_ns, spine } => self.on_fair(ts_ns, spine, None),
-            MarketEvent::DirectedFairTick { ts_ns, spine, allowed_side } => self.on_fair(ts_ns, spine, Some(allowed_side)),
+            MarketEvent::FairTick { ts_ns, spine } => {
+                if spine.brti_fair_up.is_finite() {
+                    self.last_spot_fair_up = Some((ts_ns, spine.brti_fair_up));
+                }
+                self.on_fair(ts_ns, spine, None)
+            }
+            MarketEvent::DirectedFairTick { ts_ns, spine, allowed_side } => {
+                if spine.brti_fair_up.is_finite() {
+                    self.last_spot_fair_up = Some((ts_ns, spine.brti_fair_up));
+                }
+                self.on_fair(ts_ns, spine, Some(allowed_side))
+            }
             MarketEvent::TimerTick { ts_ns } => self.on_timer(ts_ns),
+            MarketEvent::SpotFairUpdate { ts_ns, fair_up } => {
+                if fair_up.is_finite() {
+                    self.last_spot_fair_up = Some((ts_ns, fair_up.clamp(0.001, 0.999)));
+                }
+                if self.cfg.enable_edge_conv_exit && self.internal_pos.abs() >= 1.0 {
+                    return self.on_timer(ts_ns);
+                }
+                CoreAction::None
+            }
         }
     }
 
@@ -475,9 +512,7 @@ impl ExecutionCore {
         let Some(opened_ns) = self.pos_opened_ns else {
             return CoreAction::None;
         };
-        if ts_ns.saturating_sub(opened_ns) < self.cfg.taker_exit_after_ns {
-            return CoreAction::None;
-        }
+        let age_ns = ts_ns.saturating_sub(opened_ns);
         if ts_ns.saturating_sub(self.last_exit_sent_ns) < NS {
             return CoreAction::None;
         }
@@ -485,6 +520,29 @@ impl ExecutionCore {
             return CoreAction::None;
         };
         if self.needs_book_resync || ts_ns - self.pmus_book_ns > self.cfg.max_book_age_ns {
+            return CoreAction::None;
+        }
+        if self.cfg.enable_edge_conv_exit {
+            if age_ns < 400_000_000 {
+                return CoreAction::None;
+            }
+            let max_hold_ns = (2 * self.cfg.taker_exit_after_ns).max(4 * NS);
+            let side_bid_c = if self.internal_pos > 0.0 { book.best_bid_c } else { 100.0 - book.best_ask_c };
+            let should_exit = match self.last_spot_fair_up.filter(|(t, _)| ts_ns.saturating_sub(*t) <= 2 * NS) {
+                Some((_, fair_up)) => {
+                    let fair_side_c = if self.internal_pos > 0.0 { 100.0 * fair_up } else { 100.0 * (1.0 - fair_up) };
+                    let entry_c = self.pos_entry_side_c.unwrap_or(fair_side_c);
+                    let take_profit = side_bid_c >= fair_side_c - 0.5;
+                    let stop_reversal = fair_side_c < entry_c - 1.5;
+                    let time_up = age_ns >= self.cfg.taker_exit_after_ns && ((fair_side_c - side_bid_c) < 3.0 || age_ns >= max_hold_ns);
+                    take_profit || stop_reversal || time_up
+                }
+                None => age_ns >= self.cfg.taker_exit_after_ns,
+            };
+            if !should_exit {
+                return CoreAction::None;
+            }
+        } else if age_ns < self.cfg.taker_exit_after_ns {
             return CoreAction::None;
         }
         let slip = self.cfg.taker.slippage_c.max(0.0);
@@ -521,8 +579,10 @@ impl ExecutionCore {
         self.internal_pos += signed;
         if self.internal_pos.abs() < 1e-6 {
             self.pos_opened_ns = None;
+            self.pos_entry_side_c = None;
         } else if prev_pos.abs() < 1e-6 || prev_pos.signum() != self.internal_pos.signum() {
             self.pos_opened_ns = Some(ts_ns);
+            self.pos_entry_side_c = Some(if self.internal_pos > 0.0 { price_up_c } else { 100.0 - price_up_c });
             self.last_taker_fill_ns = ts_ns;
         }
         self.internal_cash_usd -= signed * price_up_c / 100.0 + fee;
@@ -1157,5 +1217,86 @@ mod tests {
             }),
             CoreAction::None
         );
+    }
+
+    #[test]
+    fn edge_conv_takes_profit_early_stops_reversals_and_extends_momentum_to_4s() {
+        let cfg = CoreConfig { enable_taker: true, taker_exit_after_ns: 2 * NS, enable_edge_conv_exit: true, ..CoreConfig::default() };
+        let mut core = ExecutionCore::new(cfg, T0);
+
+        // 1) Early take-profit (>= 400ms) when PM US bid catches up to fair_up - 0.5c:
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        let _ = core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 2, spine: spine(0.56, 180.0, 0.0), allowed_side: Side::BuyUp });
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 10,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 50.0,
+            qty: 15.0,
+            fee_usd: 0.08,
+        });
+        // At +250ms (< 400ms min hold), even converged book does not exit yet.
+        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 250_000_000, seq: 2, book: book(56.0, 58.0) }), CoreAction::None);
+        // At +550ms, converged book (bid 55.6 >= 56.0 - 0.5) triggers immediate FlattenPmus!
+        assert!(matches!(
+            core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 550_000_000, seq: 3, book: book(55.6, 57.6) }),
+            CoreAction::FlattenPmus(t) if t.side == Side::SellUp && (t.qty - 15.0).abs() < 1e-9
+        ));
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 560_000_000,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 55.6,
+            qty: 15.0,
+            fee_usd: 0.08,
+        });
+
+        // 2) Momentum extension to 4.0s while fair_side_c - side_bid_c >= 3.0c:
+        let t1 = T0 + 10 * NS;
+        core.on_event(MarketEvent::PmusBook { ts_ns: t1, seq: 4, book: book(49.0, 51.0) });
+        core.on_event(MarketEvent::SpotFairUpdate { ts_ns: t1, fair_up: 0.60 });
+        core.on_event(MarketEvent::Fill {
+            ts_ns: t1 + 10,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 51.0,
+            qty: 15.0,
+            fee_usd: 0.08,
+        });
+        // At +2.1s, book bid is 55c while spot fair is still 60c (5.0c remaining edge >= 3.0c) -> hold!
+        core.on_event(MarketEvent::SpotFairUpdate { ts_ns: t1 + 2_100_000_000, fair_up: 0.60 });
+        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: t1 + 2_100_000_000, seq: 5, book: book(55.0, 57.0) }), CoreAction::None);
+        assert_eq!(core.on_event(MarketEvent::TimerTick { ts_ns: t1 + 2_100_000_000 }), CoreAction::None);
+        // At +3.5s, still inside 4.0s momentum extension -> hold; then at +4.05s (max_hold_ns = 4s), TimerTick exits!
+        assert_eq!(core.on_event(MarketEvent::SpotFairUpdate { ts_ns: t1 + 3_500_000_000, fair_up: 0.60 }), CoreAction::None);
+        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: t1 + 3_500_000_000, seq: 6, book: book(55.0, 57.0) }), CoreAction::None);
+        assert!(matches!(core.on_event(MarketEvent::TimerTick { ts_ns: t1 + 4_050_000_000 }), CoreAction::FlattenPmus(_)));
+        core.on_event(MarketEvent::Fill {
+            ts_ns: t1 + 4_060_000_000,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 55.0,
+            qty: 15.0,
+            fee_usd: 0.08,
+        });
+
+        // 3) Reversal stop on Short Up (No bought @ 52c -> entry_side_c = 52c, price_up_c = 48c):
+        let t2 = T0 + 20 * NS;
+        core.on_event(MarketEvent::PmusBook { ts_ns: t2, seq: 7, book: book(48.0, 50.0) });
+        core.on_event(MarketEvent::SpotFairUpdate { ts_ns: t2, fair_up: 0.42 }); // fair_no = 58c
+        core.on_event(MarketEvent::Fill {
+            ts_ns: t2 + 10,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 48.0,
+            qty: 15.0,
+            fee_usd: 0.08,
+        });
+        // At +700ms, BTC snaps back up so fair_up jumps to 0.50 (fair_no = 50.0c < 52.0 - 1.5 = 50.5c) -> immediate stop!
+        core.on_event(MarketEvent::PmusBook { ts_ns: t2 + 700_000_000, seq: 8, book: book(49.0, 51.0) });
+        assert!(matches!(
+            core.on_event(MarketEvent::SpotFairUpdate { ts_ns: t2 + 700_000_000, fair_up: 0.50 }),
+            CoreAction::FlattenPmus(t) if t.side == Side::BuyUp && (t.limit_c - 51.0).abs() < 1e-9
+        ));
     }
 }
