@@ -175,6 +175,14 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
+    match flag_i64(&args, "--taker-cooldown-ms") {
+        Ok(Some(ms)) => cfg.core.taker_cooldown_ns = ms * 1_000_000,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
     match flag_i64(&args, "--max-run-ms") {
         Ok(Some(ms)) => cfg.max_run = Some(Duration::from_millis(ms as u64)),
         Ok(None) => {}

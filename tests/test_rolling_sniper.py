@@ -74,6 +74,27 @@ def test_live_journal_pnl_and_telemetry_summary(tmp_path: Path):
     assert s["sign_us_p50"] in (8, 12)
     assert s["http_ms_max"] == 11.2
 
+    # Unclosed BUY_SHORT residual settling at binary expiry (both Down-win and Up-win).
+    short_j = tmp_path / "short.jsonl"
+    short_j.write_text(
+        json.dumps(
+            {
+                "mode": "live",
+                "method": "POST",
+                "path": "/v1/orders",
+                "body": {"intent": "ORDER_INTENT_BUY_SHORT", "price": {"value": "0.48"}},
+                "response": {"executions": [{"cumQuantity": "25", "lastShares": "25", "lastPx": {"value": "0.48"}}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Bought 25 No @ 48c ($12 cost, $0.129 rebated fee): Down wins -> +$13 - $0.129 = +$12.871; Up wins -> -$12 - $0.129 = -$12.129.
+    s_win = mod.summarize_window_journal(short_j, ptb=100.0, settle=99.0)
+    s_loss = mod.summarize_window_journal(short_j, ptb=100.0, settle=101.0)
+    assert abs(s_win["realized_pnl_usd"] - 12.871) < 1e-3
+    assert abs(s_loss["realized_pnl_usd"] - (-12.129)) < 1e-3
+
 
 def test_supervisor_rolls_shadow_window_and_enforces_daily_stop(tmp_path: Path):
     mod = _load_module()

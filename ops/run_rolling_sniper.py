@@ -249,10 +249,8 @@ def summarize_window_journal(
     settle_val = 0.0
     if abs(net_pos_up) > 1e-6 and ptb is not None and settle is not None:
         up_wins = 1.0 if settle >= ptb else 0.0
-        settle_val = net_pos_up * up_wins if net_pos_up > 0 else (-net_pos_up) * (1.0 - up_wins)
-        if net_pos_up < 0:
-            # Short Up cash_flow_usd credited +up_px on entry; binary settlement pays out $1 if Up wins, $0 if Down wins.
-            settle_val = net_pos_up * up_wins
+        # Long Up (+q) pays +$1 if Up wins; Short Up (-q, opened with +up_px cash inflow) owes -$1 if Up wins.
+        settle_val = net_pos_up * up_wins
 
     realized = round(cash_flow_usd + settle_val, 4)
     sign_sorted = sorted(sign_us_list)
@@ -341,6 +339,8 @@ def build_exec_command(
         f"{preset.adverse_buffer_c:g}",
         "--taker-exit-after-ms",
         str(preset.exit_after_ms),
+        "--taker-cooldown-ms",
+        str(preset.spot_cooldown_ms),
         "--window-open-usd",
         f"{open_usd:.8f}",
         "--window-end-s",
@@ -354,7 +354,7 @@ def build_exec_command(
         "--sigma-bps",
         f"{preset.sigma_bps:g}",
         "--spot-cooldown-ms",
-        str(preset.spot_cooldown_ms),
+        "1000",
         "--spot-max-tte-s",
         f"{preset.spot_max_tte_s:g}",
         "--max-run-ms",

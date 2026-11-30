@@ -6,7 +6,7 @@ After=network-online.target pmus-riskd-market-signer.service
 [Service]
 Type=simple
 User=doppel
-SupplementaryGroups=pmus-market-reader pmus-order-exec
+SupplementaryGroups=pmus-market-data pmus-order-exec
 WorkingDirectory=/opt/doppel
 Environment=PYTHONUNBUFFERED=1
 Environment=SNIPER_MODE=shadow

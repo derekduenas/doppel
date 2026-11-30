@@ -34,3 +34,12 @@ def test_pmus_order_signer_allowlist_and_signature(tmp_path: Path) -> None:
     assert signer.sign_request_line(b"sign-rest\tPOST\t/v1/withdraw\n", ak, key, now_ms=1) is None
     assert signer.sign_request_line(b"sign-rest\tDELETE\t/v1/orders\n", ak, key, now_ms=1) is None
     assert signer.sign_request_line(b"sign-market-ws\n", ak, key, now_ms=1) is None
+
+    # Portal alias keys (`key_id` + `secret_key`) must also load cleanly.
+    cred_alias = tmp_path / "cred_alias.json"
+    cred_alias.write_text(json.dumps({
+        "key_id": "pmus-key-2",
+        "secret_key": base64.b64encode(raw_priv).decode("ascii"),
+    }))
+    ak2, _ = signer.load_credential(cred_alias)
+    assert ak2 == "pmus-key-2"
