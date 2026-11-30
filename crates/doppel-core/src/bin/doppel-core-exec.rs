@@ -167,6 +167,9 @@ async fn main() -> ExitCode {
     if args.iter().any(|a| a == "--enable-taker") {
         cfg.core.enable_taker = true;
     }
+    if args.iter().any(|a| a == "--enable-edge-conv-exit") {
+        cfg.core.enable_edge_conv_exit = true;
+    }
     match flag_i64(&args, "--taker-exit-after-ms") {
         Ok(Some(ms)) => cfg.core.taker_exit_after_ns = ms * 1_000_000,
         Ok(None) => {}
@@ -249,6 +252,20 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let min_thresh_bps = match flag_f64(&args, "--spot-min-thresh-bps") {
+                Ok(v) => v.unwrap_or(0.0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let sigma_mult = match flag_f64(&args, "--spot-sigma-mult") {
+                Ok(v) => v.unwrap_or(0.0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             if flag(&args, "--taker-min-entry-c").is_none() {
                 cfg.core.taker.min_entry_c = 20.0;
             }
@@ -264,6 +281,9 @@ async fn main() -> ExitCode {
                 window_end_s: end_s,
                 sigma_per_sqrt_s: sigma_bps / 10_000.0,
                 max_tte_s,
+                min_thresh_bps,
+                sigma_mult,
+                emit_fair_updates: cfg.core.enable_edge_conv_exit,
             })
         }
         (Ok(None), Ok(None)) => None,

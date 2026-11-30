@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Callable
 
 ASSET_PRICES_URL = "https://gateway.polymarket.us/v1/asset-prices/history"
+COINBASE_CANDLES_URL = "https://api.exchange.coinbase.com/products/{product_id}/candles?granularity=60"
 PMUS_PREFIX = {
     "btc": "cpc-btc",
     "eth": "cpceth-eth",
@@ -57,18 +58,20 @@ class StreamPreset:
     adverse_buffer_c: float
     exit_after_ms: int
     default_qty: float
+    spot_min_thresh_bps: float = 2.4
+    spot_sigma_mult: float = 1.15
 
 
 PRESETS: dict[str, StreamPreset] = {
-    "btc-5m": StreamPreset("btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 2000, 25.0),
-    "eth-5m": StreamPreset("eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 2000, 25.0),
-    "sol-5m": StreamPreset("sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 500, 300_000, 290.0, 3.0, 2000, 25.0),
-    "xrp-5m": StreamPreset("xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 500, 300_000, 290.0, 3.0, 2000, 25.0),
+    "btc-5m": StreamPreset("btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 2.4, 1.15),
+    "eth-5m": StreamPreset("eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 3.0, 1.15),
+    "sol-5m": StreamPreset("sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 4.2, 1.15),
+    "xrp-5m": StreamPreset("xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 4.2, 1.15),
     # 15m presets restrict sniping to the high-gamma final 5 minutes (`spot_max_tte_s = 300.0`, `60s` cooldown).
-    "btc-15m": StreamPreset("btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 500, 60_000, 300.0, 3.0, 2000, 50.0),
-    "eth-15m": StreamPreset("eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 500, 60_000, 300.0, 3.0, 2000, 40.0),
-    "sol-15m": StreamPreset("sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 500, 60_000, 300.0, 3.0, 2000, 40.0),
-    "xrp-15m": StreamPreset("xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 500, 60_000, 300.0, 3.0, 2000, 40.0),
+    "btc-15m": StreamPreset("btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 500, 60_000, 300.0, 3.0, 2000, 50.0, 2.4, 1.15),
+    "eth-15m": StreamPreset("eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 500, 60_000, 300.0, 3.0, 2000, 40.0, 3.0, 1.15),
+    "sol-15m": StreamPreset("sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 500, 60_000, 300.0, 3.0, 2000, 40.0, 4.2, 1.15),
+    "xrp-15m": StreamPreset("xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 500, 60_000, 300.0, 3.0, 2000, 40.0, 4.2, 1.15),
 }
 
 
@@ -134,6 +137,63 @@ def wait_for_boundary_price(
             break
         sleeper(min(poll_s, rem))
     return None
+
+
+def extract_realized_sigma_bps(
+    candles: object,
+    fallback_bps: float,
+    before_ts_s: int | None = None,
+) -> float:
+    """Compute trailing 10-minute realized 1s-equivalent volatility (bps/sqrt(s)) from Coinbase 1m candles."""
+    if not isinstance(candles, list):
+        return fallback_bps
+    pts: list[tuple[int, float]] = []
+    for row in candles:
+        if not isinstance(row, (list, tuple)) or len(row) < 5:
+            continue
+        try:
+            ts = int(row[0])
+            close = float(row[4])
+        except (TypeError, ValueError):
+            continue
+        if (before_ts_s is None or ts < before_ts_s) and math.isfinite(close) and close > 0.0:
+            pts.append((ts, close))
+    pts.sort(key=lambda x: x[0])
+    pts = pts[-11:]
+    var_sum = 0.0
+    n = 0
+    for (t1, c1), (t2, c2) in zip(pts, pts[1:]):
+        dt = t2 - t1
+        if 60 <= dt <= 180:
+            lr = math.log(c2 / c1)
+            var_sum += (lr * lr) / float(dt)
+            n += 1
+    if n < 3:
+        return fallback_bps
+    raw_bps = math.sqrt(max(var_sum / float(n), 1e-12)) * 10_000.0
+    lo = 0.48 * fallback_bps
+    hi = 2.4 * fallback_bps
+    return round(min(max(raw_bps, lo), hi), 3)
+
+
+def fetch_realized_sigma_bps_http(
+    product_id: str,
+    fallback_bps: float,
+    before_ts_s: int | None = None,
+    timeout_s: float = 2.5,
+) -> float:
+    try:
+        req = urllib.request.Request(
+            COINBASE_CANDLES_URL.format(product_id=urllib.parse.quote(product_id, safe="-")),
+            headers={"User-Agent": "doppel-rolling-sniper/0.4", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status != 200:
+                return fallback_bps
+            data = json.loads(resp.read().decode("utf-8"))
+        return extract_realized_sigma_bps(data, fallback_bps, before_ts_s=before_ts_s)
+    except Exception:
+        return fallback_bps
 
 
 def _num(val: object) -> float | None:
@@ -326,8 +386,10 @@ def build_exec_command(
     arming_receipt: Path | None,
     pmus_signer_sock: Path | None,
     pmus_market_signer_sock: Path | None,
+    sigma_bps: float | None = None,
 ) -> list[str]:
     thresh_usd = round(open_usd * (preset.spot_thresh_bps / 10_000.0), 6)
+    eff_sigma_bps = sigma_bps if (sigma_bps is not None and sigma_bps > 0.0) else preset.sigma_bps
     cmd = [
         str(binary),
         "--mode",
@@ -336,6 +398,7 @@ def build_exec_command(
         slug,
         "--live-ws",
         "--enable-taker",
+        "--enable-edge-conv-exit",
         "--taker-max-qty",
         f"{qty:g}",
         "--taker-max-inventory",
@@ -359,7 +422,11 @@ def build_exec_command(
         "--spot-thresh-usd",
         f"{thresh_usd:.6f}",
         "--sigma-bps",
-        f"{preset.sigma_bps:g}",
+        f"{eff_sigma_bps:g}",
+        "--spot-min-thresh-bps",
+        f"{preset.spot_min_thresh_bps:g}",
+        "--spot-sigma-mult",
+        f"{preset.spot_sigma_mult:g}",
         "--spot-cooldown-ms",
         "1000",
         "--spot-max-tte-s",
@@ -384,6 +451,7 @@ def run_supervisor(
     args: argparse.Namespace,
     *,
     fetcher: Callable[[str, int], float | None] = fetch_boundary_price_http,
+    sigma_fetcher: Callable[[str, float, int | None], float] = fetch_realized_sigma_bps_http,
     clock: Callable[[], float] = time.time,
     sleeper: Callable[[float], None] = time.sleep,
 ) -> int:
@@ -456,6 +524,7 @@ def run_supervisor(
                 return 0
             continue
 
+        live_sigma_bps = sigma_fetcher(preset.spot_product, preset.sigma_bps, start_s)
         run_ms = int(max(1.0, (end_s - args.stop_before_end_s - clock())) * 1000.0)
         journal_path = journals_dir / f"{slug}.jsonl"
         cmd = build_exec_command(
@@ -472,9 +541,10 @@ def run_supervisor(
             arming_receipt=Path(args.arming) if args.arming else None,
             pmus_signer_sock=Path(args.pmus_signer_sock) if args.pmus_signer_sock else None,
             pmus_market_signer_sock=Path(args.pmus_market_signer_sock) if args.pmus_market_signer_sock else None,
+            sigma_bps=live_sigma_bps,
         )
         print(
-            f"[{preset.name}] {slug} mode={args.mode} ptb={ptb:.4f} qty={qty:g} run_ms={run_ms}",
+            f"[{preset.name}] {slug} mode={args.mode} ptb={ptb:.4f} sigma_bps={live_sigma_bps:.2f} qty={qty:g} run_ms={run_ms}",
             file=sys.stderr,
             flush=True,
         )
@@ -504,6 +574,7 @@ def run_supervisor(
                 "start_s": start_s,
                 "end_s": end_s,
                 "ptb": ptb,
+                "sigma_bps": live_sigma_bps,
                 "settle": settle_px,
                 "exit_code": proc.returncode,
             }

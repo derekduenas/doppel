@@ -40,6 +40,37 @@ def test_slug_and_boundary_extraction():
     assert mod.extract_boundary_price(payload, 1796061599) == 95102.25
     assert mod.extract_boundary_price(payload, 1796061600) is None
 
+    # Trailing 1m candles: steady ~15.5 bps/min == ~2.0 bps/sqrt(s), ignoring the forming bar at t=1796061600.
+    candles = []
+    px = 95_000.0
+    for k in range(11):
+        ts = 1796061600 - (10 - k) * 60
+        px = px * (1.00155 if k % 2 == 0 else 1.0 / 1.00155)
+        candles.append([ts, px - 10, px + 10, px, px if k < 10 else 99_999.0, 12.5])
+    sig = mod.extract_realized_sigma_bps(candles, fallback_bps=2.5, before_ts_s=1796061600)
+    assert 1.95 <= sig <= 2.05
+
+    cmd = mod.build_exec_command(
+        binary=Path("/opt/doppel-bin/doppel-core-exec"),
+        mode="shadow",
+        slug="cpc-btc-updown-5m-2026-11-30-1800z",
+        preset=mod.PRESETS["btc-5m"],
+        open_usd=95_000.0,
+        end_s=1796061900,
+        qty=15.0,
+        max_run_ms=295_000,
+        kill_file=Path("/tmp/KILL"),
+        journal_path=Path("/tmp/j.jsonl"),
+        arming_receipt=None,
+        pmus_signer_sock=None,
+        pmus_market_signer_sock=None,
+        sigma_bps=sig,
+    )
+    assert "--enable-edge-conv-exit" in cmd
+    assert cmd[cmd.index("--spot-min-thresh-bps") + 1] == "2.4"
+    assert cmd[cmd.index("--spot-sigma-mult") + 1] == "1.15"
+    assert cmd[cmd.index("--sigma-bps") + 1] == f"{sig:g}"
+
 
 def test_live_journal_pnl_and_telemetry_summary(tmp_path: Path):
     mod = _load_module()
@@ -140,13 +171,20 @@ def test_supervisor_rolls_shadow_window_and_enforces_daily_stop(tmp_path: Path):
             "1",
         ]
     )
-    rc = mod.run_supervisor(args, fetcher=lambda _a, _t: 95000.5, clock=fake_clock, sleeper=fake_sleep)
+    rc = mod.run_supervisor(
+        args,
+        fetcher=lambda _a, _t: 95000.5,
+        sigma_fetcher=lambda _p, _fb, _ts: 1.85,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
     assert rc == 0
     assert not kill_file.exists()
     win_log = (state_dir / "btc-5m" / "windows.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(win_log) == 1
     row = json.loads(win_log[0])
     assert row["slug"] == "cpc-btc-updown-5m-2026-11-30-1800z"
+    assert row["sigma_bps"] == 1.85
     assert row["orders"] == 1
 
     # Now seed a breached daily ledger and confirm supervisor writes KILL and exits 10 before launching!
@@ -156,6 +194,12 @@ def test_supervisor_rolls_shadow_window_and_enforces_daily_stop(tmp_path: Path):
         encoding="utf-8",
     )
     now_box[0] = 1796061902.0
-    rc2 = mod.run_supervisor(args, fetcher=lambda _a, _t: 95000.5, clock=fake_clock, sleeper=fake_sleep)
+    rc2 = mod.run_supervisor(
+        args,
+        fetcher=lambda _a, _t: 95000.5,
+        sigma_fetcher=lambda _p, _fb, _ts: 1.85,
+        clock=fake_clock,
+        sleeper=fake_sleep,
+    )
     assert rc2 == 10
     assert kill_file.exists()
