@@ -375,11 +375,13 @@ dependencies = [
  "doppel-fair",
  "doppel-tape",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "libm",
  "reqwest",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
