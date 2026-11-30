@@ -175,6 +175,14 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     }
+    match flag_i64(&args, "--max-run-ms") {
+        Ok(Some(ms)) => cfg.max_run = Some(Duration::from_millis(ms as u64)),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
     for (name, dst) in [
         ("--maker-min-edge-c", &mut cfg.core.maker.min_edge_c),
         ("--maker-size", &mut cfg.core.maker.quote_size),
@@ -315,7 +323,12 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 let pmus_signer_sock = flag(&args, "--pmus-signer-sock").map(PathBuf::from);
-                match doppel_core::live_runtime::http::HttpVenueTransport::new(&venues, None, pmus_signer_sock) {
+                match doppel_core::live_runtime::http::HttpVenueTransport::new_with_journal(
+                    &venues,
+                    None,
+                    pmus_signer_sock,
+                    cfg.journal_path.as_ref(),
+                ) {
                     Ok(t) => run_event_loop(cfg, &t, rx, wall_ns()).await,
                     Err(e) => {
                         eprintln!("{e}");

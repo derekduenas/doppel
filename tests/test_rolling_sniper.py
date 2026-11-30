@@ -1,0 +1,139 @@
+"""Unit tests for `ops/run_rolling_sniper.py`."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+
+def _load_module():
+    path = Path(__file__).resolve().parents[1] / "ops" / "run_rolling_sniper.py"
+    spec = importlib.util.spec_from_file_location("run_rolling_sniper", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_slug_and_boundary_extraction():
+    mod = _load_module()
+    # 2026-11-30T18:00:00Z == 1796061600
+    assert mod.build_pmus_slug("btc", "5m", 1796061600) == "cpc-btc-updown-5m-2026-11-30-1800z"
+    assert mod.build_pmus_slug("eth", "15m", 1796061600) == "cpceth-eth-updown-15m-2026-11-30-1800z"
+    assert mod.build_pmus_slug("sol", "15m", 1796061600) == "cpcsol-sol-updown-15m-2026-11-30-1800z"
+
+    payload = {
+        "series": [
+            {
+                "candles": [
+                    {"timestamp": 1796061598, "close": "95100.10", "tickCount": 60},
+                    {"timestamp": 1796061599, "close": "95102.25", "tickCount": 60},
+                ]
+            }
+        ]
+    }
+    assert mod.extract_boundary_price(payload, 1796061599) == 95102.25
+    assert mod.extract_boundary_price(payload, 1796061600) is None
+
+
+def test_live_journal_pnl_and_telemetry_summary(tmp_path: Path):
+    mod = _load_module()
+    jpath = tmp_path / "win.jsonl"
+    lines = [
+        {
+            "mode": "live",
+            "method": "POST",
+            "path": "/v1/orders",
+            "sign_us": 12,
+            "http_ms": 9.4,
+            "body": {"intent": "ORDER_INTENT_BUY_LONG", "price": {"value": "0.48"}},
+            "response": {"executions": [{"cumQuantity": "25", "lastShares": "25", "lastPx": {"value": "0.48"}}]},
+        },
+        {
+            "mode": "live",
+            "method": "POST",
+            "path": "/v1/orders",
+            "sign_us": 8,
+            "http_ms": 11.2,
+            "body": {"intent": "ORDER_INTENT_SELL_LONG", "price": {"value": "0.54"}},
+            "response": {"executions": [{"cumQuantity": "25", "lastShares": "25", "lastPx": {"value": "0.54"}}]},
+        },
+    ]
+    jpath.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    s = mod.summarize_window_journal(jpath)
+    assert s["orders"] == 2
+    assert s["fills"] == 2
+    assert s["net_pos_up"] == 0.0
+    # Gross = 25 * $0.06 = $1.50; fees = 0.30 * ($0.43 + $0.43) = $0.258 -> +$1.242
+    assert abs(s["realized_pnl_usd"] - 1.242) < 1e-3
+    assert s["sign_us_p50"] in (8, 12)
+    assert s["http_ms_max"] == 11.2
+
+
+def test_supervisor_rolls_shadow_window_and_enforces_daily_stop(tmp_path: Path):
+    mod = _load_module()
+    fake_bin = tmp_path / "fake-core-exec"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        "J=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--journal\" ]; then J=\"$2\"; shift 2; else shift; fi\n"
+        "done\n"
+        "printf '%s\\n' '{\"mode\":\"shadow\",\"method\":\"POST\",\"path\":\"/v1/orders\",\"sign_us\":0,\"http_ms\":0.1}' >> \"$J\"\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_bin, os.stat(fake_bin).st_mode | stat.S_IXUSR)
+
+    state_dir = tmp_path / "state"
+    kill_file = tmp_path / "KILL"
+    now_box = [1796061602.0]  # 2s into a 300s window
+
+    def fake_clock() -> float:
+        return now_box[0]
+
+    def fake_sleep(dt: float) -> None:
+        now_box[0] += dt
+
+    args = mod.parse_args(
+        [
+            "--preset",
+            "btc-5m",
+            "--mode",
+            "shadow",
+            "--qty",
+            "25",
+            "--binary",
+            str(fake_bin),
+            "--state-dir",
+            str(state_dir),
+            "--kill-file",
+            str(kill_file),
+            "--max-windows",
+            "1",
+        ]
+    )
+    rc = mod.run_supervisor(args, fetcher=lambda _a, _t: 95000.5, clock=fake_clock, sleeper=fake_sleep)
+    assert rc == 0
+    assert not kill_file.exists()
+    win_log = (state_dir / "btc-5m" / "windows.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(win_log) == 1
+    row = json.loads(win_log[0])
+    assert row["slug"] == "cpc-btc-updown-5m-2026-11-30-1800z"
+    assert row["orders"] == 1
+
+    # Now seed a breached daily ledger and confirm supervisor writes KILL and exits 10 before launching!
+    utc_day = "20261130"
+    (state_dir / "btc-5m" / f"ledger-{utc_day}.json").write_text(
+        json.dumps({"utc_day": utc_day, "windows": 3, "realized_pnl_usd": -62.50}),
+        encoding="utf-8",
+    )
+    now_box[0] = 1796061902.0
+    rc2 = mod.run_supervisor(args, fetcher=lambda _a, _t: 95000.5, clock=fake_clock, sleeper=fake_sleep)
+    assert rc2 == 10
+    assert kill_file.exists()
