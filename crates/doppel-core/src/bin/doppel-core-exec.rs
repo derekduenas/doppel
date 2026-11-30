@@ -167,6 +167,14 @@ async fn main() -> ExitCode {
     if args.iter().any(|a| a == "--enable-taker") {
         cfg.core.enable_taker = true;
     }
+    match flag_i64(&args, "--taker-exit-after-ms") {
+        Ok(Some(ms)) => cfg.core.taker_exit_after_ns = ms * 1_000_000,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
     for (name, dst) in [
         ("--maker-min-edge-c", &mut cfg.core.maker.min_edge_c),
         ("--maker-size", &mut cfg.core.maker.quote_size),
@@ -229,16 +237,32 @@ async fn main() -> ExitCode {
         }
     };
     let (tx, rx) = mpsc::channel::<MarketEvent>(1024);
-    let _feed_handle = if let Some(feed_path) = flag(&args, "--feed-jsonl").map(PathBuf::from) {
+    let mut _feed_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    if args.iter().any(|a| a == "--live-ws") {
+        #[cfg(not(feature = "live"))]
+        {
+            eprintln!("refused: --live-ws requires building with --features live");
+            return ExitCode::from(2);
+        }
+        #[cfg(feature = "live")]
+        {
+            let mkt_sock = flag(&args, "--pmus-market-signer-sock")
+                .unwrap_or_else(|| doppel_core::feed_producer::live_ws::DEFAULT_MARKET_SIGNER_SOCK.into());
+            _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_pmus_ws_producer(slug.clone(), mkt_sock, tx.clone()));
+            if let Some(sc) = spot_cfg.clone() {
+                _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_coinbase_ws_producer(sc, tx.clone()));
+            }
+        }
+    } else if let Some(feed_path) = flag(&args, "--feed-jsonl").map(PathBuf::from) {
         let follow = !args.iter().any(|a| a == "--replay-once");
-        Some(spawn_jsonl_feed_tailer(feed_path, slug, follow, Duration::from_millis(25), spot_cfg, tx))
+        _feed_handles.push(spawn_jsonl_feed_tailer(feed_path, slug, follow, Duration::from_millis(25), spot_cfg, tx));
     } else {
         // Keep sender alive so channel stays open until kill-file or signal.
-        Some(tokio::spawn(async move {
+        _feed_handles.push(tokio::spawn(async move {
             let _keep_open = tx;
             std::future::pending::<()>().await;
-        }))
-    };
+        }));
+    }
     let halt = match mode {
         RunMode::Shadow => match ShadowJournalTransport::new(cfg.journal_path.as_ref()) {
             Ok(t) => run_event_loop(cfg, &t, rx, wall_ns()).await,

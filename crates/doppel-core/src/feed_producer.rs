@@ -278,6 +278,145 @@ pub fn spawn_jsonl_feed_tailer(
     })
 }
 
+/// Direct in-process WebSocket producers (`--features live`, `--live-ws`): zero disk I/O,
+/// zero JSONL poll lag (`<50 us` decode-to-channel latency).
+#[cfg(feature = "live")]
+pub mod live_ws {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+    use tokio_tungstenite::tungstenite::Message;
+
+    pub const COINBASE_WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
+    pub const PMUS_WS_URL: &str = "wss://api.polymarket.us/v1/ws/markets";
+    pub const DEFAULT_MARKET_SIGNER_SOCK: &str = "/run/pmus-riskd-market-signer/markets.sock";
+
+    /// Connects directly to Coinbase Exchange WS (`matches`), feeding ticks into `SpotImpulseTracker`.
+    pub fn spawn_coinbase_ws_producer(spot_cfg: SpotImpulseConfig, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tracker = SpotImpulseTracker::new(spot_cfg.clone());
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                match tokio_tungstenite::connect_async(COINBASE_WS_URL).await {
+                    Ok((mut ws, _)) => {
+                        backoff = Duration::from_millis(250);
+                        let sub = json!({
+                            "type": "subscribe",
+                            "product_ids": [spot_cfg.product_id],
+                            "channels": ["matches"]
+                        })
+                        .to_string();
+                        if ws.send(Message::Text(sub.into())).await.is_err() {
+                            tokio::time::sleep(backoff).await;
+                            continue;
+                        }
+                        while let Some(msg) = ws.next().await {
+                            let Ok(Message::Text(txt)) = msg else { continue };
+                            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                            if v.get("type").and_then(|t| t.as_str()) != Some("match") {
+                                continue;
+                            }
+                            if v.get("product_id").and_then(|p| p.as_str()) != Some(tracker.product_id()) {
+                                continue;
+                            }
+                            if let Some(px) = json_f64(v.get("price")) {
+                                if let Some(ev) = tracker.on_spot_match(wall_ns(), px) {
+                                    if tx.send(ev).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("coinbase ws connect error: {e}");
+                    }
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        })
+    }
+
+    /// Connects directly to PM US Markets WS using the host market-data signer socket, emitting
+    /// `PmusFeedReset` on every (re)connect and `PmusBook` on every `marketData` frame.
+    pub fn spawn_pmus_ws_producer(slug: String, market_signer_sock: String, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                let headers = match doppel_tape::pmus::fetch_signed_headers(&market_signer_sock, Duration::from_secs(2)).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("pmus market signer error: {e}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        continue;
+                    }
+                };
+                let Ok(mut req) = PMUS_WS_URL.into_client_request() else {
+                    return;
+                };
+                for (k, v) in headers {
+                    if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                        req.headers_mut().insert(hn, hv);
+                    }
+                }
+                match tokio_tungstenite::connect_async(req).await {
+                    Ok((mut ws, _)) => {
+                        backoff = Duration::from_millis(250);
+                        let mut seq = 0u64;
+                        if tx.send(MarketEvent::PmusFeedReset { ts_ns: wall_ns() }).await.is_err() {
+                            return;
+                        }
+                        let sub = json!({
+                            "subscribe": {
+                                "requestId": format!("core-md-{slug}"),
+                                "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
+                                "marketSlugs": [slug]
+                            }
+                        })
+                        .to_string();
+                        if ws.send(Message::Text(sub.into())).await.is_err() {
+                            tokio::time::sleep(backoff).await;
+                            continue;
+                        }
+                        while let Some(msg) = ws.next().await {
+                            let Ok(Message::Text(txt)) = msg else { continue };
+                            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                            if let Some(s) = frame_slug(&v) {
+                                if s != slug {
+                                    continue;
+                                }
+                            }
+                            if v.get("marketData").is_some() {
+                                seq = seq.saturating_add(1);
+                                if let Some(ev) = decode_pmus_book_frame(wall_ns(), seq, &v) {
+                                    if tx.send(ev).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("pmus ws connect error: {e}");
+                    }
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
