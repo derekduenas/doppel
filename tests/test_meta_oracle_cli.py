@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import numpy as np
 import orjson
 
@@ -48,6 +50,7 @@ def test_meta_oracle_cli_emits_verified_probability_v2_and_donor_radar(tmp_path:
                 "oos_probs": (1.0 / (1.0 + np.exp(-0.85 * s1))).tolist(),
                 "oos_outcomes": y,
                 "baseline_probs": base,
+                "oos_ts_ns": [1_600_000_000_000_000_000 + i for i in range(len(y))],
             },
             {
                 "operator_id": "op_whale_2",
@@ -56,6 +59,7 @@ def test_meta_oracle_cli_emits_verified_probability_v2_and_donor_radar(tmp_path:
                 "oos_probs": (1.0 / (1.0 + np.exp(-0.65 * s2))).tolist(),
                 "oos_outcomes": y,
                 "baseline_probs": base,
+                "oos_ts_ns": [1_600_000_000_000_000_000 + i for i in range(len(y))],
             },
         ],
     }
@@ -80,7 +84,7 @@ def test_meta_oracle_cli_emits_verified_probability_v2_and_donor_radar(tmp_path:
             "--genome-id",
             genome.id,
             "--fit-end-ns",
-            "1700000000000000000",
+            "1700100000000000000",   # after the last markout window (1_700_017_700 s), as the CLI now checks
             "--offset-s",
             "120",
         ]
@@ -99,9 +103,37 @@ def test_meta_oracle_cli_emits_verified_probability_v2_and_donor_radar(tmp_path:
         out_dir / "probability.json",
         prob_sha,
         genome,
-        before_ns=1_700_000_100_000_000_000,
+        before_ns=1_700_200_000_000_000_000,   # replay starts after the fit cutoff
     )
     assert loaded.schema == SCHEMA_V2
     assert loaded.offset_s == 120
     p = loaded.predict_at({"brti_move_5s": 1.0, "spread_c": 2.0}, 120.5, 179.5)
     assert p is not None and 0.0 < p < 1.0
+
+
+def _tiny_bundle(ts_ns):
+    rng = np.random.default_rng(3)
+    y = rng.integers(0, 2, 40).tolist()
+    p = [0.8 if v else 0.2 for v in y]
+    return {"wallets": [], "operator_models": [{"operator_id": "op_x", "intercept": 0.1, "weights": {"fair_up": 1.0},
+            "oos_probs": p, "oos_outcomes": y, "baseline_probs": [0.5] * 40, "oos_ts_ns": ts_ns(40)}]}
+
+
+def test_h8_rows_after_the_claimed_cutoff_are_refused(tmp_path: Path) -> None:
+    from doppel.lab.meta_oracle_cli import run_meta_oracle_pipeline
+    future = _tiny_bundle(lambda n: [1_900_000_000 * 10**9 + i for i in range(n)])
+    with pytest.raises(ValueError, match="after fit_end_ns"):
+        run_meta_oracle_pipeline(future, tmp_path / "o", genome_id="ab" * 32, fit_end_ns=1)
+    missing = _tiny_bundle(lambda n: [])
+    with pytest.raises(ValueError, match="oos_ts_ns"):
+        run_meta_oracle_pipeline(missing, tmp_path / "o", genome_id="ab" * 32, fit_end_ns=2 * 10**18)
+
+
+def test_h8_fit_hash_is_the_training_input_hash(tmp_path: Path) -> None:
+    import hashlib
+    from doppel.lab.meta_oracle_cli import _canonical_json, run_meta_oracle_pipeline
+    b = _tiny_bundle(lambda n: [10**18 + i for i in range(n)])
+    man = run_meta_oracle_pipeline(b, tmp_path / "o", genome_id="ab" * 32, fit_end_ns=2 * 10**18)
+    doc = orjson.loads((tmp_path / "o" / "probability.json").read_bytes())
+    assert doc["fit_sha256"] == man["fit_input_sha256"] == hashlib.sha256(_canonical_json(b)).hexdigest()
+    assert doc["fit_sha256"] != man["files"]["meta_oracle.json"]

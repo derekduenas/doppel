@@ -99,3 +99,16 @@ def test_journal_only_is_default(tmp_path, monkeypatch, capsys, healthy_host):
     alerts.poll([(UNIT, tmp_path)], [], state, None)
     alerts.poll([(UNIT, tmp_path)], [], state, None)
     assert capsys.readouterr().out == f"{UNIT} is failed\n"
+
+
+def test_disconnected_source_alerts_even_while_the_unit_is_active(tmp_path):
+    # The 2026-11-28 outage: pmus_ws_5m reported connected=false for 37 h, unit active, no restarts.
+    (tmp_path / "status.json").write_text(json.dumps({
+        "tw": NOW, "uptime_s": 120,
+        "sources": {"pmus_ws_5m": {"connected": False, "msgs": 0, "last_msg_age_s": 1,
+                                   "last_error": "SignerError: signer connect failed: FileNotFoundError"},
+                    "kalshi_books": {"connected": True, "last_msg_age_s": 1}},
+    }))
+    actual = alerts.recorder_issues(UNIT, tmp_path / "status.json", ACTIVE, ACTIVE, NOW)
+    assert set(actual) == {f"{UNIT}/pmus_ws_5m/down"}
+    assert "SignerError" in actual[f"{UNIT}/pmus_ws_5m/down"]

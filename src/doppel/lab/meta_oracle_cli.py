@@ -127,6 +127,22 @@ def run_meta_oracle_pipeline(
     )
     pruning = prune_losing_regimes(bundle.get("wallet_only_trades", ()))
 
+    # Provenance (audit H8): every timestamped input row must precede the claimed fit cutoff, and the fit
+    # hash is the hash of the training input itself, not of anything this function writes.
+    if not isinstance(fit_end_ns, int) or fit_end_ns <= 0:
+        raise ValueError("fit_end_ns must be a positive integer")
+    for m in bundle.get("operator_models", ()):
+        ts = m.get("oos_ts_ns")
+        if not isinstance(ts, list) or len(ts) != len(m.get("oos_probs", ())) or not all(isinstance(x, int) for x in ts):
+            raise ValueError(f"operator {m.get('operator_id')}: oos_ts_ns must give an integer receive time per row")
+        if ts and max(ts) >= fit_end_ns:
+            raise ValueError(f"operator {m.get('operator_id')}: out-of-sample rows at or after fit_end_ns")
+    late = [s.ts_ns for s in stamps if s.ts_ns >= fit_end_ns] + [t.ts_ns for t in transfers if t.ts_ns >= fit_end_ns]
+    late += [m.window_start_s * 1_000_000_000 for m in markouts if m.window_start_s * 1_000_000_000 >= fit_end_ns]
+    if late:
+        raise ValueError(f"{len(late)} input rows are at or after fit_end_ns")
+    fit_input_sha = hashlib.sha256(_canonical_json(bundle)).hexdigest()
+
     models = [
         OperatorModel(
             operator_id=str(m["operator_id"]),
@@ -135,6 +151,7 @@ def run_meta_oracle_pipeline(
             oos_probs=[float(p) for p in m["oos_probs"]],
             oos_outcomes=[int(y) for y in m["oos_outcomes"]],
             baseline_probs=[float(p) for p in m["baseline_probs"]],
+            oos_ts_ns=[int(x) for x in m["oos_ts_ns"]],
         )
         for m in bundle.get("operator_models", ())
     ]
@@ -153,7 +170,7 @@ def run_meta_oracle_pipeline(
             meta,
             genome_id=genome_id,
             fit_end_ns=fit_end_ns,
-            fit_sha256=meta_sha,
+            fit_sha256=fit_input_sha,
             offset_s=offset_s,
         )
         written_sha = _atomic_write(out_dir / "probability.json", prob_bytes)
@@ -169,6 +186,7 @@ def run_meta_oracle_pipeline(
         "n_donors": radar["n_donors"],
         "meta_oracle_status": meta["status"],
         "probability_sha256": prob_sha,
+        "fit_input_sha256": fit_input_sha,
         "files": files,
     }
     _atomic_write(out_dir / "manifest.json", _canonical_json(manifest))

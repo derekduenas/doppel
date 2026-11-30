@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from doppel.strategy.allocator import (
+    MIN_OBS,
+    apply_ladder_transition,
     ContextualBanditAllocator,
     GenomeLadderState,
     GenomeOrderIntent,
@@ -17,6 +19,7 @@ def test_capital_ladder_requires_owner_arm_and_demotes_on_watchdog_kill() -> Non
     st = GenomeLadderState(
         genome_id="g1",
         tier="SHADOW",
+        admitted=True,
         e_value=25.0,
         n_settled_windows=120,
         watchdog_state="HEALTHY",
@@ -34,11 +37,11 @@ def test_capital_ladder_requires_owner_arm_and_demotes_on_watchdog_kill() -> Non
 
 
 def test_contextual_bandit_adapts_to_regime_and_respects_throttle_and_budget() -> None:
-    alloc = ContextualBanditAllocator(discount=0.95, kelly_fraction=0.25, seed=1)
+    alloc = ContextualBanditAllocator(discount=0.99, kelly_fraction=0.25, seed=1)
     ctx_vol = MarketContext(vol_regime="high", tte_regime="final_60s")
     ctx_calm = MarketContext(vol_regime="low", tte_regime="mid")
 
-    for _ in range(30):
+    for _ in range(80):  # >= MIN_OBS effective observations per arm (discount 0.95 caps n_eff at 20 -> use 0.99)
         alloc.observe("g_fast", ctx_vol, 3.0)
         alloc.observe("g_slow", ctx_vol, -1.0)
         alloc.observe("g_slow", ctx_calm, 2.5)
@@ -95,3 +98,39 @@ def test_ladder_idempotency_and_price_compatible_netting() -> None:
         ]
     )
     assert non_cross[0].internal_matched_qty == 0.0
+
+
+def test_h7_unobserved_genome_or_context_gets_nothing() -> None:
+    alloc = ContextualBanditAllocator(discount=0.99)
+    full = GenomeLadderState("new", tier="FULL", watchdog_state="HEALTHY", owner_armed=True)
+    assert alloc.allocate_usd([full], MarketContext(), 10_000.0, deterministic=True) == {"new": 0.0}
+    for _ in range(3):
+        alloc.observe("new", MarketContext(), 0.05)
+    assert alloc.allocate_usd([full], MarketContext(), 10_000.0, deterministic=True) == {"new": 0.0}
+    for _ in range(200):
+        alloc.observe("new", MarketContext(), 0.05)
+    assert alloc.posteriors[("new", MarketContext().key())].n_eff >= MIN_OBS
+    unseen = MarketContext(vol_regime="high", liquidity_regime="thin", tte_regime="final_60s", basis_regime="wide")
+    assert alloc.allocate_usd([full], unseen, 10_000.0, deterministic=True) == {"new": 0.0}
+
+
+def test_h7_tiny_edge_with_binary_variance_is_sized_small() -> None:
+    alloc = ContextualBanditAllocator(discount=0.99)
+    for _ in range(300):
+        alloc.observe("g", MarketContext(), 0.05)
+    full = GenomeLadderState("g", tier="FULL", watchdog_state="HEALTHY", owner_armed=True, posterior_uncertainty=0.25)
+    usd = alloc.allocate_usd([full], MarketContext(), 10_000.0, deterministic=True)["g"]
+    assert 0.0 < usd < 25.0, usd   # was the full $2,500 cap before the variance floor
+
+
+def test_h7_live_tiers_must_reearn_their_e_value_and_shadow_needs_admission() -> None:
+    st = GenomeLadderState("g", tier="DISCOVER", e_value=100.0, n_settled_windows=0, watchdog_state="HEALTHY", owner_armed=True)
+    assert apply_ladder_transition(st) == "DISCOVER"            # not admitted
+    st.admitted = True
+    assert apply_ladder_transition(st) == "SHADOW"
+    st.n_settled_windows = 100
+    assert apply_ladder_transition(st) == "CANARY"
+    st.n_settled_windows = 400                                    # many windows, but no live e-value yet
+    assert apply_ladder_transition(st) == "CANARY"
+    st.tier_e_value = 25.0
+    assert apply_ladder_transition(st) == "SCALED" and st.tier_e_value == 1.0

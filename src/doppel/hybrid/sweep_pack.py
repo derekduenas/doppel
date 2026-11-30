@@ -1,14 +1,15 @@
-"""DOPPEL v4 Predatory Leaderboard Genome Pack (GenomeV2).
+"""Hypothesis pack of three hybrid genomes (GenomeV2): sweep-and-reload, BRTI endgame, flow fade + ratchet.
 
-Replaces passive symmetric maker-only templates with hybrid Sweep-and-Reload,
-final-40s deterministic BRTI Endgame Lock (3x), and Donor Radar Counter-Sweep
-+ Complete-Set Ratchet genomes calibrated to:
-  - Reconciled high-t(+10s) predatory whales (#3, #4, #5, #7) from Cohort Triage
-  - Actual rebated PM US API taker fee coefficient (0.02085 through Dec 31)
-  - Sealed Meta-Oracle v2 probability spine (`meta-oracle-v2`)
+STATUS: hypotheses only. The constants were typed in by hand from a cohort-triage table; nothing here was
+fitted, preregistered or tested, and the reconstruction pipeline for real wallets has not passed the
+Layer 5 exam. These genomes carry ``evidence["hypothesis_only"] = True``: they must not be paper-traded, sealed or
+described as calibrated until a preregistration covers them (audit H8, M10). Renamed from
+``predatory_pack`` with neutral names.
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 from ..strategy.genome import Condition, Costs, Exit, KillRule, Risk, Source, TakerRule, Universe
 from .genome_v2 import FairModelV2, GenomeV2, MakerRuleV2, validate_v2
@@ -16,8 +17,8 @@ from .genome_v2 import FairModelV2, GenomeV2, MakerRuleV2, validate_v2
 # Actual rebated PM US API taker fee coefficient (vs legacy 0.095 unrebated retail cap).
 PMUS_REBATED_TAKER_FEE_COEF = 0.02085
 
-# Top reconciled predatory whales from evidence/2026-11-28-cohort-triage/2026-11-28-cohort-triage.json.
-RECONCILED_WHALE_WALLETS: tuple[str, ...] = (
+# Wallets named in evidence/2026-11-28-cohort-triage (ranks 3, 4, 5, 7). Typed by hand, not fitted.
+TRIAGE_WALLETS: tuple[str, ...] = (
     "0xc53375ff94e96100f2b30a4b5775db35218d69a9",  # #3: t10=9.14, Vol #3, 48% taker
     "0xa43e8d963111c38bccfdcec8c82bd15cb7066936",  # #4: t10=8.75, +1.31c, 67% taker
     "0x129246beaac356e104c397f0985c11b7469be5a6",  # #5: t10=8.54, +1.45c, 67% taker
@@ -25,8 +26,8 @@ RECONCILED_WHALE_WALLETS: tuple[str, ...] = (
 )
 
 
-def build_predatory_genome_pack(meta_probability_sha256: str) -> list[GenomeV2]:
-    """Construct the 3 DOPPEL v4 predatory leaderboard GenomeV2 strategies.
+def build_sweep_genome_pack(meta_probability_sha256: str) -> list[GenomeV2]:
+    """Construct the three hypothesis GenomeV2 genomes (``evidence["hypothesis_only"] = True``).
 
     Requires a valid 64-hex SHA-256 of a sealed ``ShadowProbability`` v2 artifact
     so Meta-Oracle bindings are cryptographically pinned.
@@ -52,13 +53,13 @@ def build_predatory_genome_pack(meta_probability_sha256: str) -> list[GenomeV2]:
     )
     source = Source(
         kind="compose",
-        wallets=RECONCILED_WHALE_WALLETS,
-        mechanism="predatory_hybrid_v4",
+        wallets=TRIAGE_WALLETS,
+        mechanism="sweep_hybrid_hypothesis",
     )
 
     # 1. Hybrid Sweep-and-Reload (Meta-Oracle v2 + 0% maker reload + Liquidity Rewards).
     sweep_reload = GenomeV2(
-        name="v4-predator-sweep-reload-meta",
+        name="hyp-sweep-reload-meta",
         universe=Universe(
             venue="pmus",
             assets=("btc", "eth", "sol"),
@@ -123,7 +124,7 @@ def build_predatory_genome_pack(meta_probability_sha256: str) -> list[GenomeV2]:
 
     # 2. Final-40s Deterministic BRTI Endgame Lock (3x size when >=20/60 BRTI samples accrued).
     endgame_lock = GenomeV2(
-        name="v4-endgame-brti-lock-3x",
+        name="hyp-endgame-brti-3x",
         universe=Universe(
             venue="pmus",
             assets=("btc", "eth", "sol"),
@@ -176,7 +177,7 @@ def build_predatory_genome_pack(meta_probability_sha256: str) -> list[GenomeV2]:
 
     # 3. Donor Radar Counter-Sweep + Complete-Set $1.00 Ratchet.
     donor_ratchet = GenomeV2(
-        name="v4-donor-hunter-ratchet",
+        name="hyp-flow-fade-ratchet",
         universe=Universe(
             venue="pmus",
             assets=("btc", "eth", "sol"),
@@ -237,9 +238,9 @@ def build_predatory_genome_pack(meta_probability_sha256: str) -> list[GenomeV2]:
         notes="Fades Donor Radar dislocations and ratchets opposite side to lock $1.00 complete sets",
     )
 
-    pack = [sweep_reload, endgame_lock, donor_ratchet]
+    pack = [replace(g, evidence={**g.evidence, "hypothesis_only": True}) for g in (sweep_reload, endgame_lock, donor_ratchet)]
     for g in pack:
         errs = validate_v2(g)
         if errs:
-            raise ValueError(f"predatory genome {g.name} failed validation: {errs}")
+            raise ValueError(f"hypothesis genome {g.name} failed validation: {errs}")
     return pack

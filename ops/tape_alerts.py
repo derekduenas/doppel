@@ -58,6 +58,12 @@ def recorder_issues(unit, status_path, current, previous, now_ns):
         if not re.fullmatch(r"[a-z0-9_]+", stream):
             issues[f"{unit}/status"] = f"{unit} status contains an invalid stream name"
             continue
+        # A source that is down while the unit is active is exactly the 2026-11-28 outage (audit C1):
+        # pmus_ws_5m/15m reported connected=false for 37 h while doppel-tape looked healthy.
+        if isinstance(source, dict) and source.get("connected") is False:
+            err = str(source.get("last_error") or "no error reported")[:120]
+            issues[f"{unit}/{stream}/down"] = f"{unit} {stream} is disconnected: {err}"
+            continue
         age = source.get("last_msg_age_s") if isinstance(source, dict) else None
         if age is None:
             age = report.get("uptime_s")

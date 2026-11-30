@@ -17,11 +17,16 @@ from doppel.lab.operator_graph import (
 )
 
 
-def test_cluster_operators_merges_funding_signer_and_sync_timing_while_ignoring_hubs() -> None:
+def _stamps(wallet, offsets_ns, base=300_000_000_000):
+    return [TradeStamp(wallet=wallet, window=f"btc-5m-{i}", ts_ns=base * (i + 1) + off) for i, off in enumerate(offsets_ns)]
+
+
+def test_strong_links_merge_alone_weak_links_need_two_kinds_and_hubs_never_link() -> None:
     hub = "0xEXCHANGE_HOT_WALLET"
     w1, w2, w3, w4, w5 = "0xAAA1", "0xAAA2", "0xBBB1", "0xCCC1", "0xDDD1"
-    # w1 and w2 share a non-hub funder; w2 and w3 share an EIP-712 signer;
-    # w4 and w5 trade synchronously across 4 windows; w1 and w4 only share a CEX hub (must NOT merge).
+    rng = np.random.default_rng(5)
+    offs = [int(x) for x in rng.integers(0, 200_000_000_000, 6)]     # w4/w5: synchronized at varying times
+    ladder = (5.0, 10.0, 25.0)
     graph = cluster_operators(
         [w1, w2, w3, w4, w5],
         funding_transfers=[
@@ -33,24 +38,31 @@ def test_cluster_operators_merges_funding_signer_and_sync_timing_while_ignoring_
         fingerprints=[
             OrderFingerprint(maker=w2, signer="0xSIGNER_BOT"),
             OrderFingerprint(maker=w3, signer="0xSIGNER_BOT"),
+            OrderFingerprint(maker=w4, signer="0xS4", fee_rate_bps=0, signature_type=1, size_ladder=ladder),
+            OrderFingerprint(maker=w5, signer="0xS5", fee_rate_bps=0, signature_type=1, size_ladder=ladder),
         ],
-        trade_stamps=[
-            TradeStamp(wallet=w4, window=f"btc-5m-{i}", ts_ns=10_000_000_000 * i)
-            for i in range(1, 5)
-        ]
-        + [
-            TradeStamp(wallet=w5, window=f"btc-5m-{i}", ts_ns=10_000_000_000 * i + 250_000_000)
-            for i in range(1, 5)
-        ],
+        trade_stamps=_stamps(w4, offs, base=300_000_000_000) + _stamps(w5, [o + 250_000_000 for o in offs], base=300_000_000_000),
         exclude_hubs=[hub],
     )
-    assert graph["schema"] == SCHEMA_GRAPH
-    assert graph["n_wallets"] == 5
-    assert graph["n_clusters"] == 2
-    w2op = graph["wallet_to_operator"]
-    assert w2op["0xaaa1"] == w2op["0xaaa2"] == w2op["0xbbb1"]
-    assert w2op["0xccc1"] == w2op["0xddd1"]
-    assert w2op["0xaaa1"] != w2op["0xccc1"]
+    op = graph["wallet_to_operator"]
+    assert op["0xaaa2"] == op["0xbbb1"]                 # shared signer: strong, merges alone
+    assert op["0xaaa1"] != op["0xaaa2"]                 # shared funder alone: weak, no merge
+    assert op["0xccc1"] == op["0xddd1"]                 # sync timing + matching size ladder: two weak kinds
+    assert op["0xaaa1"] != op["0xccc1"]                 # a common exchange hub links nothing
+    assert graph["n_clusters"] == 3
+
+
+def test_sync_timing_alone_does_not_merge() -> None:
+    rng = np.random.default_rng(6)
+    offs = [int(x) for x in rng.integers(0, 200_000_000_000, 6)]
+    g = cluster_operators(["0xA", "0xB"], trade_stamps=_stamps("0xA", offs, 300_000_000_000) + _stamps("0xB", offs, 300_000_000_000))
+    assert g["n_clusters"] == 2 and any(e["kind"] == "sync_timing" for e in g["edges"])
+
+
+def test_bots_that_both_trade_at_every_window_open_are_not_synchronized() -> None:
+    # Same schedule, independent operators: both trade within a second of every window's open.
+    g = cluster_operators(["0xA", "0xB"], trade_stamps=_stamps("0xA", [0] * 8) + _stamps("0xB", [400_000_000] * 8))
+    assert not any(e["kind"] == "sync_timing" for e in g["edges"])
 
 
 def test_rate_winsorization_prevents_single_whale_window_from_flattering_donor_t() -> None:

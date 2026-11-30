@@ -95,7 +95,7 @@ def test_build_meta_oracle_selects_orthogonal_positive_skill_and_exports_v2() ->
     assert set(selected_ids) == {"op_1", "op_2"}
     rejected_reasons = {r["operator_id"]: r["reason"] for r in meta["rejected"]}
     assert rejected_reasons["op_1_clone"] == "correlated_with_selected_operator"
-    assert rejected_reasons["op_bad"] == "non_positive_oos_logloss_skill"
+    assert rejected_reasons["op_bad"] in ("non_positive_selection_half_skill", "non_positive_oos_logloss_skill")
 
     # Export to canonical shadow-probability/v2 and verify parse_probability accepts it.
     genome = _sample_genome()
