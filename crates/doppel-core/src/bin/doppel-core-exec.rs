@@ -43,9 +43,34 @@ fn run_self_test() -> Result<(), String> {
     if batch.is_empty() {
         return Err("expected non-empty wire batch on favorable FairTick".into());
     }
-    let req = encode_wire_request(ticker, batch.get(0).unwrap());
-    if req.method != "POST" || req.path != "/v1/orders" {
-        return Err(format!("unexpected order wire request: {req:?}"));
+    let has_order_post = (0..batch.len()).any(|i| {
+        let req = encode_wire_request(ticker, batch.get(i).unwrap());
+        req.method == "POST" && req.path == "/v1/orders"
+    });
+    if !has_order_post {
+        return Err("expected POST /v1/orders in favorable FairTick batch".into());
+    }
+
+    // Verify 9 identical neutral maker ticks never breach the 100-contract exposure cap!
+    let mut mk_core =
+        ExecutionCore::new(CoreConfig { enable_predatory: false, enable_taker_b: false, enable_arb_c: false, ..CoreConfig::default() }, t0);
+    let neutral_book = BookTop { best_bid_c: 49.0, best_ask_c: 51.0, bid_size: 100.0, ask_size: 100.0 };
+    mk_core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 100, seq: 1, book: neutral_book });
+    for i in 0..9 {
+        mk_core.on_event(MarketEvent::FairTick {
+            ts_ns: t0 + 200 + i * 10,
+            spine: SpineInput {
+                brti_fair_up: 0.50,
+                delta_meta_logit: 0.0,
+                delta_kalshi_logit: 0.0,
+                delta_perp_logit: 0.0,
+                tte_s: 120.0,
+                oracle_basis_abs_c: 0.0,
+            },
+        });
+    }
+    if mk_core.reserved_buy_qty > 100.0 || mk_core.reserved_sell_qty > 100.0 {
+        return Err(format!("exposure reservation breached cap: buy={} sell={}", mk_core.reserved_buy_qty, mk_core.reserved_sell_qty));
     }
 
     if parse_reconcile_snapshot(Venue::Pmus, ticker, t0 + 500, &json!({}), &json!({"availableUsd": 100.0})).is_ok() {
@@ -71,11 +96,14 @@ fn run_self_test() -> Result<(), String> {
     }
     let pmus_cancel = encode_wire_request(ticker, kill_batch.get(0).unwrap());
     let kalshi_cancel = encode_wire_request(ticker, kill_batch.get(1).unwrap());
-    if pmus_cancel.method != "DELETE" || kalshi_cancel.method != "DELETE" {
-        return Err("kill-to-cancel did not emit DELETE requests for both venues".into());
+    if pmus_cancel.method != "POST" || pmus_cancel.path != "/v1/orders/open/cancel" {
+        return Err(format!("unexpected PMUS cancel wire request: {pmus_cancel:?}"));
+    }
+    if kalshi_cancel.method != "DELETE" || kalshi_cancel.path != "/trade-api/v2/portfolio/events/orders" {
+        return Err(format!("unexpected Kalshi cancel wire request: {kalshi_cancel:?}"));
     }
 
-    println!("doppel-core-exec self-test OK: order-submit, malformed-reconcile-reject, kill-to-cancel verified");
+    println!("doppel-core-exec self-test OK: order-submit, exposure-cap, malformed-reconcile-reject, kill-to-cancel verified");
     Ok(())
 }
 

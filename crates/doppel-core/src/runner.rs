@@ -75,6 +75,7 @@ pub enum CoreAction {
     PlaceRatchetLock(TakerOrderIntent),
     PlaceMaker(MakerQuoteIntent),
     PlaceS6Arb(S6ArbIntent),
+    PlaceS6KalshiHedge { pmus_filled_side: Side, kalshi_hedge_ask_c: f64, qty: f64 },
     EmergencyKill { latch: RiskLatch },
 }
 
@@ -89,6 +90,12 @@ pub struct ExecutionCore {
     kalshi_up_ask_c: Option<f64>,
     kalshi_down_ask_c: Option<f64>,
     cancel_all_sent: bool,
+    needs_book_resync: bool,
+    working_bid_c: Option<f64>,
+    working_ask_c: Option<f64>,
+    pub reserved_buy_qty: f64,
+    pub reserved_sell_qty: f64,
+    active_s6: Option<S6ArbIntent>,
     pub internal_pos: f64,
     pub internal_cash_usd: f64,
 }
@@ -105,10 +112,25 @@ impl ExecutionCore {
             kalshi_up_ask_c: None,
             kalshi_down_ask_c: None,
             cancel_all_sent: false,
+            needs_book_resync: false,
+            working_bid_c: None,
+            working_ask_c: None,
+            reserved_buy_qty: 0.0,
+            reserved_sell_qty: 0.0,
+            active_s6: None,
             internal_pos: 0.0,
             internal_cash_usd: 0.0,
             cfg,
         }
+    }
+
+    #[inline]
+    fn clear_working_reservations(&mut self) {
+        self.working_bid_c = None;
+        self.working_ask_c = None;
+        self.reserved_buy_qty = 0.0;
+        self.reserved_sell_qty = 0.0;
+        self.active_s6 = None;
     }
 
     pub fn risk_latch(&self) -> RiskLatch {
@@ -152,32 +174,52 @@ impl ExecutionCore {
                     match side {
                         Side::BuyUp => {
                             self.internal_pos += qty;
+                            self.reserved_buy_qty = (self.reserved_buy_qty - qty).max(0.0);
                             self.internal_cash_usd -= (price_up_c / 100.0) * qty + fee_usd.max(0.0);
                         }
                         Side::SellUp => {
                             self.internal_pos -= qty;
+                            self.reserved_sell_qty = (self.reserved_sell_qty - qty).max(0.0);
                             self.internal_cash_usd += (price_up_c / 100.0) * qty - fee_usd.max(0.0);
                         }
                     }
                     self.ratchet.on_fill_with_fee(side, price_up_c, qty, fee_c);
+                    // Immediate S6 Kalshi IOC hedge dispatch upon PM US passive arb fill!
+                    if let Some(s6) = self.active_s6 {
+                        if s6.pmus_maker_side == side {
+                            let hedge_qty = qty.min(s6.qty);
+                            self.active_s6 = None;
+                            return CoreAction::PlaceS6KalshiHedge {
+                                pmus_filled_side: side,
+                                kalshi_hedge_ask_c: s6.kalshi_hedge_ask_c,
+                                qty: hedge_qty,
+                            };
+                        }
+                    }
                 }
                 CoreAction::None
             }
             MarketEvent::WindowReset => {
                 self.ratchet.reset();
                 self.cancel_all_sent = false;
+                self.needs_book_resync = false;
+                self.clear_working_reservations();
+                self.pmus_book = None;
                 CoreAction::None
             }
             MarketEvent::PmusBook { ts_ns, seq, book } => match self.seq.observe(seq) {
                 SeqAction::DuplicateOrOld => CoreAction::None,
                 SeqAction::GapCancelAll { .. } => {
                     let _ = self.tb.allow_cancel(ts_ns);
-                    self.pmus_book = Some(book);
+                    self.pmus_book = None;
+                    self.needs_book_resync = true;
+                    self.clear_working_reservations();
                     self.cancel_all_sent = true;
                     CoreAction::CancelAll { reason: "pmus_ws_sequence_gap" }
                 }
                 SeqAction::Ok => {
                     self.pmus_book = Some(book);
+                    self.needs_book_resync = false;
                     CoreAction::None
                 }
             },
@@ -186,6 +228,7 @@ impl ExecutionCore {
                 self.kalshi_down_ask_c = Some(down_ask_c);
                 if self.shield.on_lead_tick(ts_ns, mid_up_c) {
                     let _ = self.tb.allow_cancel(ts_ns);
+                    self.clear_working_reservations();
                     self.cancel_all_sent = true;
                     return CoreAction::CancelAll { reason: "kalshi_lead_toxic_jump" };
                 }
@@ -195,6 +238,7 @@ impl ExecutionCore {
                 self.shield.on_trade(ts_ns, qty, is_buy_up, is_donor);
                 if self.shield.regime(ts_ns) == FlowRegime::ToxicVeto && !self.cancel_all_sent {
                     let _ = self.tb.allow_cancel(ts_ns);
+                    self.clear_working_reservations();
                     self.cancel_all_sent = true;
                     return CoreAction::CancelAll { reason: "vpin_toxicity_veto" };
                 }
@@ -206,11 +250,16 @@ impl ExecutionCore {
                     let _ = self.tb.allow_cancel(ts_ns);
                     return CoreAction::EmergencyKill { latch: hb };
                 }
+                if self.needs_book_resync {
+                    return CoreAction::None;
+                }
                 let Some(book) = self.pmus_book else {
                     return CoreAction::None;
                 };
                 let regime = self.shield.regime(ts_ns);
                 let out = evaluate_spine(&self.cfg.spine, &spine);
+                let eff_buy_pos = self.internal_pos + self.reserved_buy_qty;
+                let eff_sell_pos = self.internal_pos - self.reserved_sell_qty;
 
                 // Priority 0: Predatory Stack (Complete-Set Ratchet -> Endgame Lock 3x -> Donor Fade -> Sweep-and-Reload).
                 if self.cfg.enable_predatory {
@@ -220,8 +269,12 @@ impl ExecutionCore {
                             return CoreAction::PlaceRatchetLock(lock);
                         }
                     }
-                    let known_brti_samples =
-                        if spine.tte_s.is_finite() && spine.tte_s <= 60.0 { (60.0 - spine.tte_s).clamp(0.0, 60.0) as usize } else { 0 };
+                    // Strictly refuse post-expiry trades (tte_s <= 0.0).
+                    let known_brti_samples = if spine.tte_s.is_finite() && spine.tte_s > 0.0 && spine.tte_s <= 60.0 {
+                        (60.0 - spine.tte_s).clamp(0.0, 60.0) as usize
+                    } else {
+                        0
+                    };
                     if let Some(endgame) =
                         eval_endgame_lock(&self.cfg.predatory, out.p_star_up, known_brti_samples, &book, self.internal_pos, ts_ns)
                     {
@@ -230,13 +283,19 @@ impl ExecutionCore {
                             return CoreAction::PlaceTaker(endgame);
                         }
                     }
-                    if let Some(fade) = eval_donor_fade(&self.cfg.predatory, regime, out.p_star_up, &book, self.internal_pos, ts_ns) {
+                    if let Some(mut fade) = eval_donor_fade(&self.cfg.predatory, regime, out.p_star_up, &book, self.internal_pos, ts_ns) {
+                        if regime == FlowRegime::ToxicVeto {
+                            fade.reload_qty = 0.0;
+                        }
                         if self.tb.allow_new_order(ts_ns) {
                             self.cancel_all_sent = false;
                             return CoreAction::PlaceSweepReload(fade);
                         }
                     }
-                    if let Some(sr) = eval_sweep_and_reload(&self.cfg.predatory, out.p_star_up, &book, self.internal_pos, ts_ns) {
+                    if let Some(mut sr) = eval_sweep_and_reload(&self.cfg.predatory, out.p_star_up, &book, self.internal_pos, ts_ns) {
+                        if regime == FlowRegime::ToxicVeto {
+                            sr.reload_qty = 0.0;
+                        }
                         if self.tb.allow_new_order(ts_ns) {
                             self.cancel_all_sent = false;
                             return CoreAction::PlaceSweepReload(sr);
@@ -255,30 +314,58 @@ impl ExecutionCore {
                 }
 
                 // Priority 2: Engine C (S6 inverted cross-venue locked-pair arb).
-                if self.cfg.enable_arb_c && regime != FlowRegime::ToxicVeto {
+                if self.cfg.enable_arb_c && regime != FlowRegime::ToxicVeto && self.active_s6.is_none() {
                     if let (Some(k_up), Some(k_dn)) = (self.kalshi_up_ask_c, self.kalshi_down_ask_c) {
                         if let Some(arb) = eval_s6_arb(&book, k_up, k_dn, self.cfg.arb_qty, self.cfg.arb_min_lock_c) {
                             if self.tb.allow_new_order(ts_ns) {
                                 self.cancel_all_sent = false;
+                                self.active_s6 = Some(arb);
+                                match arb.pmus_maker_side {
+                                    Side::BuyUp => self.reserved_buy_qty += arb.qty,
+                                    Side::SellUp => self.reserved_sell_qty += arb.qty,
+                                }
                                 return CoreAction::PlaceS6Arb(arb);
                             }
                         }
                     }
                 }
 
-                // Priority 3: Engine A (selective >= 2c passive maker + Liquidity Rewards).
+                // Priority 3: Engine A (selective >= 2c passive maker + Liquidity Rewards) with exposure reservation.
                 if self.cfg.enable_maker_a {
                     if regime == FlowRegime::ToxicVeto {
                         if !self.cancel_all_sent {
                             let _ = self.tb.allow_cancel(ts_ns);
+                            self.clear_working_reservations();
                             self.cancel_all_sent = true;
                             return CoreAction::CancelAll { reason: "maker_toxic_regime" };
                         }
                         return CoreAction::None;
                     }
-                    if let Some(quote) = eval_maker_quote(&self.cfg.maker, out.p_star_up, &book, self.internal_pos, regime) {
-                        if self.tb.allow_new_order(ts_ns) {
+                    if let Some(mut quote) = eval_maker_quote(&self.cfg.maker, out.p_star_up, &book, self.internal_pos, regime) {
+                        let rem_buy = (self.cfg.maker.max_inventory - eff_buy_pos).max(0.0);
+                        let rem_sell = (self.cfg.maker.max_inventory + eff_sell_pos).max(0.0);
+                        if quote.bid_c == self.working_bid_c || rem_buy < 1.0 {
+                            quote.bid_c = None;
+                            quote.bid_size = 0.0;
+                        } else if quote.bid_c.is_some() {
+                            quote.bid_size = quote.bid_size.min(rem_buy);
+                        }
+                        if quote.ask_c == self.working_ask_c || rem_sell < 1.0 {
+                            quote.ask_c = None;
+                            quote.ask_size = 0.0;
+                        } else if quote.ask_c.is_some() {
+                            quote.ask_size = quote.ask_size.min(rem_sell);
+                        }
+                        if (quote.bid_c.is_some() || quote.ask_c.is_some()) && self.tb.allow_new_order(ts_ns) {
                             self.cancel_all_sent = false;
+                            if let Some(b) = quote.bid_c {
+                                self.working_bid_c = Some(b);
+                                self.reserved_buy_qty += quote.bid_size;
+                            }
+                            if let Some(a) = quote.ask_c {
+                                self.working_ask_c = Some(a);
+                                self.reserved_sell_qty += quote.ask_size;
+                            }
                             return CoreAction::PlaceMaker(quote);
                         }
                     }
@@ -384,9 +471,10 @@ mod tests {
         });
         assert!(matches!(lock, CoreAction::PlaceRatchetLock(_)));
 
-        // 3. WindowReset clears ratchet; final-25s BRTI endgame fires 3x taker lock.
+        // 3. WindowReset clears ratchet & stale book; fresh book + final-25s BRTI endgame fires 3x taker lock.
         core.on_event(MarketEvent::WindowReset);
         assert_eq!(core.ratchet_state().net_up_qty, 0.0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 65, seq: 3, book: book_up });
         let end_act = core.on_event(MarketEvent::FairTick {
             ts_ns: t0 + 70,
             spine: SpineInput {
@@ -402,5 +490,46 @@ mod tests {
             CoreAction::PlaceTaker(t) => assert_eq!(t.qty, 75.0),
             other => panic!("expected 3x endgame PlaceTaker, got {other:?}"),
         }
+
+        // 4. Post-expiry tte_s = -1.0 must NEVER fire endgame taker!
+        let post_exp = core.on_event(MarketEvent::FairTick {
+            ts_ns: t0 + 80,
+            spine: SpineInput {
+                brti_fair_up: 0.80,
+                delta_meta_logit: 0.0,
+                delta_kalshi_logit: 0.0,
+                delta_perp_logit: 0.0,
+                tte_s: -1.0,
+                oracle_basis_abs_c: 0.0,
+            },
+        });
+        assert!(!matches!(post_exp, CoreAction::PlaceTaker(t) if t.qty == 75.0));
+
+        // 5. S6 PM US fill immediately dispatches PlaceS6KalshiHedge!
+        let mut s6_core = ExecutionCore::new(
+            CoreConfig { enable_predatory: false, enable_taker_b: false, enable_maker_a: false, ..CoreConfig::default() },
+            t0,
+        );
+        s6_core.on_event(MarketEvent::PmusBook {
+            ts_ns: t0 + 10,
+            seq: 1,
+            book: BookTop { best_bid_c: 44.0, best_ask_c: 46.0, bid_size: 100.0, ask_size: 100.0 },
+        });
+        s6_core.on_event(MarketEvent::KalshiBook { ts_ns: t0 + 20, up_ask_c: 55.0, down_ask_c: 50.0, mid_up_c: 52.0 });
+        let arb_act = s6_core.on_event(MarketEvent::FairTick {
+            ts_ns: t0 + 30,
+            spine: SpineInput {
+                brti_fair_up: 0.50,
+                delta_meta_logit: 0.0,
+                delta_kalshi_logit: 0.0,
+                delta_perp_logit: 0.0,
+                tte_s: 120.0,
+                oracle_basis_abs_c: 0.0,
+            },
+        });
+        assert!(matches!(arb_act, CoreAction::PlaceS6Arb(_)));
+        let hedge_act =
+            s6_core.on_event(MarketEvent::Fill { ts_ns: t0 + 40, side: Side::BuyUp, price_up_c: 44.0, qty: 25.0, fee_usd: 0.0 });
+        assert!(matches!(hedge_act, CoreAction::PlaceS6KalshiHedge { qty, .. } if qty == 25.0));
     }
 }

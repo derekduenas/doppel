@@ -391,8 +391,8 @@ mod tests {
         assert_eq!(reason, HaltReason::KillFileDetected);
         let sent = transport.sent.lock().unwrap();
         assert!(sent.iter().any(|r| r.method == "POST" && r.path == "/v1/orders"));
-        assert!(sent.iter().any(|r| r.method == "DELETE" && r.path == "/v1/orders"));
-        assert!(sent.iter().any(|r| r.method == "DELETE" && r.path == "/trade-api/v2/portfolio/orders"));
+        assert!(sent.iter().any(|r| r.method == "POST" && r.path == "/v1/orders/open/cancel"));
+        assert!(sent.iter().any(|r| r.method == "DELETE" && r.path == "/trade-api/v2/portfolio/events/orders"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -410,7 +410,8 @@ mod tests {
         let reason = run_event_loop(cfg, &transport, rx, wall_ns() - 10_000_000_000).await;
         assert_eq!(reason, HaltReason::RiskLatch(RiskLatch::KilledReconcileTimeout));
         let sent = transport.sent.lock().unwrap();
-        assert_eq!(sent.iter().filter(|r| r.method == "DELETE").count(), 2, "expected dual-venue DELETE cancel-all");
+        assert!(sent.iter().any(|r| r.method == "POST" && r.path == "/v1/orders/open/cancel"));
+        assert!(sent.iter().any(|r| r.method == "DELETE" && r.path == "/trade-api/v2/portfolio/events/orders"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

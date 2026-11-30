@@ -187,6 +187,9 @@ pub fn translate_action(action: CoreAction, id_gen: &mut ClientOrderIdGen) -> Wi
                 post_only: true,
             });
         }
+        CoreAction::PlaceS6KalshiHedge { pmus_filled_side, kalshi_hedge_ask_c, qty } => {
+            batch.push(build_s6_kalshi_hedge(pmus_filled_side, kalshi_hedge_ask_c, qty, id_gen));
+        }
     }
     batch
 }
