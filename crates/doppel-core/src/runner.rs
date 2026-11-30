@@ -1,18 +1,33 @@
-//! Unified Event-Driven Sub-Microsecond Execution State Machine (`ExecutionCore`).
+//! Event-driven execution state machine (`ExecutionCore`).
 //!
-//! Shared identically across Twin v2 replay, NPE simulation, Shadow, and Live OMS so
-//! research and production execute the exact same zero-allocation Rust hot path.
+//! One instance trades one PM US window (and, for the cross-venue pair, the Kalshi market that closes
+//! at the same instant). It turns market events into at most one [`CoreAction`] per event. Safety
+//! properties, each with a regression test (audit 2026-11-30, findings P1-P15):
+//!
+//! - Every engine is OFF by default (P9): a caller must enable each one explicitly.
+//! - Position limits count filled inventory PLUS resting quotes PLUS in-flight IOC orders (P4), so a
+//!   persistent edge cannot fire orders faster than fills come back.
+//! - No new order on a PM US book older than `max_book_age_ns` (P5); resting quotes are cancelled.
+//! - A sequence that goes backwards (feed reconnect) cancels everything and waits for a fresh book (P2).
+//! - A changed maker quote is a cancel-and-replace, never a second resting quote (P12).
+//! - Every wire request costs one rate-limit token (P7).
+//! - The cross-venue pair runs only when the Kalshi market closes at the PM US window's end (H3). The
+//!   hedge is priced from the Kalshi book at FILL time, and a pair leg cancelled less than
+//!   `pair_cancel_grace_ns` ago is still hedged if its fill arrives late (P14, P15). A hedge that would
+//!   lose more than `pair_max_hedge_loss_c` is replaced by flattening the PM US leg.
+//! - Reconciliation compares cash against the balance seen at the first reconcile (P1).
 
 use crate::engines::{
     eval_maker_quote, eval_s6_arb, eval_taker_snipe, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent, Side, TakerConfig,
     TakerOrderIntent,
 };
-use crate::fair_spine::{evaluate_spine, FairSpineConfig, SpineInput};
+use crate::fair_spine::{evaluate_spine, kalshi_taker_fee_usd, FairSpineConfig, SpineInput};
 use crate::oms::{ReconcileGuard, RiskLatch, SeqAction, SeqGuard, TokenBucket};
-use crate::predatory::{
-    eval_donor_fade, eval_endgame_lock, eval_sweep_and_reload, AverageCostRatchet, PredatoryConfig, SweepAndReloadIntent,
-};
+use crate::tactics::{eval_endgame_lock, eval_sweep_and_reload, AverageCostRatchet, SweepAndReloadIntent, TacticsConfig};
 use crate::toxicity::{FlowRegime, ToxicityConfig, ToxicityShield};
+use crate::venue_oms::Venue;
+
+const NS: i64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct CoreConfig {
@@ -20,17 +35,25 @@ pub struct CoreConfig {
     pub toxicity: ToxicityConfig,
     pub taker: TakerConfig,
     pub maker: MakerConfig,
-    pub predatory: PredatoryConfig,
-    pub enable_predatory: bool,
-    pub enable_taker_b: bool,
-    pub enable_maker_a: bool,
-    pub enable_arb_c: bool,
-    pub arb_qty: f64,
-    pub arb_min_lock_c: f64,
+    pub tactics: TacticsConfig,
+    pub enable_tactics: bool,
+    pub enable_taker: bool,
+    pub enable_maker: bool,
+    pub enable_pair: bool,
+    pub pair_qty: f64,
+    pub pair_min_lock_c: f64,
+    /// Largest loss per contract (cents) accepted to complete a pair at fill time; worse -> flatten.
+    pub pair_max_hedge_loss_c: f64,
+    /// How long a cancelled pair leg is still hedged if its fill arrives (cancel and fill can cross).
+    pub pair_cancel_grace_ns: i64,
     pub ratchet_min_lock_c: f64,
     pub rate_per_sec: f64,
     pub burst: f64,
     pub cancel_reserve: f64,
+    /// No new order on a PM US book older than this.
+    pub max_book_age_ns: i64,
+    /// An IOC order's quantity counts against the position limit until this long after it was sent.
+    pub ioc_inflight_ns: i64,
 }
 
 impl Default for CoreConfig {
@@ -40,44 +63,126 @@ impl Default for CoreConfig {
             toxicity: ToxicityConfig::default(),
             taker: TakerConfig::default(),
             maker: MakerConfig::default(),
-            predatory: PredatoryConfig::default(),
-            enable_predatory: true,
-            enable_taker_b: true,
-            enable_maker_a: true,
-            enable_arb_c: true,
-            arb_qty: 25.0,
-            arb_min_lock_c: 1.0,
+            tactics: TacticsConfig::default(),
+            enable_tactics: false,
+            enable_taker: false,
+            enable_maker: false,
+            enable_pair: false,
+            pair_qty: 25.0,
+            pair_min_lock_c: 1.0,
+            pair_max_hedge_loss_c: 2.0,
+            pair_cancel_grace_ns: 5 * NS,
             ratchet_min_lock_c: 1.5,
             rate_per_sec: 20.0,
             burst: 20.0,
             cancel_reserve: 6.0,
+            max_book_age_ns: 2 * NS,
+            ioc_inflight_ns: 2 * NS,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum MarketEvent {
-    PmusBook { ts_ns: i64, seq: u64, book: BookTop },
-    KalshiBook { ts_ns: i64, up_ask_c: f64, down_ask_c: f64, mid_up_c: f64 },
-    PublicTrade { ts_ns: i64, qty: f64, is_buy_up: bool, is_donor: bool },
-    FairTick { ts_ns: i64, spine: SpineInput },
-    Fill { ts_ns: i64, side: Side, price_up_c: f64, qty: f64, fee_usd: f64 },
-    WindowReset,
-    ReconcileSnapshot { ts_ns: i64, venue_pos: f64, venue_cash_usd: f64 },
+    PmusBook {
+        ts_ns: i64,
+        seq: u64,
+        book: BookTop,
+    },
+    /// The PM US feed reconnected: sequence numbering restarts and the old book is void.
+    PmusFeedReset {
+        ts_ns: i64,
+    },
+    /// Kalshi book of the market closing at `close_s` (UTC seconds), YES prices in cents.
+    KalshiBook {
+        ts_ns: i64,
+        close_s: i64,
+        up_ask_c: f64,
+        down_ask_c: f64,
+        mid_up_c: f64,
+    },
+    PublicTrade {
+        ts_ns: i64,
+        qty: f64,
+        is_buy_up: bool,
+        is_donor: bool,
+    },
+    FairTick {
+        ts_ns: i64,
+        spine: SpineInput,
+    },
+    Fill {
+        ts_ns: i64,
+        venue: Venue,
+        side: Side,
+        price_up_c: f64,
+        qty: f64,
+        fee_usd: f64,
+    },
+    /// A new PM US window starts; it ends at `end_s` (UTC seconds).
+    WindowReset {
+        end_s: i64,
+    },
+    ReconcileSnapshot {
+        ts_ns: i64,
+        venue: Venue,
+        venue_pos: f64,
+        venue_cash_usd: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CoreAction {
     None,
-    CancelAll { reason: &'static str },
+    CancelAll {
+        reason: &'static str,
+    },
     PlaceTaker(TakerOrderIntent),
     PlaceSweepReload(SweepAndReloadIntent),
     PlaceRatchetLock(TakerOrderIntent),
-    PlaceMaker(MakerQuoteIntent),
-    PlaceS6Arb(S6ArbIntent),
-    PlaceS6KalshiHedge { pmus_filled_side: Side, kalshi_hedge_ask_c: f64, qty: f64 },
-    EmergencyKill { latch: RiskLatch },
+    /// Post a quote. `replace`: cancel the resting quote first (one cancel-all request).
+    PlaceMaker {
+        quote: MakerQuoteIntent,
+        replace: bool,
+    },
+    PlacePairLeg(S6ArbIntent),
+    /// Complete a filled pair leg on Kalshi at the current ask (`limit_c`, cents of the side bought).
+    PlacePairHedge {
+        pmus_filled_side: Side,
+        limit_c: f64,
+        qty: f64,
+    },
+    /// The hedge was too expensive: close the PM US leg instead.
+    FlattenPmus(TakerOrderIntent),
+    EmergencyKill {
+        latch: RiskLatch,
+    },
 }
+
+impl CoreAction {
+    /// Wire requests this action sends (each costs one rate-limit token).
+    pub fn requests(&self) -> u32 {
+        match self {
+            CoreAction::None | CoreAction::EmergencyKill { .. } => 0,
+            CoreAction::CancelAll { .. } => 1,
+            CoreAction::PlaceTaker(_) | CoreAction::PlaceRatchetLock(_) | CoreAction::PlacePairLeg(_) => 1,
+            CoreAction::PlacePairHedge { .. } | CoreAction::FlattenPmus(_) => 1,
+            CoreAction::PlaceSweepReload(sr) => 2 + u32::from(sr.reload_qty >= 1.0),
+            CoreAction::PlaceMaker { quote, replace } => {
+                u32::from(*replace) + u32::from(quote.bid_c.is_some()) + u32::from(quote.ask_c.is_some())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Inflight {
+    until_ns: i64,
+    side: Side,
+    qty: f64,
+}
+
+const MAX_INFLIGHT: usize = 16;
 
 pub struct ExecutionCore {
     cfg: CoreConfig,
@@ -85,19 +190,24 @@ pub struct ExecutionCore {
     tb: TokenBucket,
     seq: SeqGuard,
     reconcile: ReconcileGuard,
+    kalshi_reconcile: ReconcileGuard,
     ratchet: AverageCostRatchet,
     pmus_book: Option<BookTop>,
-    kalshi_up_ask_c: Option<f64>,
-    kalshi_down_ask_c: Option<f64>,
-    cancel_all_sent: bool,
+    pmus_book_ns: i64,
     needs_book_resync: bool,
-    working_bid_c: Option<f64>,
-    working_ask_c: Option<f64>,
+    kalshi: Option<(i64, f64, f64)>,
+    window_end_s: Option<i64>,
+    resting_cancel_pending: bool,
+    working: Option<MakerQuoteIntent>,
     pub reserved_buy_qty: f64,
     pub reserved_sell_qty: f64,
-    active_s6: Option<S6ArbIntent>,
+    inflight: [Option<Inflight>; MAX_INFLIGHT],
+    pair_leg: Option<S6ArbIntent>,
+    pair_cancelled: Option<(i64, S6ArbIntent)>,
     pub internal_pos: f64,
     pub internal_cash_usd: f64,
+    pub kalshi_pos: f64,
+    pub kalshi_cash_usd: f64,
 }
 
 impl ExecutionCore {
@@ -107,273 +217,429 @@ impl ExecutionCore {
             tb: TokenBucket::new(cfg.rate_per_sec, cfg.burst, cfg.cancel_reserve, start_ns),
             seq: SeqGuard::default(),
             reconcile: ReconcileGuard::new(start_ns),
+            kalshi_reconcile: ReconcileGuard::new(start_ns),
             ratchet: AverageCostRatchet::default(),
             pmus_book: None,
-            kalshi_up_ask_c: None,
-            kalshi_down_ask_c: None,
-            cancel_all_sent: false,
+            pmus_book_ns: 0,
             needs_book_resync: false,
-            working_bid_c: None,
-            working_ask_c: None,
+            kalshi: None,
+            window_end_s: None,
+            resting_cancel_pending: false,
+            working: None,
             reserved_buy_qty: 0.0,
             reserved_sell_qty: 0.0,
-            active_s6: None,
+            inflight: [None; MAX_INFLIGHT],
+            pair_leg: None,
+            pair_cancelled: None,
             internal_pos: 0.0,
             internal_cash_usd: 0.0,
+            kalshi_pos: 0.0,
+            kalshi_cash_usd: 0.0,
             cfg,
         }
     }
 
-    #[inline]
-    fn clear_working_reservations(&mut self) {
-        self.working_bid_c = None;
-        self.working_ask_c = None;
-        self.reserved_buy_qty = 0.0;
-        self.reserved_sell_qty = 0.0;
-        self.active_s6 = None;
+    pub fn config(&self) -> &CoreConfig {
+        &self.cfg
     }
 
     pub fn risk_latch(&self) -> RiskLatch {
-        self.reconcile.status()
+        match self.reconcile.status() {
+            RiskLatch::Armed => self.kalshi_reconcile.status(),
+            other => other,
+        }
     }
 
     pub fn ratchet_state(&self) -> AverageCostRatchet {
         self.ratchet
     }
 
-    /// Check the 5-second reconciliation heartbeat without invoking any trading engines.
-    #[inline]
+    pub fn has_resting(&self) -> bool {
+        self.working.is_some() || self.pair_leg.is_some()
+    }
+
+    /// Latch a kill decided outside the core (operator, transport). Permanent.
+    pub fn kill(&mut self, latch: RiskLatch) -> CoreAction {
+        self.reconcile.kill(latch);
+        self.forget_resting(0);
+        CoreAction::EmergencyKill { latch: self.risk_latch() }
+    }
+
+    /// Check the reconciliation heartbeat without invoking any trading engine.
     pub fn check_reconcile_heartbeat(&mut self, now_ns: i64) -> CoreAction {
         let hb = self.reconcile.check_heartbeat(now_ns);
+        let hb = if hb == RiskLatch::Armed && self.cfg.enable_pair { self.kalshi_reconcile.check_heartbeat(now_ns) } else { hb };
         if hb != RiskLatch::Armed {
             let _ = self.tb.allow_cancel(now_ns);
+            self.forget_resting(now_ns);
             CoreAction::EmergencyKill { latch: hb }
         } else {
             CoreAction::None
         }
     }
 
-    #[inline]
-    pub fn on_event(&mut self, ev: MarketEvent) -> CoreAction {
-        if self.reconcile.status() != RiskLatch::Armed {
-            return CoreAction::EmergencyKill { latch: self.reconcile.status() };
+    /// Everything resting is being cancelled: drop the reservations, keep the pair leg for the grace period.
+    fn forget_resting(&mut self, now_ns: i64) {
+        self.working = None;
+        self.reserved_buy_qty = 0.0;
+        self.reserved_sell_qty = 0.0;
+        if let Some(leg) = self.pair_leg.take() {
+            self.pair_cancelled = Some((now_ns, leg));
         }
+    }
 
+    fn cancel_all(&mut self, now_ns: i64, reason: &'static str) -> CoreAction {
+        let _ = self.tb.allow_cancel(now_ns);
+        self.forget_resting(now_ns);
+        self.resting_cancel_pending = true;
+        CoreAction::CancelAll { reason }
+    }
+
+    fn inflight_qty(&mut self, now_ns: i64) -> (f64, f64) {
+        let (mut buy, mut sell) = (0.0, 0.0);
+        for slot in self.inflight.iter_mut() {
+            if let Some(f) = *slot {
+                if f.until_ns <= now_ns {
+                    *slot = None;
+                } else if f.side == Side::BuyUp {
+                    buy += f.qty;
+                } else {
+                    sell += f.qty;
+                }
+            }
+        }
+        (buy, sell)
+    }
+
+    fn track_ioc(&mut self, now_ns: i64, side: Side, qty: f64) {
+        let until_ns = now_ns + self.cfg.ioc_inflight_ns;
+        let slot = self.inflight.iter().position(|s| s.is_none()).unwrap_or(0);
+        self.inflight[slot] = Some(Inflight { until_ns, side, qty });
+    }
+
+    /// Spend the action's tokens; `None` when the rate limit does not allow all of its requests.
+    fn spend(&mut self, now_ns: i64, action: CoreAction) -> Option<CoreAction> {
+        let n = action.requests();
+        let cancels = match action {
+            CoreAction::PlaceMaker { replace: true, .. } | CoreAction::PlaceSweepReload(_) => 1,
+            _ => 0,
+        };
+        if cancels > 0 && !self.tb.allow_cancel(now_ns) {
+            return None;
+        }
+        if self.tb.allow_orders(n - cancels, now_ns) {
+            Some(action)
+        } else {
+            None
+        }
+    }
+
+    fn reconcile_kill(&mut self, ts_ns: i64, status: RiskLatch) -> CoreAction {
+        let _ = self.tb.allow_cancel(ts_ns);
+        self.forget_resting(ts_ns);
+        CoreAction::EmergencyKill { latch: status }
+    }
+
+    pub fn on_event(&mut self, ev: MarketEvent) -> CoreAction {
+        let latch = self.risk_latch();
+        if latch != RiskLatch::Armed {
+            return CoreAction::EmergencyKill { latch };
+        }
         match ev {
-            MarketEvent::ReconcileSnapshot { ts_ns, venue_pos, venue_cash_usd } => {
-                let status = self.reconcile.reconcile(ts_ns, self.internal_pos, venue_pos, self.internal_cash_usd, venue_cash_usd);
+            MarketEvent::ReconcileSnapshot { ts_ns, venue, venue_pos, venue_cash_usd } => {
+                let status = match venue {
+                    Venue::Pmus => self.reconcile.reconcile(ts_ns, self.internal_pos, venue_pos, self.internal_cash_usd, venue_cash_usd),
+                    Venue::Kalshi => {
+                        self.kalshi_reconcile.reconcile(ts_ns, self.kalshi_pos, venue_pos, self.kalshi_cash_usd, venue_cash_usd)
+                    }
+                };
                 if status != RiskLatch::Armed {
-                    let _ = self.tb.allow_cancel(ts_ns);
-                    return CoreAction::EmergencyKill { latch: status };
+                    return self.reconcile_kill(ts_ns, status);
                 }
                 CoreAction::None
             }
-            MarketEvent::Fill { side, price_up_c, qty, fee_usd, .. } => {
-                if qty.is_finite() && qty > 0.0 && price_up_c.is_finite() && fee_usd.is_finite() {
-                    let fee_c = 100.0 * fee_usd.max(0.0) / qty;
-                    match side {
-                        Side::BuyUp => {
-                            self.internal_pos += qty;
-                            self.reserved_buy_qty = (self.reserved_buy_qty - qty).max(0.0);
-                            self.internal_cash_usd -= (price_up_c / 100.0) * qty + fee_usd.max(0.0);
-                        }
-                        Side::SellUp => {
-                            self.internal_pos -= qty;
-                            self.reserved_sell_qty = (self.reserved_sell_qty - qty).max(0.0);
-                            self.internal_cash_usd += (price_up_c / 100.0) * qty - fee_usd.max(0.0);
-                        }
-                    }
-                    self.ratchet.on_fill_with_fee(side, price_up_c, qty, fee_c);
-                    // Immediate S6 Kalshi IOC hedge dispatch upon PM US passive arb fill!
-                    if let Some(s6) = self.active_s6 {
-                        if s6.pmus_maker_side == side {
-                            let hedge_qty = qty.min(s6.qty);
-                            self.active_s6 = None;
-                            return CoreAction::PlaceS6KalshiHedge {
-                                pmus_filled_side: side,
-                                kalshi_hedge_ask_c: s6.kalshi_hedge_ask_c,
-                                qty: hedge_qty,
-                            };
-                        }
-                    }
-                }
-                CoreAction::None
+            MarketEvent::Fill { ts_ns, venue, side, price_up_c, qty, fee_usd } => {
+                self.on_fill(ts_ns, venue, side, price_up_c, qty, fee_usd)
             }
-            MarketEvent::WindowReset => {
+            MarketEvent::WindowReset { end_s } => {
                 self.ratchet.reset();
-                self.cancel_all_sent = false;
-                self.needs_book_resync = false;
-                self.clear_working_reservations();
                 self.pmus_book = None;
+                self.kalshi = None;
+                self.window_end_s = Some(end_s);
+                self.working = None;
+                self.reserved_buy_qty = 0.0;
+                self.reserved_sell_qty = 0.0;
+                self.pair_leg = None;
+                self.pair_cancelled = None;
+                self.inflight = [None; MAX_INFLIGHT];
+                self.resting_cancel_pending = false;
+                CoreAction::None
+            }
+            MarketEvent::PmusFeedReset { ts_ns } => {
+                self.seq.reset();
+                self.pmus_book = None;
+                self.needs_book_resync = true;
+                if self.has_resting() {
+                    return self.cancel_all(ts_ns, "pmus_feed_reconnect");
+                }
                 CoreAction::None
             }
             MarketEvent::PmusBook { ts_ns, seq, book } => match self.seq.observe(seq) {
-                SeqAction::DuplicateOrOld => CoreAction::None,
-                SeqAction::GapCancelAll { .. } => {
-                    let _ = self.tb.allow_cancel(ts_ns);
-                    self.pmus_book = None;
-                    self.needs_book_resync = true;
-                    self.clear_working_reservations();
-                    self.cancel_all_sent = true;
-                    CoreAction::CancelAll { reason: "pmus_ws_sequence_gap" }
+                SeqAction::Duplicate => CoreAction::None,
+                SeqAction::GapCancelAll { .. } | SeqAction::ResetCancelAll { .. } => {
+                    // The book stream skipped or restarted: this snapshot is the new baseline, but
+                    // everything resting was priced off a book we may have missed updates of.
+                    self.pmus_book = Some(book);
+                    self.pmus_book_ns = ts_ns;
+                    self.needs_book_resync = false;
+                    if self.has_resting() || !self.resting_cancel_pending {
+                        return self.cancel_all(ts_ns, "pmus_ws_sequence_break");
+                    }
+                    CoreAction::None
                 }
                 SeqAction::Ok => {
                     self.pmus_book = Some(book);
+                    self.pmus_book_ns = ts_ns;
                     self.needs_book_resync = false;
                     CoreAction::None
                 }
             },
-            MarketEvent::KalshiBook { ts_ns, up_ask_c, down_ask_c, mid_up_c } => {
-                self.kalshi_up_ask_c = Some(up_ask_c);
-                self.kalshi_down_ask_c = Some(down_ask_c);
-                if self.shield.on_lead_tick(ts_ns, mid_up_c) {
-                    let _ = self.tb.allow_cancel(ts_ns);
-                    self.clear_working_reservations();
-                    self.cancel_all_sent = true;
-                    return CoreAction::CancelAll { reason: "kalshi_lead_toxic_jump" };
+            MarketEvent::KalshiBook { ts_ns, close_s, up_ask_c, down_ask_c, mid_up_c } => {
+                self.kalshi = Some((close_s, up_ask_c, down_ask_c));
+                if self.shield.on_lead_tick(ts_ns, mid_up_c) && self.has_resting() {
+                    return self.cancel_all(ts_ns, "kalshi_lead_jump");
                 }
                 CoreAction::None
             }
             MarketEvent::PublicTrade { ts_ns, qty, is_buy_up, is_donor } => {
                 self.shield.on_trade(ts_ns, qty, is_buy_up, is_donor);
-                if self.shield.regime(ts_ns) == FlowRegime::ToxicVeto && !self.cancel_all_sent {
-                    let _ = self.tb.allow_cancel(ts_ns);
-                    self.clear_working_reservations();
-                    self.cancel_all_sent = true;
-                    return CoreAction::CancelAll { reason: "vpin_toxicity_veto" };
+                if self.shield.regime(ts_ns) == FlowRegime::ToxicVeto && self.has_resting() {
+                    return self.cancel_all(ts_ns, "vpin_toxicity_veto");
                 }
                 CoreAction::None
             }
-            MarketEvent::FairTick { ts_ns, spine } => {
-                let hb = self.reconcile.check_heartbeat(ts_ns);
-                if hb != RiskLatch::Armed {
-                    let _ = self.tb.allow_cancel(ts_ns);
-                    return CoreAction::EmergencyKill { latch: hb };
-                }
-                if self.needs_book_resync {
-                    return CoreAction::None;
-                }
-                let Some(book) = self.pmus_book else {
-                    return CoreAction::None;
-                };
-                let regime = self.shield.regime(ts_ns);
-                let out = evaluate_spine(&self.cfg.spine, &spine);
-                let eff_buy_pos = self.internal_pos + self.reserved_buy_qty;
-                let eff_sell_pos = self.internal_pos - self.reserved_sell_qty;
+            MarketEvent::FairTick { ts_ns, spine } => self.on_fair(ts_ns, spine),
+        }
+    }
 
-                // Priority 0: Predatory Stack (Complete-Set Ratchet -> Endgame Lock 3x -> Donor Fade -> Sweep-and-Reload).
-                if self.cfg.enable_predatory {
-                    if let Some(lock) = self.ratchet.eval_lock(&book, self.cfg.ratchet_min_lock_c, ts_ns) {
-                        if self.tb.allow_new_order(ts_ns) {
-                            self.cancel_all_sent = false;
-                            return CoreAction::PlaceRatchetLock(lock);
-                        }
-                    }
-                    // Strictly refuse post-expiry trades (tte_s <= 0.0).
-                    let known_brti_samples = if spine.tte_s.is_finite() && spine.tte_s > 0.0 && spine.tte_s <= 60.0 {
-                        (60.0 - spine.tte_s).clamp(0.0, 60.0) as usize
-                    } else {
-                        0
-                    };
-                    if let Some(endgame) =
-                        eval_endgame_lock(&self.cfg.predatory, out.p_star_up, known_brti_samples, &book, self.internal_pos, ts_ns)
-                    {
-                        if self.tb.allow_new_order(ts_ns) {
-                            self.cancel_all_sent = false;
-                            return CoreAction::PlaceTaker(endgame);
-                        }
-                    }
-                    if let Some(mut fade) = eval_donor_fade(&self.cfg.predatory, regime, out.p_star_up, &book, self.internal_pos, ts_ns) {
-                        if regime == FlowRegime::ToxicVeto {
-                            fade.reload_qty = 0.0;
-                        }
-                        if self.tb.allow_new_order(ts_ns) {
-                            self.cancel_all_sent = false;
-                            return CoreAction::PlaceSweepReload(fade);
-                        }
-                    }
-                    if let Some(mut sr) = eval_sweep_and_reload(&self.cfg.predatory, out.p_star_up, &book, self.internal_pos, ts_ns) {
-                        if regime == FlowRegime::ToxicVeto {
-                            sr.reload_qty = 0.0;
-                        }
-                        if self.tb.allow_new_order(ts_ns) {
-                            self.cancel_all_sent = false;
-                            return CoreAction::PlaceSweepReload(sr);
-                        }
-                    }
+    fn on_fill(&mut self, ts_ns: i64, venue: Venue, side: Side, price_up_c: f64, qty: f64, fee_usd: f64) -> CoreAction {
+        if !(qty.is_finite() && qty > 0.0 && price_up_c.is_finite() && fee_usd.is_finite()) {
+            return CoreAction::None;
+        }
+        let fee = fee_usd.max(0.0);
+        let signed = if side == Side::BuyUp { qty } else { -qty };
+        if venue == Venue::Kalshi {
+            self.kalshi_pos += signed;
+            self.kalshi_cash_usd -= signed * price_up_c / 100.0 + fee;
+            return CoreAction::None;
+        }
+        self.internal_pos += signed;
+        self.internal_cash_usd -= signed * price_up_c / 100.0 + fee;
+        self.ratchet.on_fill_with_fee(side, price_up_c, qty, 100.0 * fee / qty);
+        // Release the reservation this fill consumed (resting quote, then in-flight IOC).
+        match side {
+            Side::BuyUp => self.reserved_buy_qty = (self.reserved_buy_qty - qty).max(0.0),
+            Side::SellUp => self.reserved_sell_qty = (self.reserved_sell_qty - qty).max(0.0),
+        }
+        let mut left = qty;
+        for slot in self.inflight.iter_mut() {
+            if let Some(mut f) = *slot {
+                if f.side == side && left > 0.0 {
+                    let take = f.qty.min(left);
+                    f.qty -= take;
+                    left -= take;
+                    *slot = if f.qty > 1e-9 { Some(f) } else { None };
                 }
-
-                // Priority 1: Engine B (urgent IOC taker snipe when edge beats fee + buffer).
-                if self.cfg.enable_taker_b {
-                    if let Some(intent) = eval_taker_snipe(&self.cfg.taker, out.p_star_up, &book, self.internal_pos, ts_ns) {
-                        if self.tb.allow_new_order(ts_ns) {
-                            self.cancel_all_sent = false;
-                            return CoreAction::PlaceTaker(intent);
-                        }
-                    }
-                }
-
-                // Priority 2: Engine C (S6 inverted cross-venue locked-pair arb).
-                if self.cfg.enable_arb_c && regime != FlowRegime::ToxicVeto && self.active_s6.is_none() {
-                    if let (Some(k_up), Some(k_dn)) = (self.kalshi_up_ask_c, self.kalshi_down_ask_c) {
-                        if let Some(arb) = eval_s6_arb(&book, k_up, k_dn, self.cfg.arb_qty, self.cfg.arb_min_lock_c) {
-                            if self.tb.allow_new_order(ts_ns) {
-                                self.cancel_all_sent = false;
-                                self.active_s6 = Some(arb);
-                                match arb.pmus_maker_side {
-                                    Side::BuyUp => self.reserved_buy_qty += arb.qty,
-                                    Side::SellUp => self.reserved_sell_qty += arb.qty,
-                                }
-                                return CoreAction::PlaceS6Arb(arb);
-                            }
-                        }
-                    }
-                }
-
-                // Priority 3: Engine A (selective >= 2c passive maker + Liquidity Rewards) with exposure reservation.
-                if self.cfg.enable_maker_a {
-                    if regime == FlowRegime::ToxicVeto {
-                        if !self.cancel_all_sent {
-                            let _ = self.tb.allow_cancel(ts_ns);
-                            self.clear_working_reservations();
-                            self.cancel_all_sent = true;
-                            return CoreAction::CancelAll { reason: "maker_toxic_regime" };
-                        }
-                        return CoreAction::None;
-                    }
-                    if let Some(mut quote) = eval_maker_quote(&self.cfg.maker, out.p_star_up, &book, self.internal_pos, regime) {
-                        let rem_buy = (self.cfg.maker.max_inventory - eff_buy_pos).max(0.0);
-                        let rem_sell = (self.cfg.maker.max_inventory + eff_sell_pos).max(0.0);
-                        if quote.bid_c == self.working_bid_c || rem_buy < 1.0 {
-                            quote.bid_c = None;
-                            quote.bid_size = 0.0;
-                        } else if quote.bid_c.is_some() {
-                            quote.bid_size = quote.bid_size.min(rem_buy);
-                        }
-                        if quote.ask_c == self.working_ask_c || rem_sell < 1.0 {
-                            quote.ask_c = None;
-                            quote.ask_size = 0.0;
-                        } else if quote.ask_c.is_some() {
-                            quote.ask_size = quote.ask_size.min(rem_sell);
-                        }
-                        if (quote.bid_c.is_some() || quote.ask_c.is_some()) && self.tb.allow_new_order(ts_ns) {
-                            self.cancel_all_sent = false;
-                            if let Some(b) = quote.bid_c {
-                                self.working_bid_c = Some(b);
-                                self.reserved_buy_qty += quote.bid_size;
-                            }
-                            if let Some(a) = quote.ask_c {
-                                self.working_ask_c = Some(a);
-                                self.reserved_sell_qty += quote.ask_size;
-                            }
-                            return CoreAction::PlaceMaker(quote);
-                        }
-                    }
-                }
-
-                CoreAction::None
             }
         }
+        // A pair leg that filled (also one cancelled less than the grace period ago) must be completed.
+        let leg = match (self.pair_leg, self.pair_cancelled) {
+            (Some(l), _) if l.pmus_maker_side == side => {
+                self.pair_leg = None;
+                Some(l)
+            }
+            (_, Some((at, l))) if l.pmus_maker_side == side && ts_ns - at <= self.cfg.pair_cancel_grace_ns => {
+                self.pair_cancelled = None;
+                Some(l)
+            }
+            _ => None,
+        };
+        match leg {
+            Some(l) => self.complete_pair(ts_ns, l, price_up_c, qty.min(l.qty)),
+            None => CoreAction::None,
+        }
+    }
+
+    /// Price the hedge from the Kalshi book NOW, not from the book seen when the leg was posted.
+    fn complete_pair(&mut self, ts_ns: i64, leg: S6ArbIntent, fill_px_c: f64, qty: f64) -> CoreAction {
+        let hedge_ask = self.kalshi.and_then(|(close_s, up, dn)| {
+            if Some(close_s) != self.window_end_s {
+                return None;
+            }
+            Some(if leg.pmus_maker_side == Side::BuyUp { dn } else { up })
+        });
+        // Cost of the completed pair per contract: PM US leg + Kalshi opposite leg + Kalshi taker fee.
+        let pmus_cost = if leg.pmus_maker_side == Side::BuyUp { fill_px_c } else { 100.0 - fill_px_c };
+        if let Some(ask) = hedge_ask.filter(|a| a.is_finite() && (1.0..=99.0).contains(a)) {
+            let fee_c = 100.0 * kalshi_taker_fee_usd(ask / 100.0, qty) / qty;
+            if pmus_cost + ask + fee_c <= 100.0 + self.cfg.pair_max_hedge_loss_c {
+                let _ = self.tb.allow_cancel(ts_ns); // a hedge must never be starved by the order budget
+                return CoreAction::PlacePairHedge { pmus_filled_side: leg.pmus_maker_side, limit_c: ask, qty };
+            }
+        }
+        // No matching Kalshi book, or completing would lose too much: close the PM US leg at the touch.
+        let flatten = match (self.pmus_book, leg.pmus_maker_side) {
+            (Some(b), Side::BuyUp) if b.best_bid_c > 0.0 => {
+                Some(TakerOrderIntent { side: Side::SellUp, limit_c: b.best_bid_c, qty, net_edge_c: b.best_bid_c - fill_px_c })
+            }
+            (Some(b), Side::SellUp) if b.best_ask_c < 100.0 => {
+                Some(TakerOrderIntent { side: Side::BuyUp, limit_c: b.best_ask_c, qty, net_edge_c: fill_px_c - b.best_ask_c })
+            }
+            _ => None,
+        };
+        match flatten {
+            Some(f) => {
+                let _ = self.tb.allow_cancel(ts_ns);
+                self.track_ioc(ts_ns, f.side, f.qty);
+                CoreAction::FlattenPmus(f)
+            }
+            // Neither leg can be closed (no PM US book): stop, the operator must act.
+            None => self.kill(RiskLatch::KilledPositionDrift),
+        }
+    }
+
+    fn on_fair(&mut self, ts_ns: i64, spine: SpineInput) -> CoreAction {
+        let hb = self.check_reconcile_heartbeat(ts_ns);
+        if hb != CoreAction::None {
+            return hb;
+        }
+        let Some(book) = self.pmus_book else {
+            return CoreAction::None;
+        };
+        if self.needs_book_resync || ts_ns - self.pmus_book_ns > self.cfg.max_book_age_ns {
+            if self.has_resting() {
+                return self.cancel_all(ts_ns, "stale_pmus_book");
+            }
+            return CoreAction::None;
+        }
+        let regime = self.shield.regime(ts_ns);
+        let out = evaluate_spine(&self.cfg.spine, &spine);
+        let (ioc_buy, ioc_sell) = self.inflight_qty(ts_ns);
+        // Effective position: what we hold plus everything that could still fill.
+        let eff_long = self.internal_pos + self.reserved_buy_qty + ioc_buy;
+        let eff_short = self.internal_pos - self.reserved_sell_qty - ioc_sell;
+        let worst_pos = if eff_long.abs() >= eff_short.abs() { eff_long } else { eff_short };
+
+        if self.cfg.enable_tactics {
+            if let Some(lock) = self.ratchet.eval_lock(&book, self.cfg.ratchet_min_lock_c, ts_ns) {
+                if let Some(a) = self.spend(ts_ns, CoreAction::PlaceRatchetLock(lock)) {
+                    self.track_ioc(ts_ns, lock.side, lock.qty);
+                    return a;
+                }
+            }
+            let known = if spine.tte_s.is_finite() && spine.tte_s > 0.0 && spine.tte_s <= 60.0 {
+                (60.0 - spine.tte_s).clamp(0.0, 60.0) as usize
+            } else {
+                0
+            };
+            if let Some(eg) = eval_endgame_lock(&self.cfg.tactics, out.p_star_up, known, out.quarantined_meta, &book, worst_pos, ts_ns) {
+                if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(eg)) {
+                    self.track_ioc(ts_ns, eg.side, eg.qty);
+                    return a;
+                }
+            }
+            if let Some(mut sr) = eval_sweep_and_reload(&self.cfg.tactics, out.p_star_up, &book, worst_pos, ts_ns) {
+                if regime == FlowRegime::ToxicVeto {
+                    sr.reload_qty = 0.0;
+                }
+                if let Some(a) = self.spend(ts_ns, CoreAction::PlaceSweepReload(sr)) {
+                    // The sweep cancels everything resting first, then reloads one side.
+                    self.forget_resting(ts_ns);
+                    self.track_ioc(ts_ns, sr.sweep.side, sr.sweep.qty);
+                    if sr.reload_qty >= 1.0 {
+                        match sr.reload_side {
+                            Side::BuyUp => self.reserved_buy_qty += sr.reload_qty,
+                            Side::SellUp => self.reserved_sell_qty += sr.reload_qty,
+                        }
+                    }
+                    return a;
+                }
+            }
+        }
+
+        if self.cfg.enable_taker {
+            if let Some(intent) = eval_taker_snipe(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns) {
+                if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(intent)) {
+                    self.track_ioc(ts_ns, intent.side, intent.qty);
+                    return a;
+                }
+            }
+        }
+
+        if self.cfg.enable_pair && regime != FlowRegime::ToxicVeto && self.pair_leg.is_none() {
+            if let (Some((close_s, k_up, k_dn)), Some(end_s)) = (self.kalshi, self.window_end_s) {
+                // Only the Kalshi market that closes at this PM US window's end can complete a pair (H3).
+                if close_s == end_s {
+                    let room = (self.cfg.maker.max_inventory - eff_long.abs().max(eff_short.abs())).max(0.0);
+                    let qty = self.cfg.pair_qty.min(room);
+                    if let Some(arb) = eval_s6_arb(&book, k_up, k_dn, qty, self.cfg.pair_min_lock_c) {
+                        if let Some(a) = self.spend(ts_ns, CoreAction::PlacePairLeg(arb)) {
+                            self.pair_leg = Some(arb);
+                            match arb.pmus_maker_side {
+                                Side::BuyUp => self.reserved_buy_qty += arb.qty,
+                                Side::SellUp => self.reserved_sell_qty += arb.qty,
+                            }
+                            return a;
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.cfg.enable_maker {
+            if regime == FlowRegime::ToxicVeto {
+                return if self.working.is_some() { self.cancel_all(ts_ns, "maker_toxic_regime") } else { CoreAction::None };
+            }
+            // Size the quote against filled inventory only; the old quote is cancelled in the same action.
+            if let Some(mut quote) = eval_maker_quote(&self.cfg.maker, out.p_star_up, &book, self.internal_pos, regime) {
+                let pair_buy = self.pair_leg.filter(|l| l.pmus_maker_side == Side::BuyUp).map_or(0.0, |l| l.qty);
+                let pair_sell = self.pair_leg.filter(|l| l.pmus_maker_side == Side::SellUp).map_or(0.0, |l| l.qty);
+                let room_buy = (self.cfg.maker.max_inventory - (self.internal_pos + ioc_buy + pair_buy)).max(0.0);
+                let room_sell = (self.cfg.maker.max_inventory + (self.internal_pos - ioc_sell - pair_sell)).max(0.0);
+                if quote.bid_c.is_some() {
+                    quote.bid_size = quote.bid_size.min(room_buy);
+                    if quote.bid_size < 1.0 {
+                        quote.bid_c = None;
+                        quote.bid_size = 0.0;
+                    }
+                }
+                if quote.ask_c.is_some() {
+                    quote.ask_size = quote.ask_size.min(room_sell);
+                    if quote.ask_size < 1.0 {
+                        quote.ask_c = None;
+                        quote.ask_size = 0.0;
+                    }
+                }
+                let same = self.working.is_some_and(|w| w.bid_c == quote.bid_c && w.ask_c == quote.ask_c);
+                if same || (quote.bid_c.is_none() && quote.ask_c.is_none() && self.working.is_none()) {
+                    return CoreAction::None;
+                }
+                let replace = self.working.is_some() || self.pair_leg.is_some();
+                if let Some(a) = self.spend(ts_ns, CoreAction::PlaceMaker { quote, replace }) {
+                    if replace {
+                        self.forget_resting(ts_ns);
+                    }
+                    self.working = Some(quote);
+                    self.reserved_buy_qty += quote.bid_size;
+                    self.reserved_sell_qty += quote.ask_size;
+                    self.resting_cancel_pending = false;
+                    return a;
+                }
+            } else if self.working.is_some() {
+                return self.cancel_all(ts_ns, "maker_no_edge");
+            }
+        }
+        CoreAction::None
     }
 }
 
@@ -382,154 +648,233 @@ mod tests {
     use super::*;
     use crate::fair_spine::REBATE_CUTOFF_NS;
 
-    #[test]
-    fn chaos_outage_drill_cancels_on_seq_gap_and_kills_on_drift() {
-        let t0 = REBATE_CUTOFF_NS - 10_000_000_000;
-        let mut core = ExecutionCore::new(CoreConfig::default(), t0);
-        let book = BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 100.0, ask_size: 100.0 };
+    const T0: i64 = REBATE_CUTOFF_NS - 3_600 * NS;
 
-        // Normal book sequence 1 -> 2.
-        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 100, seq: 1, book }), CoreAction::None);
-        // Dropped frame 2 -> seq 3 triggers instant CancelAll!
-        assert_eq!(
-            core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 200, seq: 3, book }),
-            CoreAction::CancelAll { reason: "pmus_ws_sequence_gap" }
-        );
+    fn spine(fair: f64, tte_s: f64, basis_c: f64) -> SpineInput {
+        SpineInput {
+            brti_fair_up: fair,
+            delta_meta_logit: 0.0,
+            delta_kalshi_logit: 0.0,
+            delta_perp_logit: 0.0,
+            tte_s,
+            oracle_basis_abs_c: basis_c,
+        }
+    }
 
-        // Kalshi lead jump >= 1.25c triggers instant CancelAll!
-        assert_eq!(
-            core.on_event(MarketEvent::KalshiBook { ts_ns: t0 + 300, up_ask_c: 51.0, down_ask_c: 51.0, mid_up_c: 50.0 }),
-            CoreAction::None
-        );
-        assert_eq!(
-            core.on_event(MarketEvent::KalshiBook { ts_ns: t0 + 350, up_ask_c: 53.0, down_ask_c: 49.0, mid_up_c: 52.0 }),
-            CoreAction::CancelAll { reason: "kalshi_lead_toxic_jump" }
-        );
+    fn book(bid: f64, ask: f64) -> BookTop {
+        BookTop { best_bid_c: bid, best_ask_c: ask, bid_size: 500.0, ask_size: 500.0 }
+    }
 
-        // Venue position drift of 2 contracts triggers permanent EmergencyKill latch!
-        assert_eq!(
-            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: t0 + 1_000_000_000, venue_pos: 2.0, venue_cash_usd: 0.0 }),
-            CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }
-        );
-        // Any subsequent fair tick stays permanently killed.
-        assert_eq!(
-            core.on_event(MarketEvent::FairTick {
-                ts_ns: t0 + 2_000_000_000,
-                spine: SpineInput {
-                    brti_fair_up: 0.55,
-                    delta_meta_logit: 0.0,
-                    delta_kalshi_logit: 0.0,
-                    delta_perp_logit: 0.0,
-                    tte_s: 120.0,
-                    oracle_basis_abs_c: 0.0,
-                },
-            }),
-            CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }
-        );
+    fn all_on() -> CoreConfig {
+        CoreConfig { enable_tactics: true, enable_taker: true, enable_maker: true, enable_pair: true, ..CoreConfig::default() }
     }
 
     #[test]
-    fn predatory_pipeline_wired_end_to_end_in_execution_core() {
-        let t0 = REBATE_CUTOFF_NS - 10_000_000_000;
-        let mut core = ExecutionCore::new(CoreConfig::default(), t0);
-        let book = BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 200.0, ask_size: 200.0 };
-        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 10, seq: 1, book }), CoreAction::None);
+    fn engines_are_off_by_default() {
+        let d = CoreConfig::default();
+        assert!(!d.enable_tactics && !d.enable_taker && !d.enable_maker && !d.enable_pair);
+        let mut core = ExecutionCore::new(d, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        assert_eq!(core.on_event(MarketEvent::FairTick { ts_ns: T0 + 2, spine: spine(0.70, 200.0, 0.0) }), CoreAction::None);
+    }
 
-        // Duplicate/old sequence frame must NOT overwrite pmus_book.
-        let stale_book = BookTop { best_bid_c: 10.0, best_ask_c: 90.0, bid_size: 1.0, ask_size: 1.0 };
-        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 20, seq: 1, book: stale_book }), CoreAction::None);
+    #[test]
+    fn p1_funded_account_reconciles_against_its_first_balance() {
+        let mut core = ExecutionCore::new(CoreConfig::default(), T0);
+        let ok = |c: &mut ExecutionCore, t, cash| {
+            c.on_event(MarketEvent::ReconcileSnapshot { ts_ns: t, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: cash })
+        };
+        assert_eq!(ok(&mut core, T0 + NS, 1250.50), CoreAction::None);
+        assert_eq!(ok(&mut core, T0 + 2 * NS, 1250.40), CoreAction::None);
+        assert_eq!(ok(&mut core, T0 + 3 * NS, 1240.0), CoreAction::EmergencyKill { latch: RiskLatch::KilledCashDrift });
+    }
 
-        // 1. Bullish dislocation -> Sweep-and-Reload fires.
-        let act = core.on_event(MarketEvent::FairTick {
-            ts_ns: t0 + 30,
-            spine: SpineInput {
-                brti_fair_up: 0.56,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s: 120.0,
-                oracle_basis_abs_c: 0.0,
-            },
-        });
-        assert!(matches!(act, CoreAction::PlaceSweepReload(_)));
-
-        // 2. Record fill at 48c -> when bid moves to 56c, AverageCostRatchet fires PlaceRatchetLock.
-        core.on_event(MarketEvent::Fill { ts_ns: t0 + 40, side: Side::BuyUp, price_up_c: 48.0, qty: 25.0, fee_usd: 0.13 });
-        assert_eq!(core.internal_pos, 25.0);
-        let book_up = BookTop { best_bid_c: 56.0, best_ask_c: 58.0, bid_size: 200.0, ask_size: 200.0 };
-        core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 50, seq: 2, book: book_up });
-        let lock = core.on_event(MarketEvent::FairTick {
-            ts_ns: t0 + 60,
-            spine: SpineInput {
-                brti_fair_up: 0.57,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s: 110.0,
-                oracle_basis_abs_c: 0.0,
-            },
-        });
-        assert!(matches!(lock, CoreAction::PlaceRatchetLock(_)));
-
-        // 3. WindowReset clears ratchet & stale book; fresh book + final-25s BRTI endgame fires 3x taker lock.
-        core.on_event(MarketEvent::WindowReset);
-        assert_eq!(core.ratchet_state().net_up_qty, 0.0);
-        core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 65, seq: 3, book: book_up });
-        let end_act = core.on_event(MarketEvent::FairTick {
-            ts_ns: t0 + 70,
-            spine: SpineInput {
-                brti_fair_up: 0.80,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s: 25.0,
-                oracle_basis_abs_c: 0.0,
-            },
-        });
-        match end_act {
-            CoreAction::PlaceTaker(t) => assert_eq!(t.qty, 75.0),
-            other => panic!("expected 3x endgame PlaceTaker, got {other:?}"),
+    #[test]
+    fn p2_sequence_restart_cancels_and_uses_the_new_book() {
+        let mut cfg = CoreConfig { enable_maker: true, ..CoreConfig::default() };
+        cfg.maker.min_edge_c = 1.0;
+        let mut core = ExecutionCore::new(cfg, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1000, book: book(48.0, 52.0) });
+        assert!(matches!(
+            core.on_event(MarketEvent::FairTick { ts_ns: T0 + 2, spine: spine(0.50, 200.0, 0.0) }),
+            CoreAction::PlaceMaker { .. }
+        ));
+        let act = core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 3, seq: 1, book: book(68.0, 72.0) });
+        assert_eq!(act, CoreAction::CancelAll { reason: "pmus_ws_sequence_break" });
+        match core.on_event(MarketEvent::FairTick { ts_ns: T0 + 4, spine: spine(0.70, 200.0, 0.0) }) {
+            CoreAction::PlaceMaker { quote, .. } => assert!(quote.bid_c.unwrap() > 60.0, "priced off the new 68/72 book"),
+            other => panic!("expected a fresh quote, got {other:?}"),
         }
+    }
 
-        // 4. Post-expiry tte_s = -1.0 must NEVER fire endgame taker!
-        let post_exp = core.on_event(MarketEvent::FairTick {
-            ts_ns: t0 + 80,
-            spine: SpineInput {
-                brti_fair_up: 0.80,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s: -1.0,
-                oracle_basis_abs_c: 0.0,
-            },
+    #[test]
+    fn p4_inflight_iocs_count_against_the_position_cap() {
+        let mut core = ExecutionCore::new(CoreConfig { enable_taker: true, ..CoreConfig::default() }, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        let mut qty = 0.0;
+        for i in 0..2000i64 {
+            let ts = T0 + 2 + i * 1_000_000; // 1 kHz for 2 s, no fills come back
+            if i % 400 == 0 {
+                core.on_event(MarketEvent::PmusBook { ts_ns: ts, seq: 2 + i as u64 / 400, book: book(48.0, 50.0) });
+            }
+            if let CoreAction::PlaceTaker(t) = core.on_event(MarketEvent::FairTick { ts_ns: ts, spine: spine(0.56, 200.0, 0.0) }) {
+                qty += t.qty;
+            }
+        }
+        assert!(qty <= core.config().taker.max_inventory, "sent {qty} against a cap of {}", core.config().taker.max_inventory);
+    }
+
+    #[test]
+    fn p5_stale_book_sends_nothing_new_and_cancels_resting() {
+        let mut core = ExecutionCore::new(CoreConfig { enable_maker: true, ..CoreConfig::default() }, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0, seq: 1, book: book(48.0, 52.0) });
+        assert!(matches!(
+            core.on_event(MarketEvent::FairTick { ts_ns: T0 + 1, spine: spine(0.50, 200.0, 0.0) }),
+            CoreAction::PlaceMaker { .. }
+        ));
+        core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 2 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 0.0 });
+        let act = core.on_event(MarketEvent::FairTick { ts_ns: T0 + 3 * NS, spine: spine(0.50, 200.0, 0.0) });
+        assert_eq!(act, CoreAction::CancelAll { reason: "stale_pmus_book" });
+        assert_eq!(core.on_event(MarketEvent::FairTick { ts_ns: T0 + 3 * NS + 1, spine: spine(0.50, 200.0, 0.0) }), CoreAction::None);
+    }
+
+    #[test]
+    fn p7_each_request_costs_a_token() {
+        let q =
+            MakerQuoteIntent { bid_c: Some(48.0), ask_c: Some(52.0), bid_size: 1.0, ask_size: 1.0, lr_score_bid: 0.0, lr_score_ask: 0.0 };
+        assert_eq!(CoreAction::PlaceMaker { quote: q, replace: true }.requests(), 3);
+    }
+
+    #[test]
+    fn p10_endgame_waits_out_the_oracle_quarantine() {
+        let mut core = ExecutionCore::new(CoreConfig { enable_tactics: true, ..CoreConfig::default() }, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        let act = core.on_event(MarketEvent::FairTick { ts_ns: T0 + 2, spine: spine(0.80, 25.0, 5.0) });
+        assert!(!matches!(act, CoreAction::PlaceTaker(t) if t.qty == 75.0), "endgame fired under quarantine: {act:?}");
+    }
+
+    #[test]
+    fn p12_a_changed_quote_replaces_the_old_one() {
+        let mut core = ExecutionCore::new(CoreConfig { enable_maker: true, ..CoreConfig::default() }, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(30.0, 70.0) });
+        let mut replaced = 0;
+        for i in 0..20i64 {
+            let ts = T0 + 2 + i * 50_000_000;
+            if let CoreAction::PlaceMaker { replace, .. } =
+                core.on_event(MarketEvent::FairTick { ts_ns: ts, spine: spine(0.60 - 0.01 * i as f64, 200.0, 0.0) })
+            {
+                replaced += usize::from(replace);
+            }
+            assert!(core.reserved_buy_qty <= core.config().maker.quote_size + 1e-9, "only one bid may rest at a time");
+        }
+        assert!(replaced > 5);
+    }
+
+    fn pair_core() -> ExecutionCore {
+        let mut core = ExecutionCore::new(CoreConfig { enable_pair: true, ..CoreConfig::default() }, T0);
+        core.on_event(MarketEvent::WindowReset { end_s: 1_800_000_000 });
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 10, seq: 1, book: book(44.0, 46.0) });
+        core
+    }
+
+    #[test]
+    fn h3_pair_needs_the_kalshi_market_closing_with_the_window() {
+        let mut core = pair_core();
+        core.on_event(MarketEvent::KalshiBook {
+            ts_ns: T0 + 20,
+            close_s: 1_800_000_000 - 600,
+            up_ask_c: 55.0,
+            down_ask_c: 50.0,
+            mid_up_c: 52.0,
         });
-        assert!(!matches!(post_exp, CoreAction::PlaceTaker(t) if t.qty == 75.0));
+        assert_eq!(core.on_event(MarketEvent::FairTick { ts_ns: T0 + 30, spine: spine(0.50, 120.0, 0.0) }), CoreAction::None);
+        core.on_event(MarketEvent::KalshiBook { ts_ns: T0 + 40, close_s: 1_800_000_000, up_ask_c: 55.0, down_ask_c: 50.0, mid_up_c: 52.0 });
+        assert!(matches!(
+            core.on_event(MarketEvent::FairTick { ts_ns: T0 + 50, spine: spine(0.50, 120.0, 0.0) }),
+            CoreAction::PlacePairLeg(_)
+        ));
+    }
 
-        // 5. S6 PM US fill immediately dispatches PlaceS6KalshiHedge!
-        let mut s6_core = ExecutionCore::new(
-            CoreConfig { enable_predatory: false, enable_taker_b: false, enable_maker_a: false, ..CoreConfig::default() },
-            t0,
+    #[test]
+    fn p14_hedge_is_priced_at_fill_time_and_flattens_when_too_dear() {
+        let mut core = pair_core();
+        core.on_event(MarketEvent::KalshiBook { ts_ns: T0 + 20, close_s: 1_800_000_000, up_ask_c: 55.0, down_ask_c: 50.0, mid_up_c: 52.0 });
+        assert!(matches!(
+            core.on_event(MarketEvent::FairTick { ts_ns: T0 + 30, spine: spine(0.50, 120.0, 0.0) }),
+            CoreAction::PlacePairLeg(_)
+        ));
+        for (i, dn) in (51..=62).enumerate() {
+            core.on_event(MarketEvent::KalshiBook {
+                ts_ns: T0 + 40 + i as i64,
+                close_s: 1_800_000_000,
+                up_ask_c: 105.0 - dn as f64,
+                down_ask_c: dn as f64,
+                mid_up_c: 51.0 - i as f64,
+            });
+        }
+        let act = core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 100,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 44.0,
+            qty: 25.0,
+            fee_usd: 0.0,
+        });
+        assert!(matches!(act, CoreAction::FlattenPmus(f) if f.side == Side::SellUp), "44 + 62 > 100 + 2: flatten, got {act:?}");
+    }
+
+    #[test]
+    fn p14_cheap_hedge_uses_the_current_ask() {
+        let mut core = pair_core();
+        core.on_event(MarketEvent::KalshiBook { ts_ns: T0 + 20, close_s: 1_800_000_000, up_ask_c: 55.0, down_ask_c: 50.0, mid_up_c: 52.0 });
+        core.on_event(MarketEvent::FairTick { ts_ns: T0 + 30, spine: spine(0.50, 120.0, 0.0) });
+        core.on_event(MarketEvent::KalshiBook { ts_ns: T0 + 40, close_s: 1_800_000_000, up_ask_c: 54.0, down_ask_c: 51.0, mid_up_c: 51.5 });
+        let act = core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 50,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 44.0,
+            qty: 25.0,
+            fee_usd: 0.0,
+        });
+        assert_eq!(act, CoreAction::PlacePairHedge { pmus_filled_side: Side::BuyUp, limit_c: 51.0, qty: 25.0 });
+    }
+
+    #[test]
+    fn p15_fill_after_cancel_is_still_completed() {
+        let mut core = pair_core();
+        core.on_event(MarketEvent::KalshiBook { ts_ns: T0 + 20, close_s: 1_800_000_000, up_ask_c: 55.0, down_ask_c: 50.0, mid_up_c: 52.0 });
+        core.on_event(MarketEvent::FairTick { ts_ns: T0 + 30, spine: spine(0.50, 120.0, 0.0) });
+        let cancel = core.on_event(MarketEvent::KalshiBook {
+            ts_ns: T0 + 40,
+            close_s: 1_800_000_000,
+            up_ask_c: 51.0,
+            down_ask_c: 49.0,
+            mid_up_c: 48.0,
+        });
+        assert!(matches!(cancel, CoreAction::CancelAll { .. }));
+        let act = core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 41,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 44.0,
+            qty: 25.0,
+            fee_usd: 0.0,
+        });
+        assert!(matches!(act, CoreAction::PlacePairHedge { .. } | CoreAction::FlattenPmus(_)), "late fill left naked: {act:?}");
+    }
+
+    #[test]
+    fn drift_kill_is_permanent() {
+        let mut core = ExecutionCore::new(all_on(), T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + NS, venue: Venue::Pmus, venue_pos: 2.0, venue_cash_usd: 0.0 }),
+            CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }
         );
-        s6_core.on_event(MarketEvent::PmusBook {
-            ts_ns: t0 + 10,
-            seq: 1,
-            book: BookTop { best_bid_c: 44.0, best_ask_c: 46.0, bid_size: 100.0, ask_size: 100.0 },
-        });
-        s6_core.on_event(MarketEvent::KalshiBook { ts_ns: t0 + 20, up_ask_c: 55.0, down_ask_c: 50.0, mid_up_c: 52.0 });
-        let arb_act = s6_core.on_event(MarketEvent::FairTick {
-            ts_ns: t0 + 30,
-            spine: SpineInput {
-                brti_fair_up: 0.50,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s: 120.0,
-                oracle_basis_abs_c: 0.0,
-            },
-        });
-        assert!(matches!(arb_act, CoreAction::PlaceS6Arb(_)));
-        let hedge_act =
-            s6_core.on_event(MarketEvent::Fill { ts_ns: t0 + 40, side: Side::BuyUp, price_up_c: 44.0, qty: 25.0, fee_usd: 0.0 });
-        assert!(matches!(hedge_act, CoreAction::PlaceS6KalshiHedge { qty, .. } if qty == 25.0));
+        assert_eq!(
+            core.on_event(MarketEvent::FairTick { ts_ns: T0 + 2 * NS, spine: spine(0.55, 120.0, 0.0) }),
+            CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }
+        );
     }
 }

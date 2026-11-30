@@ -1,34 +1,29 @@
-//! Live Venue Auth Signers & WebSocket Frame Decoders (reusing `doppel-tape`).
+//! WebSocket book-frame decoders (PM US `marketData`, Kalshi `orderbook_snapshot`) and, behind the
+//! `live` feature only, Kalshi request signing.
 //!
-//! - Kalshi HTTP signing: Ed25519 / RSA-PSS via `doppel_tape::kalshi::Credential` for `GET`/`POST`/`DELETE`.
-//! - PM US HTTP signing: Unix-socket host signer via `doppel_tape::pmus::fetch_signed_headers`
-//!   (private keys never enter `doppel-core-exec` process memory).
-//! - Live WS frame decoders: converts raw PM US & Kalshi L2 book JSON into `MarketEvent`.
+//! There is deliberately no PM US REST signer: the host signer (`pmus-riskd-market-signer`) signs only
+//! the market-data WebSocket handshake (`sign-market-ws`), and the retail trading key must never be used
+//! (audit H2). PM US order requests therefore cannot be authenticated by this crate; live mode refuses.
 
-use std::time::Duration;
-
-use doppel_tape::clock::wall_ns;
-use doppel_tape::kalshi::Credential as KalshiCredential;
-use doppel_tape::pmus::fetch_signed_headers as fetch_pmus_signer_headers;
 use serde_json::Value;
 
 use crate::engines::BookTop;
 use crate::runner::MarketEvent;
 
-/// Generate signed Kalshi REST headers for any HTTP method (`GET`, `POST`, `DELETE`).
-pub fn sign_kalshi_http_headers(cred: &KalshiCredential, method: &str, path: &str) -> Vec<(String, String)> {
-    let ts_ms = (wall_ns() / 1_000_000).to_string();
-    let sig = cred.key.sign(&ts_ms, method, path);
-    vec![
-        ("KALSHI-ACCESS-KEY".into(), cred.key_id.clone()),
-        ("KALSHI-ACCESS-TIMESTAMP".into(), ts_ms),
-        ("KALSHI-ACCESS-SIGNATURE".into(), sig),
-    ]
-}
+#[cfg(feature = "live")]
+pub mod signing {
+    use doppel_tape::kalshi::Credential as KalshiCredential;
 
-/// Request fresh signed `X-PM-*` headers from the host PM US Unix-socket signer.
-pub async fn fetch_pmus_http_headers(signer_sock: &str, timeout: Duration) -> Result<Vec<(String, String)>, String> {
-    fetch_pmus_signer_headers(signer_sock, timeout).await
+    /// Signed Kalshi REST headers. The signature covers timestamp + method + path.
+    pub fn sign_kalshi_http_headers(cred: &KalshiCredential, method: &str, path: &str, now_ms: i64) -> Vec<(String, String)> {
+        let ts_ms = now_ms.to_string();
+        let sig = cred.key.sign(&ts_ms, method, path);
+        vec![
+            ("KALSHI-ACCESS-KEY".into(), cred.key_id.clone()),
+            ("KALSHI-ACCESS-TIMESTAMP".into(), ts_ms),
+            ("KALSHI-ACCESS-SIGNATURE".into(), sig),
+        ]
+    }
 }
 
 fn json_f64(v: &Value) -> Option<f64> {
@@ -85,7 +80,7 @@ pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<Mar
 /// Decode a Kalshi `orderbook_snapshot` WebSocket frame into `MarketEvent::KalshiBook`.
 /// Supports both modern fixed-point dollar arrays (`yes_dollars_fp`/`no_dollars_fp`, `yes_dollars`/`no_dollars`)
 /// and legacy cent arrays (`yes`/`no`). Filters out zero-quantity deleted levels.
-pub fn decode_kalshi_book_frame(ts_ns: i64, frame: &Value) -> Option<MarketEvent> {
+pub fn decode_kalshi_book_frame(ts_ns: i64, close_s: i64, frame: &Value) -> Option<MarketEvent> {
     let msg = frame.get("msg").or_else(|| frame.get("orderbook_fp")).unwrap_or(frame);
     let (yes_bids, is_dollars) = if let Some(a) = msg.get("yes_dollars_fp").or_else(|| msg.get("yes_dollars")).and_then(|v| v.as_array()) {
         (a, true)
@@ -119,7 +114,7 @@ pub fn decode_kalshi_book_frame(ts_ns: i64, frame: &Value) -> Option<MarketEvent
     let up_ask_c = (100.0 - best_no_bid).clamp(1.0, 99.0);
     let down_ask_c = (100.0 - best_yes_bid).clamp(1.0, 99.0);
     let mid_up_c = 0.5 * (best_yes_bid + up_ask_c);
-    Some(MarketEvent::KalshiBook { ts_ns, up_ask_c, down_ask_c, mid_up_c })
+    Some(MarketEvent::KalshiBook { ts_ns, close_s, up_ask_c, down_ask_c, mid_up_c })
 }
 
 #[cfg(test)]
@@ -152,9 +147,10 @@ mod tests {
                 "no": [[48, 40], [50, 60]]
             }
         });
-        let kev = decode_kalshi_book_frame(2_000, &kalshi_frame).expect("kalshi decode ok");
+        let kev = decode_kalshi_book_frame(2_000, 900, &kalshi_frame).expect("kalshi decode ok");
         match kev {
-            MarketEvent::KalshiBook { up_ask_c, down_ask_c, mid_up_c, .. } => {
+            MarketEvent::KalshiBook { up_ask_c, down_ask_c, mid_up_c, close_s, .. } => {
+                assert_eq!(close_s, 900);
                 assert!((up_ask_c - 50.0).abs() < 1e-9);
                 assert!((down_ask_c - 51.0).abs() < 1e-9);
                 assert!((mid_up_c - 49.5).abs() < 1e-9);

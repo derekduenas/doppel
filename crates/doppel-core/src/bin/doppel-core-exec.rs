@@ -1,10 +1,21 @@
-//! Runnable DOPPEL v4 Async Execution Plane binary (`doppel-core-exec`).
+//! `doppel-core-exec`: runs one execution core for one PM US window.
 //!
-//! Supports:
-//! - `--self-test` : runs full end-to-end order-submit, malformed-reconcile rejection,
-//!   and dual-venue `DELETE` kill-to-cancel verification.
-//! - `--mode shadow` (default): `$0` risk live loop logging every encoded wire command to JSONL.
-//! - `--mode live --armed`: explicit owner-armed live execution via `HttpVenueTransport`.
+//!     doppel-core-exec --self-test
+//!     doppel-core-exec [--mode shadow] --slug SLUG [--kalshi-ticker T] [--journal FILE] [--kill-file FILE]
+//!     doppel-core-exec --mode live --arming RECEIPT ...      (only in a `--features live` build)
+//!
+//! Shadow (the default and the only mode of a default build) journals every request it would send and
+//! sends nothing. No market-data feed is wired into this binary yet: it processes only events given to
+//! its channel, so today it starts, watches the kill file and signals, and stops.
+//!
+//! Live mode requires all of: a `--features live` build; a riskd arming receipt (JSON) signed by the
+//! owner's Ed25519 key, whose public half is at `/etc/doppel/riskd/owner-arming.pub` (64 hex chars) and
+//! whose signature is `RECEIPT.sig` (128 hex chars over the receipt's exact bytes); an unexpired
+//! `not_after_ns`; and a transport that can authenticate every venue named. No such key exists on any
+//! host, and no PM US order signer exists, so live mode cannot start today. That is intended.
+//!
+//! Exit codes: 0 stopped with nothing resting; 2 refused (usage, arming, build); 10 halted and every
+//! venue confirmed nothing rests; 11 halted WITHOUT confirmation: an operator must check the venues.
 
 use std::env;
 use std::path::PathBuf;
@@ -12,163 +23,159 @@ use std::process::ExitCode;
 
 use doppel_core::engines::BookTop;
 use doppel_core::fair_spine::{SpineInput, REBATE_CUTOFF_NS};
-use doppel_core::live_runtime::{run_event_loop, wall_ns, HttpVenueTransport, RunMode, RuntimeConfig, ShadowJournalTransport};
-use doppel_core::oms::RiskLatch;
+use doppel_core::live_runtime::{run_event_loop, wall_ns, HaltReason, RunMode, RuntimeConfig, ShadowJournalTransport};
 use doppel_core::runner::{CoreAction, CoreConfig, ExecutionCore, MarketEvent};
-use doppel_core::transport::{encode_wire_request, parse_reconcile_snapshot};
-use doppel_core::venue_oms::{translate_action, ClientOrderIdGen, Venue};
-use serde_json::json;
+use doppel_core::transport::encode_wire_request;
+use doppel_core::venue_oms::{translate_action, ClientOrderIdGen, Venue, VenueWireCommand, WireCtx};
 use tokio::sync::mpsc;
 
-fn run_self_test() -> Result<(), String> {
+fn self_test() -> Result<(), String> {
     let t0 = REBATE_CUTOFF_NS - 10_000_000_000;
-    let ticker = "btc-updown-5m-selftest";
-    let mut core = ExecutionCore::new(CoreConfig::default(), t0);
-    let mut id_gen = ClientOrderIdGen::new(0x42);
-
-    let book = BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 100.0, ask_size: 100.0 };
-    core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 100, seq: 1, book });
-    let action = core.on_event(MarketEvent::FairTick {
-        ts_ns: t0 + 200,
-        spine: SpineInput {
-            brti_fair_up: 0.54,
-            delta_meta_logit: 0.0,
-            delta_kalshi_logit: 0.0,
-            delta_perp_logit: 0.0,
-            tte_s: 120.0,
-            oracle_basis_abs_c: 0.0,
-        },
+    let ctx = WireCtx { pmus_slug: "btc-updown-5m-selftest".into(), kalshi_ticker: None, inv_up: 0.0, quote_ttl_s: 20 };
+    let default = ExecutionCore::new(CoreConfig::default(), t0);
+    if default.config().enable_taker || default.config().enable_maker || default.config().enable_tactics || default.config().enable_pair {
+        return Err("an engine is enabled by default".into());
+    }
+    let mut core = ExecutionCore::new(CoreConfig { enable_maker: true, ..CoreConfig::default() }, t0);
+    core.on_event(MarketEvent::PmusBook {
+        ts_ns: t0 + 1,
+        seq: 1,
+        book: BookTop { best_bid_c: 48.0, best_ask_c: 52.0, bid_size: 100.0, ask_size: 100.0 },
     });
-    let batch = translate_action(action, &mut id_gen);
-    if batch.is_empty() {
-        return Err("expected non-empty wire batch on favorable FairTick".into());
+    let spine = SpineInput {
+        brti_fair_up: 0.5,
+        delta_meta_logit: 0.0,
+        delta_kalshi_logit: 0.0,
+        delta_perp_logit: 0.0,
+        tte_s: 120.0,
+        oracle_basis_abs_c: 0.0,
+    };
+    let act = core.on_event(MarketEvent::FairTick { ts_ns: t0 + 2, spine });
+    let mut ids = ClientOrderIdGen::new(0x42);
+    let reqs: Vec<_> = translate_action(act, &mut ids, &ctx).iter().filter_map(|c| encode_wire_request(c, &ctx, t0)).collect();
+    if !reqs.iter().any(|r| r.method == "POST" && r.path == "/v1/orders" && r.body["participateDontInitiate"] == true) {
+        return Err(format!("expected a post-only PM US quote, got {act:?}"));
     }
-    let has_order_post = (0..batch.len()).any(|i| {
-        let req = encode_wire_request(ticker, batch.get(i).unwrap());
-        req.method == "POST" && req.path == "/v1/orders"
-    });
-    if !has_order_post {
-        return Err("expected POST /v1/orders in favorable FairTick batch".into());
+    let kill = translate_action(CoreAction::EmergencyKill { latch: doppel_core::oms::RiskLatch::KilledOperator }, &mut ids, &ctx);
+    if !kill.iter().any(|c| c == VenueWireCommand::CancelAll { venue: Venue::Pmus }) {
+        return Err("kill does not cancel PM US".into());
     }
-
-    // Verify 9 identical neutral maker ticks never breach the 100-contract exposure cap!
-    let mut mk_core =
-        ExecutionCore::new(CoreConfig { enable_predatory: false, enable_taker_b: false, enable_arb_c: false, ..CoreConfig::default() }, t0);
-    let neutral_book = BookTop { best_bid_c: 49.0, best_ask_c: 51.0, bid_size: 100.0, ask_size: 100.0 };
-    mk_core.on_event(MarketEvent::PmusBook { ts_ns: t0 + 100, seq: 1, book: neutral_book });
-    for i in 0..9 {
-        mk_core.on_event(MarketEvent::FairTick {
-            ts_ns: t0 + 200 + i * 10,
-            spine: SpineInput {
-                brti_fair_up: 0.50,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s: 120.0,
-                oracle_basis_abs_c: 0.0,
-            },
-        });
+    if cfg!(feature = "live") {
+        println!("note: this build includes the live transport (arming still required)");
     }
-    if mk_core.reserved_buy_qty > 100.0 || mk_core.reserved_sell_qty > 100.0 {
-        return Err(format!("exposure reservation breached cap: buy={} sell={}", mk_core.reserved_buy_qty, mk_core.reserved_sell_qty));
-    }
-
-    if parse_reconcile_snapshot(Venue::Pmus, ticker, t0 + 500, &json!({}), &json!({"availableUsd": 100.0})).is_ok() {
-        return Err("malformed reconciliation snapshot was accepted".into());
-    }
-
-    let snap = parse_reconcile_snapshot(
-        Venue::Pmus,
-        ticker,
-        t0 + 1_000_000_000,
-        &json!({"positions": [{"marketSlug": ticker, "netQuantity": 5.0}]}),
-        &json!({"availableUsd": 0.0}),
-    )
-    .map_err(|e| format!("valid reconcile snapshot failed: {e}"))?;
-
-    let kill_action = core.on_event(snap);
-    if kill_action != (CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }) {
-        return Err(format!("expected EmergencyKill on drift, got {kill_action:?}"));
-    }
-    let kill_batch = translate_action(kill_action, &mut id_gen);
-    if kill_batch.len() != 2 {
-        return Err("expected 2 dual-venue cancel-all commands on kill".into());
-    }
-    let pmus_cancel = encode_wire_request(ticker, kill_batch.get(0).unwrap());
-    let kalshi_cancel = encode_wire_request(ticker, kill_batch.get(1).unwrap());
-    if pmus_cancel.method != "POST" || pmus_cancel.path != "/v1/orders/open/cancel" {
-        return Err(format!("unexpected PMUS cancel wire request: {pmus_cancel:?}"));
-    }
-    if kalshi_cancel.method != "DELETE" || kalshi_cancel.path != "/trade-api/v2/portfolio/events/orders" {
-        return Err(format!("unexpected Kalshi cancel wire request: {kalshi_cancel:?}"));
-    }
-
-    println!("doppel-core-exec self-test OK: order-submit, exposure-cap, malformed-reconcile-reject, kill-to-cancel verified");
+    println!("doppel-core-exec self-test OK: engines off by default, post-only quote, kill cancels");
     Ok(())
 }
 
-fn flag_value(args: &[String], name: &str) -> Option<String> {
+fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+#[cfg(feature = "live")]
+fn verify_arming(path: &str, venues: &[Venue]) -> Result<(), String> {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    const PUB: &str = "/etc/doppel/riskd/owner-arming.pub";
+    let pk_hex = std::fs::read_to_string(PUB).map_err(|_| format!("no owner arming key at {PUB}"))?;
+    let pk: [u8; 32] = hex::decode(pk_hex.trim()).map_err(|_| "bad key hex")?.try_into().map_err(|_| "key must be 32 bytes")?;
+    let key = VerifyingKey::from_bytes(&pk).map_err(|_| "invalid key")?;
+    let receipt = std::fs::read(path).map_err(|_| "cannot read arming receipt")?;
+    let sig_hex = std::fs::read_to_string(format!("{path}.sig")).map_err(|_| "no arming signature")?;
+    let sig: [u8; 64] =
+        hex::decode(sig_hex.trim()).map_err(|_| "bad signature hex")?.try_into().map_err(|_| "signature must be 64 bytes")?;
+    key.verify(&receipt, &Signature::from_bytes(&sig)).map_err(|_| "arming signature does not verify")?;
+    let doc: serde_json::Value = serde_json::from_slice(&receipt).map_err(|_| "receipt is not JSON")?;
+    if doc["schema"] != "doppel.riskd-arming/v1" {
+        return Err("wrong receipt schema".into());
+    }
+    if doc["not_after_ns"].as_i64().unwrap_or(0) <= wall_ns() {
+        return Err("arming receipt expired".into());
+    }
+    let armed: Vec<&str> = doc["venues"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    for v in venues {
+        let name = if *v == Venue::Pmus { "pmus" } else { "kalshi" };
+        if !armed.contains(&name) {
+            return Err(format!("receipt does not arm {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn exit_for(h: &HaltReason) -> ExitCode {
+    match h {
+        HaltReason::ChannelClosed => ExitCode::SUCCESS,
+        HaltReason::Killed { outcome, .. } if outcome.confirmed => ExitCode::from(10),
+        HaltReason::Killed { .. } => ExitCode::from(11),
+    }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--self-test") {
-        return match run_self_test() {
+        return match self_test() {
             Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("doppel-core-exec self-test FAILED: {err}");
-                ExitCode::FAILURE
+            Err(e) => {
+                eprintln!("self-test FAILED: {e}");
+                ExitCode::from(2)
             }
         };
     }
-
-    let mode_str = flag_value(&args, "--mode").unwrap_or_else(|| "shadow".to_string());
-    let armed = args.iter().any(|a| a == "--armed");
-    let mode = match mode_str.as_str() {
+    let mode = match flag(&args, "--mode").as_deref().unwrap_or("shadow") {
         "shadow" => RunMode::Shadow,
-        "live" => {
-            if !armed {
-                eprintln!("REFUSED: --mode live requires explicit --armed owner authorization");
-                return ExitCode::FAILURE;
-            }
-            RunMode::Live
-        }
+        "live" => RunMode::Live,
         other => {
-            eprintln!("invalid --mode {other:?}; expected 'shadow' or 'live'");
-            return ExitCode::FAILURE;
+            eprintln!("invalid --mode {other:?}");
+            return ExitCode::from(2);
         }
     };
-
-    let ticker = flag_value(&args, "--ticker").unwrap_or_else(|| "btc-updown-5m".to_string());
-    let kill_file = flag_value(&args, "--kill-file").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib/doppel-core/KILL"));
-    let journal_path = flag_value(&args, "--journal").map(PathBuf::from);
-
-    let mut cfg = RuntimeConfig::shadow_default(ticker, kill_file);
+    let Some(slug) = flag(&args, "--slug") else {
+        eprintln!("--slug is required");
+        return ExitCode::from(2);
+    };
+    let kill_file = flag(&args, "--kill-file").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib/doppel-core/KILL"));
+    let mut cfg = RuntimeConfig::shadow_default(slug, kill_file);
     cfg.mode = mode;
-    cfg.journal_path = journal_path.clone();
-
+    cfg.ctx.kalshi_ticker = flag(&args, "--kalshi-ticker");
+    cfg.journal_path = flag(&args, "--journal").map(PathBuf::from);
     let (_tx, rx) = mpsc::channel::<MarketEvent>(1024);
-    let start = wall_ns();
-    eprintln!("doppel-core-exec starting (mode={:?}, ticker={}, kill_file={})", cfg.mode, cfg.market_ticker, cfg.kill_file.display());
-
     let halt = match mode {
-        RunMode::Shadow => match ShadowJournalTransport::new(journal_path.as_ref()) {
-            Ok(transport) => run_event_loop(cfg, &transport, rx, start).await,
-            Err(err) => {
-                eprintln!("failed to open shadow journal: {err}");
-                return ExitCode::FAILURE;
+        RunMode::Shadow => match ShadowJournalTransport::new(cfg.journal_path.as_ref()) {
+            Ok(t) => run_event_loop(cfg, &t, rx, wall_ns()).await,
+            Err(e) => {
+                eprintln!("cannot open shadow journal: {e}");
+                return ExitCode::from(2);
             }
         },
-        RunMode::Live => match HttpVenueTransport::new() {
-            Ok(transport) => run_event_loop(cfg, &transport, rx, start).await,
-            Err(err) => {
-                eprintln!("failed to build HTTP transport: {err}");
-                return ExitCode::FAILURE;
+        RunMode::Live => {
+            #[cfg(not(feature = "live"))]
+            {
+                eprintln!("refused: this build has no live transport (it was built without --features live)");
+                return ExitCode::from(2);
             }
-        },
+            #[cfg(feature = "live")]
+            {
+                let mut venues = vec![Venue::Pmus];
+                if cfg.ctx.kalshi_ticker.is_some() {
+                    venues.push(Venue::Kalshi);
+                }
+                let Some(receipt) = flag(&args, "--arming") else {
+                    eprintln!("refused: live mode needs --arming RECEIPT signed by the owner");
+                    return ExitCode::from(2);
+                };
+                if let Err(e) = verify_arming(&receipt, &venues) {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+                match doppel_core::live_runtime::http::HttpVenueTransport::new(&venues, None) {
+                    Ok(t) => run_event_loop(cfg, &t, rx, wall_ns()).await,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        }
     };
     eprintln!("doppel-core-exec halted: {halt:?}");
-    ExitCode::SUCCESS
+    exit_for(&halt)
 }

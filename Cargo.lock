@@ -374,6 +374,8 @@ version = "0.1.0"
 dependencies = [
  "doppel-fair",
  "doppel-tape",
+ "ed25519-dalek",
+ "hex",
  "libm",
  "reqwest",
  "serde_json",
