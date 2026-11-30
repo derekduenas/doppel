@@ -1,9 +1,12 @@
 //! Live & replay NDJSON market-data feed producer for `doppel-core-exec`.
 //!
-//! Tails a newline-delimited JSON stream containing PM US `marketData` frames, fair-value ticks
-//! (`brti_fair_up`, `tte_s`), public trades, and feed-reset markers, translating them into
+//! Tails a newline-delimited JSON stream containing PM US `marketData` frames, Coinbase `match`
+//! ticks (for sub-second spot-impulse + instant fair-value `FairTick` generation), explicit
+//! `fair_tick` records, public trades, and feed-reset markers, translating them into
 //! [`MarketEvent`] values for [`crate::runner::ExecutionCore`].
 
+use std::collections::VecDeque;
+use std::f64::consts::SQRT_2;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -16,6 +19,95 @@ use crate::auth_feeds::decode_pmus_book_frame;
 use crate::fair_spine::SpineInput;
 use crate::live_runtime::wall_ns;
 use crate::runner::MarketEvent;
+
+const NS: i64 = 1_000_000_000;
+
+/// Configuration for millisecond spot-impulse -> instant fair-value triggering.
+#[derive(Clone, Debug)]
+pub struct SpotImpulseConfig {
+    pub product_id: String,
+    pub lookback_ns: i64,
+    pub thresh_usd: f64,
+    pub cooldown_ns: i64,
+    pub window_open_usd: f64,
+    pub window_end_s: i64,
+    pub sigma_per_sqrt_s: f64,
+}
+
+/// Instantaneous normal-CDF Up probability from live spot vs window opening price.
+#[inline]
+pub fn instant_fair_up(spot_px: f64, open_px: f64, sigma_per_sqrt_s: f64, tte_s: f64) -> f64 {
+    if !spot_px.is_finite() || !open_px.is_finite() || spot_px <= 0.0 || open_px <= 0.0 {
+        return 0.5;
+    }
+    if tte_s <= 0.0 {
+        return if spot_px >= open_px { 0.999 } else { 0.001 };
+    }
+    let sd = (sigma_per_sqrt_s * libm::sqrt(tte_s)).max(1e-6);
+    let z = libm::log(spot_px / open_px) / sd;
+    let p = 0.5 * libm::erfc(-z / SQRT_2);
+    p.clamp(0.001, 0.999)
+}
+
+/// Rolling millisecond spot-impulse tracker that emits [`MarketEvent::FairTick`] on breakout.
+#[derive(Clone, Debug)]
+pub struct SpotImpulseTracker {
+    cfg: SpotImpulseConfig,
+    ticks: VecDeque<(i64, f64)>,
+    last_trigger_ns: i64,
+}
+
+impl SpotImpulseTracker {
+    pub fn new(cfg: SpotImpulseConfig) -> Self {
+        Self { cfg, ticks: VecDeque::with_capacity(256), last_trigger_ns: i64::MIN / 2 }
+    }
+
+    pub fn product_id(&self) -> &str {
+        &self.cfg.product_id
+    }
+
+    pub fn on_spot_match(&mut self, ts_ns: i64, price: f64) -> Option<MarketEvent> {
+        if !price.is_finite() || price <= 0.0 {
+            return None;
+        }
+        self.ticks.push_back((ts_ns, price));
+        let cutoff = ts_ns.saturating_sub(self.cfg.lookback_ns);
+        while let Some(&(t, _)) = self.ticks.front() {
+            if t < cutoff {
+                self.ticks.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.ticks.len() < 2 {
+            return None;
+        }
+        let dpx = price - self.ticks.front()?.1;
+        if dpx.abs() < self.cfg.thresh_usd {
+            return None;
+        }
+        let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
+        if !(15.0..=290.0).contains(&tte_s) {
+            return None;
+        }
+        if ts_ns.saturating_sub(self.last_trigger_ns) < self.cfg.cooldown_ns {
+            return None;
+        }
+        self.last_trigger_ns = ts_ns;
+        let brti_fair_up = instant_fair_up(price, self.cfg.window_open_usd, self.cfg.sigma_per_sqrt_s, tte_s);
+        Some(MarketEvent::FairTick {
+            ts_ns,
+            spine: SpineInput {
+                brti_fair_up,
+                delta_meta_logit: 0.0,
+                delta_kalshi_logit: 0.0,
+                delta_perp_logit: 0.0,
+                tte_s,
+                oracle_basis_abs_c: 0.0,
+            },
+        })
+    }
+}
 
 fn json_f64(v: Option<&Value>) -> Option<f64> {
     let v = v?;
@@ -36,8 +128,36 @@ fn frame_slug(v: &Value) -> Option<&str> {
 
 /// Decode one NDJSON line into a [`MarketEvent`] for `target_slug`, advancing `seq` on PM US books.
 pub fn decode_feed_line(line: &str, target_slug: &str, seq: &mut u64) -> Option<MarketEvent> {
+    decode_feed_line_with_spot(line, target_slug, seq, None)
+}
+
+/// Decode one NDJSON line with optional Coinbase spot-impulse tracking.
+pub fn decode_feed_line_with_spot(
+    line: &str,
+    target_slug: &str,
+    seq: &mut u64,
+    spot: Option<&mut SpotImpulseTracker>,
+) -> Option<MarketEvent> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
-    let ts_ns = json_i64(v.get("ts_ns").or_else(|| v.get("received_ns"))).unwrap_or_else(wall_ns);
+    let ts_ns = json_i64(v.get("ts_ns").or_else(|| v.get("tw")).or_else(|| v.get("received_ns"))).unwrap_or_else(wall_ns);
+
+    // Support Coinbase match frames directly or wrapped inside a tape envelope's `raw` JSON string.
+    if let Some(tracker) = spot {
+        let candidate = if v.get("type").and_then(|t| t.as_str()) == Some("match") {
+            Some(v.clone())
+        } else if let Some(raw_str) = v.get("raw").and_then(|r| r.as_str()) {
+            serde_json::from_str::<Value>(raw_str).ok().filter(|r| r.get("type").and_then(|t| t.as_str()) == Some("match"))
+        } else {
+            None
+        };
+        if let Some(m) = candidate {
+            if m.get("product_id").and_then(|p| p.as_str()) == Some(tracker.product_id()) {
+                let px = json_f64(m.get("price"))?;
+                return tracker.on_spot_match(ts_ns, px);
+            }
+            return None;
+        }
+    }
 
     if let Some(slug) = frame_slug(&v) {
         if slug != target_slug {
@@ -103,12 +223,14 @@ pub fn spawn_jsonl_feed_tailer(
     target_slug: String,
     follow: bool,
     poll_interval: Duration,
+    spot_cfg: Option<SpotImpulseConfig>,
     tx: mpsc::Sender<MarketEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut seq = 0u64;
         let mut offset = 0u64;
         let mut buf = String::new();
+        let mut spot = spot_cfg.map(SpotImpulseTracker::new);
 
         loop {
             match File::open(&path) {
@@ -133,7 +255,7 @@ pub fn spawn_jsonl_feed_tailer(
                                         break;
                                     }
                                     offset += n as u64;
-                                    if let Some(ev) = decode_feed_line(&buf, &target_slug, &mut seq) {
+                                    if let Some(ev) = decode_feed_line_with_spot(&buf, &target_slug, &mut seq, spot.as_mut()) {
                                         if tx.send(ev).await.is_err() {
                                             return;
                                         }
@@ -191,5 +313,43 @@ mod tests {
         let reset_line = r#"{"ts_ns":3000,"kind":"feed_reset"}"#;
         assert!(matches!(decode_feed_line(reset_line, slug, &mut seq), Some(MarketEvent::PmusFeedReset { ts_ns: 3000 })));
         assert_eq!(seq, 0);
+    }
+
+    #[test]
+    fn spot_impulse_tracker_triggers_instant_fair_tick_and_respects_cooldown() {
+        let slug = "cpc-btc-updown-5m-test";
+        let end_s = 1_796_000_300i64;
+        let t0 = (end_s - 150) * NS; // tte = 150s
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            product_id: "BTC-USD".into(),
+            lookback_ns: 500_000_000,
+            thresh_usd: 25.0,
+            cooldown_ns: 15 * NS,
+            window_open_usd: 90_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00025,
+        });
+        let mut seq = 0;
+
+        let l1 = format!(r#"{{"ts_ns":{t0},"type":"match","product_id":"BTC-USD","price":"90000.00"}}"#);
+        assert!(decode_feed_line_with_spot(&l1, slug, &mut seq, Some(&mut tracker)).is_none());
+
+        // Small +$10 move inside 500ms -> no trigger.
+        let l2 = format!(r#"{{"ts_ns":{},"type":"match","product_id":"BTC-USD","price":"90010.00"}}"#, t0 + 100_000_000);
+        assert!(decode_feed_line_with_spot(&l2, slug, &mut seq, Some(&mut tracker)).is_none());
+
+        // Breakout +$35 inside 500ms -> emits FairTick with brti_fair_up > 0.5.
+        let l3 = format!(r#"{{"ts_ns":{},"type":"match","product_id":"BTC-USD","price":"90035.00"}}"#, t0 + 250_000_000);
+        match decode_feed_line_with_spot(&l3, slug, &mut seq, Some(&mut tracker)).expect("impulse should fire") {
+            MarketEvent::FairTick { spine, .. } => {
+                assert!(spine.brti_fair_up > 0.53 && spine.brti_fair_up < 0.70, "got {}", spine.brti_fair_up);
+                assert!((spine.tte_s - 149.75).abs() < 1e-2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Immediate follow-up inside 15s cooldown -> suppressed.
+        let l4 = format!(r#"{{"ts_ns":{},"type":"match","product_id":"BTC-USD","price":"90070.00"}}"#, t0 + 300_000_000);
+        assert!(decode_feed_line_with_spot(&l4, slug, &mut seq, Some(&mut tracker)).is_none());
     }
 }

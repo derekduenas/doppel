@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use doppel_core::engines::BookTop;
 use doppel_core::fair_spine::{SpineInput, REBATE_CUTOFF_NS};
-use doppel_core::feed_producer::spawn_jsonl_feed_tailer;
+use doppel_core::feed_producer::{spawn_jsonl_feed_tailer, SpotImpulseConfig};
 use doppel_core::live_runtime::{run_event_loop, wall_ns, HaltReason, RunMode, RuntimeConfig, ShadowJournalTransport};
 use doppel_core::runner::{CoreAction, CoreConfig, ExecutionCore, MarketEvent};
 use doppel_core::transport::encode_wire_request;
@@ -80,6 +80,17 @@ fn flag_f64(args: &[String], name: &str) -> Result<Option<f64>, String> {
     let val: f64 = raw.parse().map_err(|_| format!("invalid float for {name}: {raw:?}"))?;
     if !val.is_finite() || val < 0.0 {
         return Err(format!("{name} must be finite and non-negative, got {raw:?}"));
+    }
+    Ok(Some(val))
+}
+
+fn flag_i64(args: &[String], name: &str) -> Result<Option<i64>, String> {
+    let Some(raw) = flag(args, name) else {
+        return Ok(None);
+    };
+    let val: i64 = raw.parse().map_err(|_| format!("invalid integer for {name}: {raw:?}"))?;
+    if val <= 0 {
+        return Err(format!("{name} must be positive, got {raw:?}"));
     }
     Ok(Some(val))
 }
@@ -153,42 +164,74 @@ async fn main() -> ExitCode {
     if args.iter().any(|a| a == "--enable-maker") {
         cfg.core.enable_maker = true;
     }
-    match flag_f64(&args, "--maker-min-edge-c") {
-        Ok(Some(v)) => cfg.core.maker.min_edge_c = v,
-        Ok(None) => {}
-        Err(e) => {
+    if args.iter().any(|a| a == "--enable-taker") {
+        cfg.core.enable_taker = true;
+    }
+    for (name, dst) in [
+        ("--maker-min-edge-c", &mut cfg.core.maker.min_edge_c),
+        ("--maker-size", &mut cfg.core.maker.quote_size),
+        ("--maker-skew-c", &mut cfg.core.maker.inv_skew_c_per_qty),
+        ("--max-inventory", &mut cfg.core.maker.max_inventory),
+        ("--taker-adverse-buffer-c", &mut cfg.core.taker.adverse_buffer_c),
+        ("--taker-max-qty", &mut cfg.core.taker.max_qty),
+        ("--taker-max-inventory", &mut cfg.core.taker.max_inventory),
+    ] {
+        match flag_f64(&args, name) {
+            Ok(Some(v)) => *dst = v,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("refused: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let spot_cfg = match (flag_f64(&args, "--window-open-usd"), flag_i64(&args, "--window-end-s")) {
+        (Ok(Some(open_usd)), Ok(Some(end_s))) => {
+            let lb_ms = match flag_i64(&args, "--spot-lb-ms") {
+                Ok(v) => v.unwrap_or(500),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let thresh_usd = match flag_f64(&args, "--spot-thresh-usd") {
+                Ok(v) => v.unwrap_or(25.0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let sigma_bps = match flag_f64(&args, "--sigma-bps") {
+                Ok(v) => v.unwrap_or(2.5),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            Some(SpotImpulseConfig {
+                product_id: flag(&args, "--spot-product").unwrap_or_else(|| "BTC-USD".into()),
+                lookback_ns: lb_ms * 1_000_000,
+                thresh_usd,
+                cooldown_ns: 15_000_000_000,
+                window_open_usd: open_usd,
+                window_end_s: end_s,
+                sigma_per_sqrt_s: sigma_bps / 10_000.0,
+            })
+        }
+        (Ok(None), Ok(None)) => None,
+        (Err(e), _) | (_, Err(e)) => {
             eprintln!("refused: {e}");
             return ExitCode::from(2);
         }
-    }
-    match flag_f64(&args, "--maker-size") {
-        Ok(Some(v)) => cfg.core.maker.quote_size = v,
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("refused: {e}");
+        _ => {
+            eprintln!("refused: --window-open-usd and --window-end-s must be supplied together");
             return ExitCode::from(2);
         }
-    }
-    match flag_f64(&args, "--maker-skew-c") {
-        Ok(Some(v)) => cfg.core.maker.inv_skew_c_per_qty = v,
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("refused: {e}");
-            return ExitCode::from(2);
-        }
-    }
-    match flag_f64(&args, "--max-inventory") {
-        Ok(Some(v)) => cfg.core.maker.max_inventory = v,
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("refused: {e}");
-            return ExitCode::from(2);
-        }
-    }
+    };
     let (tx, rx) = mpsc::channel::<MarketEvent>(1024);
     let _feed_handle = if let Some(feed_path) = flag(&args, "--feed-jsonl").map(PathBuf::from) {
         let follow = !args.iter().any(|a| a == "--replay-once");
-        Some(spawn_jsonl_feed_tailer(feed_path, slug, follow, Duration::from_millis(25), tx))
+        Some(spawn_jsonl_feed_tailer(feed_path, slug, follow, Duration::from_millis(25), spot_cfg, tx))
     } else {
         // Keep sender alive so channel stays open until kill-file or signal.
         Some(tokio::spawn(async move {
