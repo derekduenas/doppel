@@ -54,6 +54,8 @@ pub struct CoreConfig {
     pub max_book_age_ns: i64,
     /// An IOC order's quantity counts against the position limit until this long after it was sent.
     pub ioc_inflight_ns: i64,
+    /// When > 0, automatically flattens open PM US inventory via IOC after this many ns (e.g. 2s/5s snipe-and-exit).
+    pub taker_exit_after_ns: i64,
 }
 
 impl Default for CoreConfig {
@@ -78,6 +80,7 @@ impl Default for CoreConfig {
             cancel_reserve: 6.0,
             max_book_age_ns: 2 * NS,
             ioc_inflight_ns: 2 * NS,
+            taker_exit_after_ns: 0,
         }
     }
 }
@@ -128,6 +131,10 @@ pub enum MarketEvent {
         venue: Venue,
         venue_pos: f64,
         venue_cash_usd: f64,
+    },
+    /// Periodic wall-clock tick driving time-stopped IOC exits (`taker_exit_after_ns`).
+    TimerTick {
+        ts_ns: i64,
     },
 }
 
@@ -208,6 +215,8 @@ pub struct ExecutionCore {
     pub internal_cash_usd: f64,
     pub kalshi_pos: f64,
     pub kalshi_cash_usd: f64,
+    pos_opened_ns: Option<i64>,
+    last_exit_sent_ns: i64,
 }
 
 impl ExecutionCore {
@@ -235,6 +244,8 @@ impl ExecutionCore {
             internal_cash_usd: 0.0,
             kalshi_pos: 0.0,
             kalshi_cash_usd: 0.0,
+            pos_opened_ns: None,
+            last_exit_sent_ns: i64::MIN / 2,
             cfg,
         }
     }
@@ -373,6 +384,8 @@ impl ExecutionCore {
                 self.pair_cancelled = None;
                 self.inflight = [None; MAX_INFLIGHT];
                 self.resting_cancel_pending = false;
+                self.pos_opened_ns = None;
+                self.last_exit_sent_ns = i64::MIN / 2;
                 CoreAction::None
             }
             MarketEvent::PmusFeedReset { ts_ns } => {
@@ -419,7 +432,45 @@ impl ExecutionCore {
                 CoreAction::None
             }
             MarketEvent::FairTick { ts_ns, spine } => self.on_fair(ts_ns, spine),
+            MarketEvent::TimerTick { ts_ns } => self.on_timer(ts_ns),
         }
+    }
+
+    fn on_timer(&mut self, ts_ns: i64) -> CoreAction {
+        if self.cfg.taker_exit_after_ns <= 0 || self.internal_pos.abs() < 1.0 {
+            return CoreAction::None;
+        }
+        let Some(opened_ns) = self.pos_opened_ns else {
+            return CoreAction::None;
+        };
+        if ts_ns.saturating_sub(opened_ns) < self.cfg.taker_exit_after_ns {
+            return CoreAction::None;
+        }
+        if ts_ns.saturating_sub(self.last_exit_sent_ns) < NS {
+            return CoreAction::None;
+        }
+        let Some(book) = self.pmus_book else {
+            return CoreAction::None;
+        };
+        if self.needs_book_resync || ts_ns - self.pmus_book_ns > self.cfg.max_book_age_ns {
+            return CoreAction::None;
+        }
+        let (side, limit_c) = if self.internal_pos > 0.0 {
+            if !(1.0..=99.0).contains(&book.best_bid_c) {
+                return CoreAction::None;
+            }
+            (Side::SellUp, book.best_bid_c)
+        } else {
+            if !(1.0..=99.0).contains(&book.best_ask_c) {
+                return CoreAction::None;
+            }
+            (Side::BuyUp, book.best_ask_c)
+        };
+        let qty = self.internal_pos.abs();
+        self.last_exit_sent_ns = ts_ns;
+        let _ = self.tb.allow_cancel(ts_ns);
+        self.track_ioc(ts_ns, side, qty);
+        CoreAction::FlattenPmus(TakerOrderIntent { side, limit_c, qty, net_edge_c: 0.0 })
     }
 
     fn on_fill(&mut self, ts_ns: i64, venue: Venue, side: Side, price_up_c: f64, qty: f64, fee_usd: f64) -> CoreAction {
@@ -433,7 +484,13 @@ impl ExecutionCore {
             self.kalshi_cash_usd -= signed * price_up_c / 100.0 + fee;
             return CoreAction::None;
         }
+        let prev_pos = self.internal_pos;
         self.internal_pos += signed;
+        if self.internal_pos.abs() < 1e-6 {
+            self.pos_opened_ns = None;
+        } else if prev_pos.abs() < 1e-6 || prev_pos.signum() != self.internal_pos.signum() {
+            self.pos_opened_ns = Some(ts_ns);
+        }
         self.internal_cash_usd -= signed * price_up_c / 100.0 + fee;
         self.ratchet.on_fill_with_fee(side, price_up_c, qty, 100.0 * fee / qty);
         // Release the reservation this fill consumed (resting quote, then in-flight IOC).
@@ -876,5 +933,46 @@ mod tests {
             core.on_event(MarketEvent::FairTick { ts_ns: T0 + 2 * NS, spine: spine(0.55, 120.0, 0.0) }),
             CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }
         );
+    }
+
+    #[test]
+    fn taker_auto_ioc_exit_flattens_after_time_stop() {
+        let cfg = CoreConfig { enable_taker: true, taker_exit_after_ns: 2 * NS, ..CoreConfig::default() };
+        let mut core = ExecutionCore::new(cfg, T0);
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(50.0, 52.0) });
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 10,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 52.0,
+            qty: 25.0,
+            fee_usd: 0.13,
+        });
+
+        // Before 2s elapsed: hold position.
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + NS, seq: 2, book: book(55.0, 57.0) });
+        assert_eq!(core.on_event(MarketEvent::TimerTick { ts_ns: T0 + NS }), CoreAction::None);
+
+        // At +2s: auto-IOC FlattenPmus at live best_bid_c (56.0) for full 25 contracts!
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 2 * NS + 10, seq: 3, book: book(56.0, 58.0) });
+        match core.on_event(MarketEvent::TimerTick { ts_ns: T0 + 2 * NS + 10 }) {
+            CoreAction::FlattenPmus(intent) => {
+                assert_eq!(intent.side, Side::SellUp);
+                assert!((intent.limit_c - 56.0).abs() < 1e-9);
+                assert!((intent.qty - 25.0).abs() < 1e-9);
+            }
+            other => panic!("expected FlattenPmus, got {other:?}"),
+        }
+
+        // After exit fill flattens position, further ticks do nothing.
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 2 * NS + 50,
+            venue: Venue::Pmus,
+            side: Side::SellUp,
+            price_up_c: 56.0,
+            qty: 25.0,
+            fee_usd: 0.13,
+        });
+        assert_eq!(core.on_event(MarketEvent::TimerTick { ts_ns: T0 + 5 * NS }), CoreAction::None);
     }
 }

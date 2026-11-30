@@ -162,7 +162,11 @@ pub mod http {
             }
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
-                .user_agent("doppel-core-exec/0.2")
+                .tcp_nodelay(true)
+                .tcp_keepalive(Duration::from_secs(20))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(4)
+                .user_agent("doppel-core-exec/0.3")
                 .build()
                 .map_err(|e| e.to_string())?;
             Ok(Self { client, kalshi, pmus_signer_sock, signer_timeout: Duration::from_millis(1500) })
@@ -333,8 +337,11 @@ pub async fn run_event_loop<T: WireTransport>(
     kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut rec_tick = tokio::time::interval(cfg.reconcile_interval);
     rec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut exit_tick = tokio::time::interval(Duration::from_millis(100));
+    exit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     kill_tick.tick().await;
     rec_tick.tick().await;
+    exit_tick.tick().await;
     let term = termination();
     tokio::pin!(term);
 
@@ -346,6 +353,9 @@ pub async fn run_event_loop<T: WireTransport>(
                     return halt(&cfg, transport, RiskLatch::KilledOperator, "kill_file").await;
                 }
                 continue;
+            }
+            _ = exit_tick.tick(), if cfg.core.taker_exit_after_ns > 0 => {
+                core.on_event(MarketEvent::TimerTick { ts_ns: wall_ns() })
             }
             _ = rec_tick.tick() => {
                 let now = wall_ns();
