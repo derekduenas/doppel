@@ -26,9 +26,10 @@ use tokio::sync::mpsc;
 use crate::oms::RiskLatch;
 use crate::runner::{CoreAction, CoreConfig, ExecutionCore, MarketEvent};
 use crate::transport::{
-    encode_wire_request, open_orders_request, parse_open_orders, parse_reconcile_snapshot, reconcile_requests, HttpWireRequest,
+    encode_wire_request, open_orders_request, parse_open_orders, parse_pmus_order_fill, parse_reconcile_snapshot, reconcile_requests,
+    HttpWireRequest,
 };
-use crate::venue_oms::{translate_action, ClientOrderIdGen, Venue, WireCtx};
+use crate::venue_oms::{translate_action, ClientOrderIdGen, Venue, VenueWireCommand, WireCtx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
@@ -399,7 +400,15 @@ pub async fn run_event_loop<T: WireTransport>(
         for cmd in batch.iter() {
             let Some(req) = encode_wire_request(cmd, &cfg.ctx, wall_ns()) else { continue };
             match transport.send_request(&req).await {
-                Ok(_) => failures = 0,
+                Ok(resp) => {
+                    failures = 0;
+                    if let VenueWireCommand::PmusOrder { intent, limit_c, .. } = cmd {
+                        if let Some(fill_ev) = parse_pmus_order_fill(intent, limit_c, wall_ns(), &resp) {
+                            let _ = core.on_event(fill_ev);
+                            cfg.ctx.inv_up = core.internal_pos;
+                        }
+                    }
+                }
                 Err(e) => {
                     failures += 1;
                     eprintln!("request failed ({failures}/{}): {} {}: {e}", cfg.max_send_failures, req.method, req.path);
