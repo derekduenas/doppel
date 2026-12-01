@@ -96,19 +96,27 @@ pub fn instant_fair_up(spot_px: f64, open_px: f64, sigma_per_sqrt_s: f64, tte_s:
 }
 
 /// External low-latency lead/consensus venues fused alongside primary Coinbase `USD`.
+/// With `5` global perpetual venues (`BinanceFapi`, `BinanceDapi`, `GatePerp`, `BybitPerp`, `OkxSwap`)
+/// plus `2` NY4/US BRTI anchors (`Coinbase`, `GeminiUsd`), global perps hold a `5-to-2` supermajority
+/// in the stack-allocated `[f64; 7]` median—flipping `40–68 ms` before Coinbase while remaining
+/// immune to single-venue wicks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeadVenue {
     /// Gemini NY4 `top_of_book` (`USD`, `~7.6ms` p10 wire lag from `nyc1`, direct BRTI constituent).
     GeminiUsd = 0,
-    /// Bybit `v5` `orderbook.1` linear perpetual (`USDT`, `~79.5ms` p50 / `80.7ms` p90).
+    /// Bybit `v5` `orderbook.1` linear perpetual (`USDT`, `~73ms` p50, `-56ms` vs Coinbase).
     BybitPerp = 1,
-    /// OKX `v5` `bbo-tbt` tick-by-tick swap (`USDT`, `~83.5ms` p50 on port `443`).
+    /// OKX `v5` `bbo-tbt` tick-by-tick swap (`USDT`, `~83–97ms` p50 on port `443`).
     OkxSwap = 2,
-    /// Binance Vision `@bookTicker` spot (`USDT`, `~86.6ms` p50).
-    BinanceSpot = 3,
+    /// Binance USD-M Futures `fstream.binance.com` `@bookTicker` (`USDT`, `~629/s`, `-40ms` vs Coinbase).
+    BinanceFapi = 3,
+    /// Binance Coin-M Futures `dstream.binance.com` `@bookTicker` (`USD`, `82.6ms` p10, `-67.8ms` vs Coinbase).
+    BinanceDapi = 4,
+    /// Gate.io USDT Perpetual `fx-ws.gateio.ws` `futures.book_ticker` (`USDT`, `85.6ms` p10, `+60ms` XCorr lead).
+    GatePerp = 5,
 }
 
-const NUM_LEAD_VENUES: usize = 4;
+const NUM_LEAD_VENUES: usize = 6;
 
 #[derive(Clone, Debug)]
 struct LeadVenueState {
@@ -427,10 +435,10 @@ impl SpotImpulseTracker {
         Some(self.build_directed_tick(ts_ns, synth_usd, base_synth_usd, sigma, tte_s))
     }
 
-    /// Backwards-compatible convenience entry point for Binance Vision `@bookTicker` BBO updates.
+    /// Backwards-compatible convenience entry point for Binance `@bookTicker` BBO updates.
     #[inline]
     pub fn on_binance_bbo(&mut self, ts_ns: i64, bid_usdt: f64, ask_usdt: f64) -> Option<MarketEvent> {
-        self.on_lead_venue_bbo(LeadVenue::BinanceSpot, ts_ns, bid_usdt, ask_usdt)
+        self.on_lead_venue_bbo(LeadVenue::BinanceFapi, ts_ns, bid_usdt, ask_usdt)
     }
 
     pub fn on_spot_match(&mut self, ts_ns: i64, price: f64) -> Option<MarketEvent> {
@@ -749,6 +757,16 @@ pub fn parse_okx_bbo_fast(txt: &str) -> Option<(f64, f64)> {
     (b > 0.0 && a > b).then_some((b, a))
 }
 
+/// Zero-allocation Gate.io USDT Perpetual `futures.book_ticker` fast parser.
+#[inline]
+pub fn parse_gate_bbo_fast(txt: &str) -> Option<(f64, f64)> {
+    let res_idx = txt.find("\"result\"")?;
+    let res = &txt[res_idx + 8..];
+    let b = json_f64_after(res, "\"b\"")?;
+    let a = json_f64_after(res, "\"a\"")?;
+    (b > 0.0 && a > b).then_some((b, a))
+}
+
 /// Zero-allocation stateful Gemini NY4 `top_of_book` fast parser (`events[]` initial + single-sided deltas).
 pub fn update_gemini_tob_fast(txt: &str, cur_bid: &mut Option<f64>, cur_ask: &mut Option<f64>) -> Option<(f64, f64)> {
     let ev_idx = txt.find("\"events\"")?;
@@ -832,7 +850,9 @@ pub mod live_ws {
     pub const GEMINI_WS_BASE: &str = "wss://api.gemini.com/v1/marketdata";
     pub const BYBIT_PERP_WS_URL: &str = "wss://stream.bybit.com/v5/public/linear";
     pub const OKX_US_WS_URL: &str = "wss://wsus.okx.com/ws/v5/public";
-    pub const BINANCE_VISION_WS_BASE: &str = "wss://data-stream.binance.vision/ws";
+    pub const BINANCE_FAPI_WS_BASE: &str = "wss://fstream.binance.com/ws";
+    pub const BINANCE_DAPI_WS_BASE: &str = "wss://dstream.binance.com/ws";
+    pub const GATE_PERP_WS_URL: &str = "wss://fx-ws.gateio.ws/v4/ws/usdt";
     pub const PMUS_WS_URL: &str = "wss://api.polymarket.us/v1/ws/markets";
     pub const DEFAULT_MARKET_SIGNER_SOCK: &str = "/run/pmus-riskd-market-signer/markets.sock";
 
@@ -842,6 +862,26 @@ pub mod live_ws {
             "ETH-USD" => Some("ethusdt"),
             "SOL-USD" => Some("solusdt"),
             "XRP-USD" => Some("xrpusdt"),
+            _ => None,
+        }
+    }
+
+    pub fn binance_dapi_symbol_for_product(product_id: &str) -> Option<&'static str> {
+        match product_id {
+            "BTC-USD" => Some("btcusd_perp"),
+            "ETH-USD" => Some("ethusd_perp"),
+            "SOL-USD" => Some("solusd_perp"),
+            "XRP-USD" => Some("xrpusd_perp"),
+            _ => None,
+        }
+    }
+
+    pub fn gate_perp_symbol_for_product(product_id: &str) -> Option<&'static str> {
+        match product_id {
+            "BTC-USD" => Some("BTC_USDT"),
+            "ETH-USD" => Some("ETH_USDT"),
+            "SOL-USD" => Some("SOL_USDT"),
+            "XRP-USD" => Some("XRP_USDT"),
             _ => None,
         }
     }
@@ -894,16 +934,18 @@ pub mod live_ws {
         tx.send(ev).await.is_ok()
     }
 
-    /// Spawns a 5-venue `TCP_NODELAY` WebSocket mesh into one lock-free `SpotImpulseTracker`:
-    ///   1. Coinbase Exchange (`ticker` BBO `7.4ms` p10 + `matches`)
+    /// Spawns a 7-venue `TCP_NODELAY` WebSocket mesh into one lock-free `SpotImpulseTracker`:
+    ///   1. Coinbase Exchange (`ticker` BBO + `matches`, primary USD basis anchor)
     ///   2. Gemini NY4 `top_of_book` (`USD` BRTI constituent, `7.6ms` p10)
-    ///   3. Bybit `v5` `orderbook.1` (`USDT` #2 global perp, `79.5ms` p50 / `80.7ms` p90)
-    ///   4. OKX `v5` `bbo-tbt` (`USDT` `10ms` tick-by-tick swap on port `443`, `83.5ms` p50)
-    ///   5. Binance Vision `@bookTicker` (`USDT` #1 global spot, `86.6ms` p50)
+    ///   3. Bybit `v5` `orderbook.1` (`USDT` linear perp, `72.8ms` p10, `-56ms` vs Coinbase)
+    ///   4. OKX `v5` `bbo-tbt` (`USDT` `10ms` tick-by-tick swap on port `443`, `-38ms` vs Coinbase)
+    ///   5. Binance USD-M Futures `fstream.binance.com` `@bookTicker` (`USDT`, `629/s`, `-40ms` vs Coinbase)
+    ///   6. Binance Coin-M Futures `dstream.binance.com` `@bookTicker` (`USD`, `82.6ms` p10, `-67.8ms` vs Coinbase)
+    ///   7. Gate.io USDT Perpetual `fx-ws.gateio.ws` `futures.book_ticker` (`USDT`, `85.6ms` p10, `+60ms` XCorr lead)
     pub fn spawn_coinbase_ws_producer(spot_cfg: SpotImpulseConfig, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let (raw_tx, mut raw_rx) = mpsc::channel::<RawSpotTick>(1024);
-            let mut handles = Vec::with_capacity(5);
+            let (raw_tx, mut raw_rx) = mpsc::channel::<RawSpotTick>(2048);
+            let mut handles = Vec::with_capacity(7);
 
             // 1. Primary Coinbase Exchange (`ticker` BBO + `matches` on one socket, zero-alloc decode)
             {
@@ -1087,10 +1129,10 @@ pub mod live_ws {
                     }));
                 }
 
-                // 5. Binance Vision `@bookTicker`
+                // 5. Binance USD-M Futures `fstream.binance.com` `@bookTicker` (`629/s`, `-40ms` vs Coinbase)
                 if let Some(bn_sym) = binance_symbol_for_product(&spot_cfg.product_id) {
                     let bn_tx = raw_tx.clone();
-                    let url = format!("{BINANCE_VISION_WS_BASE}/{bn_sym}@bookTicker");
+                    let url = format!("{BINANCE_FAPI_WS_BASE}/{bn_sym}@bookTicker");
                     handles.push(tokio::spawn(async move {
                         let mut backoff = Duration::from_millis(250);
                         loop {
@@ -1101,7 +1143,7 @@ pub mod live_ws {
                                         let Ok(Message::Text(txt)) = msg else { continue };
                                         if let Some((bid, ask)) = parse_binance_bbo_fast(&txt) {
                                             if bn_tx
-                                                .send(RawSpotTick::LeadBbo { venue: LeadVenue::BinanceSpot, ts_ns: wall_ns(), bid, ask })
+                                                .send(RawSpotTick::LeadBbo { venue: LeadVenue::BinanceFapi, ts_ns: wall_ns(), bid, ask })
                                                 .await
                                                 .is_err()
                                             {
@@ -1110,9 +1152,101 @@ pub mod live_ws {
                                         }
                                     }
                                 }
-                                Err(e) => eprintln!("binance vision ws connect error: {e}"),
+                                Err(e) => eprintln!("binance fapi ws connect error: {e}"),
                             }
                             if bn_tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
+                    }));
+                }
+
+                // 6. Binance Coin-M Futures `dstream.binance.com` `@bookTicker` (`82.6ms` p10, `-67.8ms` vs Coinbase)
+                if let Some(dapi_sym) = binance_dapi_symbol_for_product(&spot_cfg.product_id) {
+                    let dapi_tx = raw_tx.clone();
+                    let url = format!("{BINANCE_DAPI_WS_BASE}/{dapi_sym}@bookTicker");
+                    handles.push(tokio::spawn(async move {
+                        let mut backoff = Duration::from_millis(250);
+                        loop {
+                            match tokio_tungstenite::connect_async_with_config(&url, None, true).await {
+                                Ok((mut ws, _)) => {
+                                    backoff = Duration::from_millis(250);
+                                    while let Some(msg) = ws.next().await {
+                                        let Ok(Message::Text(txt)) = msg else { continue };
+                                        if let Some((bid, ask)) = parse_binance_bbo_fast(&txt) {
+                                            if dapi_tx
+                                                .send(RawSpotTick::LeadBbo { venue: LeadVenue::BinanceDapi, ts_ns: wall_ns(), bid, ask })
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("binance dapi ws connect error: {e}"),
+                            }
+                            if dapi_tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
+                    }));
+                }
+
+                // 7. Gate.io USDT Perpetual `fx-ws.gateio.ws` `futures.book_ticker` (`85.6ms` p10, `+60ms` XCorr lead)
+                if let Some(gate_sym) = gate_perp_symbol_for_product(&spot_cfg.product_id) {
+                    let gate_tx = raw_tx.clone();
+                    handles.push(tokio::spawn(async move {
+                        let mut backoff = Duration::from_millis(250);
+                        loop {
+                            match tokio_tungstenite::connect_async_with_config(GATE_PERP_WS_URL, None, true).await {
+                                Ok((mut ws, _)) => {
+                                    backoff = Duration::from_millis(250);
+                                    let now_s = wall_ns() / NS;
+                                    let sub = json!({
+                                        "time": now_s,
+                                        "channel": "futures.book_ticker",
+                                        "event": "subscribe",
+                                        "payload": [gate_sym]
+                                    })
+                                    .to_string();
+                                    if ws.send(Message::Text(sub.into())).await.is_err() {
+                                        tokio::time::sleep(backoff).await;
+                                        continue;
+                                    }
+                                    let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                                    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                    ping_iv.tick().await;
+                                    loop {
+                                        tokio::select! {
+                                            _ = ping_iv.tick() => {
+                                                let p = format!("{{\"time\":{},\"channel\":\"futures.ping\"}}", wall_ns() / NS);
+                                                if ws.send(Message::Text(p.into())).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            maybe_msg = ws.next() => {
+                                                let Some(Ok(Message::Text(txt))) = maybe_msg else { break };
+                                                if let Some((bid, ask)) = parse_gate_bbo_fast(&txt) {
+                                                    if gate_tx
+                                                        .send(RawSpotTick::LeadBbo { venue: LeadVenue::GatePerp, ts_ns: wall_ns(), bid, ask })
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("gate perp ws connect error: {e}"),
+                            }
+                            if gate_tx.is_closed() {
                                 return;
                             }
                             tokio::time::sleep(backoff).await;
@@ -1415,9 +1549,13 @@ mod tests {
         let (ok_b, ok_a) = parse_okx_bbo_fast(okx).expect("okx parsed");
         assert!((ok_b - 60_778.0).abs() < 1e-9 && (ok_a - 60_778.1).abs() < 1e-9);
 
-        let bn = r#"{"u":99,"s":"BTCUSDT","b":"60780.10","B":"3.1","a":"60780.20","A":"1.4"}"#;
-        let (bn_b, bn_a) = parse_binance_bbo_fast(bn).expect("binance parsed");
+        let bn = r#"{"e":"bookTicker","u":99,"s":"BTCUSDT","b":"60780.10","B":"3.1","a":"60780.20","A":"1.4"}"#;
+        let (bn_b, bn_a) = parse_binance_bbo_fast(bn).expect("binance fapi/dapi parsed");
         assert!((bn_b - 60_780.10).abs() < 1e-9 && (bn_a - 60_780.20).abs() < 1e-9);
+
+        let gate = r#"{"time":1796150704,"channel":"futures.book_ticker","event":"update","result":{"t":1796150704512,"u":55,"s":"BTC_USDT","b":"60781.5","B":12,"a":"60781.6","A":5}}"#;
+        let (gt_b, gt_a) = parse_gate_bbo_fast(gate).expect("gate perp parsed");
+        assert!((gt_b - 60_781.5).abs() < 1e-9 && (gt_a - 60_781.6).abs() < 1e-9);
 
         let mut g_bid = None;
         let mut g_ask = None;
@@ -1463,5 +1601,46 @@ mod tests {
             }
             other => panic!("expected instant consensus ThetaLeaderTick, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn seven_venue_global_perp_supermajority_flips_median_before_coinbase_and_gemini() {
+        let end_s = 1_796_000_300i64;
+        let t0 = (end_s - 40) * NS;
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            product_id: "BTC-USD".into(),
+            window_open_usd: 60_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00020,
+            enable_binance_lead: true,
+            theta_max_tte_s: 65.0,
+            theta_min_dist_bps: 3.0,
+            ..SpotImpulseConfig::default()
+        });
+
+        // Seed all 7 venues at $60,000 synth USD (zero basis for simplicity).
+        let _ = tracker.on_spot_match(t0, 60_000.0);
+        for v in [
+            LeadVenue::GeminiUsd,
+            LeadVenue::BybitPerp,
+            LeadVenue::OkxSwap,
+            LeadVenue::BinanceFapi,
+            LeadVenue::BinanceDapi,
+            LeadVenue::GatePerp,
+        ] {
+            let _ = tracker.on_lead_venue_bbo(v, t0 + 1_000_000, 59_999.9, 60_000.1);
+        }
+        assert!((tracker.composite_usd(t0 + 2_000_000).unwrap() - 60_000.0).abs() < 1e-6);
+
+        // 4 global perps jump +$30 BEFORE Coinbase & Gemini print -> 4-of-7 median flips IMMEDIATELY!
+        let _ = tracker.on_lead_venue_bbo(LeadVenue::BinanceDapi, t0 + 3_000_000, 60_029.9, 60_030.1);
+        let _ = tracker.on_lead_venue_bbo(LeadVenue::BinanceFapi, t0 + 4_000_000, 60_029.9, 60_030.1);
+        let _ = tracker.on_lead_venue_bbo(LeadVenue::GatePerp, t0 + 5_000_000, 60_029.9, 60_030.1);
+        // After 3 perps, median of [60000, 60000, 60000, 60000, 60030, 60030, 60030] is still 60000:
+        assert!((tracker.composite_usd(t0 + 5_000_000).unwrap() - 60_000.0).abs() < 1e-6);
+        // On 4th global perp (BybitPerp), median flips to $60,030 BEFORE Coinbase or Gemini move!
+        let ev = tracker.on_lead_venue_bbo(LeadVenue::BybitPerp, t0 + 6_000_000, 60_029.9, 60_030.1);
+        assert!((tracker.composite_usd(t0 + 6_000_000).unwrap() - 60_030.0).abs() < 1e-6);
+        assert!(matches!(ev, Some(MarketEvent::ThetaLeaderTick { allowed_side: Side::BuyUp, .. })));
     }
 }
