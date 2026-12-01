@@ -145,6 +145,167 @@ pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<Mar
     Some(MarketEvent::PmusBook { ts_ns, seq, book: BookTop { best_bid_c, best_ask_c, bid_size: bid_qty, ask_size: ask_qty } })
 }
 
+/// Zero-allocation slice helper: extracts the unescaped JSON string value immediately following `key`
+/// (e.g., `key = "\"marketSlug\""`).
+#[inline]
+pub fn json_str_after<'a>(haystack: &'a str, key: &str) -> Option<&'a str> {
+    let idx = haystack.find(key)?;
+    let rest = haystack[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Zero-allocation slice helper: extracts a finite `f64` (quoted string or bare JSON number)
+/// immediately following `key`.
+#[inline]
+pub fn json_f64_after(haystack: &str, key: &str) -> Option<f64> {
+    let idx = haystack.find(key)?;
+    let rest = haystack[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let token = if let Some(inner) = rest.strip_prefix('"') {
+        let end = inner.find('"')?;
+        &inner[..end]
+    } else {
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).unwrap_or(rest.len());
+        &rest[..end]
+    };
+    token.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+#[inline]
+fn json_array_slice<'a>(haystack: &'a str, key: &str) -> Option<&'a str> {
+    let idx = haystack.find(key)?;
+    let rest = haystack[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if !rest.starts_with('[') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&rest[1..i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn scan_pmus_levels(arr_inner: &str, is_bid: bool) -> Option<(f64, f64)> {
+    let bytes = arr_inner.as_bytes();
+    let mut best_c = if is_bid { f64::NEG_INFINITY } else { f64::INFINITY };
+    let mut best_qty = 0.0;
+    let mut obj_start: Option<usize> = None;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = obj_start.take() {
+                        let obj = &arr_inner[st..=i];
+                        let has_px_obj = obj.contains("\"px\"");
+                        let px_usd = if has_px_obj { json_f64_after(obj, "\"value\"")? } else { json_f64_after(obj, "\"price\"")? };
+                        let qty = json_f64_after(obj, "\"qty\"").or_else(|| json_f64_after(obj, "\"size\""))?;
+                        if qty > 0.0 {
+                            let px_c = if has_px_obj || px_usd < 1.0 { px_usd * 100.0 } else { px_usd };
+                            if is_bid {
+                                if px_c > best_c + 1e-9 {
+                                    best_c = px_c;
+                                    best_qty = qty;
+                                } else if (px_c - best_c).abs() <= 1e-9 {
+                                    best_qty += qty;
+                                }
+                            } else if px_c < best_c - 1e-9 {
+                                best_c = px_c;
+                                best_qty = qty;
+                            } else if (px_c - best_c).abs() <= 1e-9 {
+                                best_qty += qty;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((best_c, best_qty))
+}
+
+/// Zero-heap-allocation fast decoder for live PM US `marketData` WebSocket text frames.
+/// Verifies `marketSlug == target_slug` (when present) and `state == "MARKET_STATE_OPEN"`,
+/// returning the exact same `MarketEvent::PmusBook` as [`decode_pmus_book_frame`] without DOM allocation.
+pub fn decode_pmus_book_str(ts_ns: i64, seq: u64, target_slug: &str, raw: &str) -> Option<MarketEvent> {
+    if !raw.contains("\"marketData\"") {
+        return None;
+    }
+    if let Some(slug) = json_str_after(raw, "\"marketSlug\"").or_else(|| json_str_after(raw, "\"slug\"")) {
+        if slug != target_slug {
+            return None;
+        }
+    }
+    let md_idx = raw.find("\"marketData\"")?;
+    let md_slice = &raw[md_idx..];
+    if let Some(state) = json_str_after(md_slice, "\"state\"") {
+        if state != "MARKET_STATE_OPEN" {
+            return None;
+        }
+    }
+    let bids_s = json_array_slice(md_slice, "\"bids\"")?;
+    let asks_s = json_array_slice(md_slice, "\"offers\"").or_else(|| json_array_slice(md_slice, "\"asks\""))?;
+    let (best_bid_c, bid_size) = scan_pmus_levels(bids_s, true)?;
+    let (best_ask_c, ask_size) = scan_pmus_levels(asks_s, false)?;
+    if !best_bid_c.is_finite()
+        || !best_ask_c.is_finite()
+        || !(0.0..=100.0).contains(&best_bid_c)
+        || !(0.0..=100.0).contains(&best_ask_c)
+        || best_bid_c >= best_ask_c
+    {
+        return None;
+    }
+    Some(MarketEvent::PmusBook { ts_ns, seq, book: BookTop { best_bid_c, best_ask_c, bid_size, ask_size } })
+}
+
 /// Decode a Kalshi `orderbook_snapshot` WebSocket frame into `MarketEvent::KalshiBook`.
 /// Supports both modern fixed-point dollar arrays (`yes_dollars_fp`/`no_dollars_fp`, `yes_dollars`/`no_dollars`)
 /// and legacy cent arrays (`yes`/`no`). Filters out zero-quantity deleted levels.
@@ -249,6 +410,38 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+
+        // Verify zero-allocation `decode_pmus_book_str` matches `decode_pmus_book_frame` bit-for-bit
+        // including same-price level aggregation and slug/state filtering.
+        let raw_agg = json!({
+            "marketData": {
+                "marketSlug": "cpc-btc-updown-5m-live",
+                "state": "MARKET_STATE_OPEN",
+                "bids": [
+                    {"px": {"value": "0.68"}, "qty": "15"},
+                    {"px": {"value": "0.68"}, "qty": "25"},
+                    {"px": {"value": "0.66"}, "qty": "100"}
+                ],
+                "offers": [
+                    {"px": {"value": "0.71"}, "qty": "12"},
+                    {"px": {"value": "0.71"}, "qty": "8"},
+                    {"px": {"value": "0.73"}, "qty": "50"}
+                ]
+            }
+        });
+        let raw_txt = raw_agg.to_string();
+        let dom_ev = decode_pmus_book_frame(9_999, 7, &raw_agg);
+        let zc_ev = decode_pmus_book_str(9_999, 7, "cpc-btc-updown-5m-live", &raw_txt);
+        match (zc_ev, dom_ev) {
+            (
+                Some(MarketEvent::PmusBook { ts_ns: t1, seq: s1, book: b1 }),
+                Some(MarketEvent::PmusBook { ts_ns: t2, seq: s2, book: b2 }),
+            ) => {
+                assert_eq!((t1, s1, b1), (t2, s2, b2));
+            }
+            other => panic!("expected matching PmusBook events, got {other:?}"),
+        }
+        assert!(decode_pmus_book_str(9_999, 7, "wrong-slug", &raw_txt).is_none());
     }
 
     #[cfg(feature = "live")]

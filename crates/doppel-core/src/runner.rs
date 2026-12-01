@@ -319,6 +319,7 @@ pub struct ExecutionCore {
     pos_hold_to_expiry: bool,
     pending_taker_ctx: Option<PendingTakerCtx>,
     last_spot_fair_up: Option<(i64, f64)>,
+    last_theta_tick: Option<(i64, f64, f64, Side)>,
     last_exit_sent_ns: i64,
     last_taker_sent_ns: i64,
     last_taker_fill_ns: i64,
@@ -367,6 +368,7 @@ impl ExecutionCore {
             pos_hold_to_expiry: false,
             pending_taker_ctx: None,
             last_spot_fair_up: None,
+            last_theta_tick: None,
             last_exit_sent_ns: i64::MIN / 2,
             last_taker_sent_ns: i64::MIN / 2,
             last_taker_fill_ns: i64::MIN / 2,
@@ -616,6 +618,7 @@ impl ExecutionCore {
                 self.pos_hold_to_expiry = false;
                 self.pending_taker_ctx = None;
                 self.last_spot_fair_up = None;
+                self.last_theta_tick = None;
                 self.last_exit_sent_ns = i64::MIN / 2;
                 self.last_taker_sent_ns = i64::MIN / 2;
                 self.last_taker_fill_ns = i64::MIN / 2;
@@ -659,6 +662,17 @@ impl ExecutionCore {
                     if self.cfg.enable_edge_conv_exit && self.internal_pos.abs() >= 1.0 {
                         return self.on_timer(ts_ns);
                     }
+                    if self.cfg.enable_theta_sweep && self.internal_pos.abs() < 1.0 {
+                        if let Some((t_th, fair_up, th_tte_s, side)) = self.last_theta_tick {
+                            let dt_ns = ts_ns.saturating_sub(t_th);
+                            if dt_ns <= 500_000_000 {
+                                let live_tte_s = th_tte_s - (dt_ns as f64 / NS as f64);
+                                if live_tte_s >= 6.0 {
+                                    return self.on_theta_leader(ts_ns, fair_up, live_tte_s, side);
+                                }
+                            }
+                        }
+                    }
                     CoreAction::None
                 }
             },
@@ -700,7 +714,9 @@ impl ExecutionCore {
             }
             MarketEvent::ThetaLeaderTick { ts_ns, fair_up, tte_s, allowed_side } => {
                 if fair_up.is_finite() {
-                    self.last_spot_fair_up = Some((ts_ns, fair_up.clamp(0.001, 0.999)));
+                    let clamped = fair_up.clamp(0.001, 0.999);
+                    self.last_spot_fair_up = Some((ts_ns, clamped));
+                    self.last_theta_tick = Some((ts_ns, clamped, tte_s, allowed_side));
                 }
                 self.on_theta_leader(ts_ns, fair_up, tte_s, allowed_side)
             }
@@ -1868,5 +1884,34 @@ mod tests {
             CoreAction::PlaceTaker(_)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn book_arrival_immediately_sweeps_stale_theta_quote_without_polling_wait() {
+        let mut cfg = CoreConfig { enable_theta_sweep: true, ..CoreConfig::default() };
+        cfg.theta_sweep.min_entry_c = 65.0;
+        cfg.theta_sweep.max_entry_c = 85.0;
+        cfg.theta_sweep.min_net_edge_post31_c = 4.0;
+        cfg.taker.max_qty = 16.0;
+        cfg.taker.max_inventory = 16.0;
+        let mut core = ExecutionCore::new(cfg, T0);
+
+        // 1) Initial book is tightly marked at 82/85 -> fair_up = 0.86 does NOT clear 4c edge at 85c ask.
+        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 10, seq: 1, book: book(82.0, 85.0) }), CoreAction::None);
+        assert_eq!(
+            core.on_event(MarketEvent::ThetaLeaderTick { ts_ns: T0 + 20, fair_up: 0.86, tte_s: 40.0, allowed_side: Side::BuyUp }),
+            CoreAction::None
+        );
+
+        // 2) 15ms later, a slow maker posts a stale 76c ask (`74/76`): `PmusBook` IMMEDIATELY fires `PlaceTaker`
+        // without waiting for the next periodic spot `ThetaLeaderTick`!
+        match core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 15_000_020, seq: 2, book: book(74.0, 76.0) }) {
+            CoreAction::PlaceTaker(intent) => {
+                assert_eq!(intent.side, Side::BuyUp);
+                assert!((intent.qty - 16.0).abs() < 1e-9);
+                assert!((intent.limit_c - 77.0).abs() < 1e-9);
+            }
+            other => panic!("expected immediate book-driven PlaceTaker, got {other:?}"),
+        }
     }
 }
