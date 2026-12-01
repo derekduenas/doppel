@@ -439,14 +439,38 @@ fn fetch_reconcile_events<'a, T: WireTransport>(
     targets: Vec<(Venue, String)>,
     transport: &'a T,
 ) -> BoxFuture<'a, Vec<Option<MarketEvent>>> {
+    fetch_reconcile_events_after(Duration::ZERO, targets, transport)
+}
+
+fn fetch_reconcile_events_after<'a, T: WireTransport>(
+    delay: Duration,
+    targets: Vec<(Venue, String)>,
+    transport: &'a T,
+) -> BoxFuture<'a, Vec<Option<MarketEvent>>> {
     Box::pin(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let mut snaps = Vec::with_capacity(targets.len());
         for (venue, market) in targets {
             let (pos_req, bal_req) = reconcile_requests(venue);
             let (pos_res, bal_res) = tokio::join!(transport.send_request(&pos_req), transport.send_request(&bal_req));
             let snap = match (pos_res, bal_res) {
-                (Ok(p), Ok(b)) => parse_reconcile_snapshot(venue, &market, wall_ns(), &p, &b).ok(),
-                _ => None,
+                (Ok(p), Ok(b)) => match parse_reconcile_snapshot(venue, &market, wall_ns(), &p, &b) {
+                    Ok(ev) => Some(ev),
+                    Err(e) => {
+                        eprintln!("reconcile_warn: venue={venue:?} parse_err={e}");
+                        None
+                    }
+                },
+                (Err(ep), _) => {
+                    eprintln!("reconcile_warn: venue={venue:?} positions_err={ep}");
+                    None
+                }
+                (_, Err(eb)) => {
+                    eprintln!("reconcile_warn: venue={venue:?} balances_err={eb}");
+                    None
+                }
             };
             snaps.push(snap);
         }
@@ -513,15 +537,27 @@ pub async fn run_event_loop<T: WireTransport>(
         cfg.mode == RunMode::Live && !cfg.core.enable_maker && !cfg.core.enable_pair && cfg.venues().contains(&Venue::Pmus);
     if cfg.mode == RunMode::Live {
         // Seed initial venue cash offset and warm TLS 1.3 + HTTP/2 stream (plus the orders gateway in pure-taker mode).
-        let rec_act = if keep_orders_gw_hot {
-            let warm_req = open_orders_request(Venue::Pmus, &cfg.ctx);
-            let (act, _) = tokio::join!(run_reconcile_pass(&cfg, transport, &mut core, wall_ns()), transport.send_request(&warm_req));
-            act
-        } else {
-            run_reconcile_pass(&cfg, transport, &mut core, wall_ns()).await
-        };
-        if let CoreAction::EmergencyKill { latch } = rec_act {
-            return halt(&cfg, transport, latch, "initial_reconcile_failed").await;
+        // Retry up to 3 times on transient HTTP hiccups so startup never arms without a verified baseline.
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let rec_act = if keep_orders_gw_hot && attempt == 0 {
+                let warm_req = open_orders_request(Venue::Pmus, &cfg.ctx);
+                let (act, _) = tokio::join!(run_reconcile_pass(&cfg, transport, &mut core, wall_ns()), transport.send_request(&warm_req));
+                act
+            } else {
+                run_reconcile_pass(&cfg, transport, &mut core, wall_ns()).await
+            };
+            if let CoreAction::EmergencyKill { latch } = rec_act {
+                return halt(&cfg, transport, latch, "initial_reconcile_failed").await;
+            }
+            if core.has_reconcile_baseline() {
+                break;
+            }
+        }
+        if !core.has_reconcile_baseline() {
+            return halt(&cfg, transport, RiskLatch::KilledReconcileTimeout, "initial_reconcile_failed").await;
         }
     }
     let mut failures = 0u32;
@@ -588,6 +624,7 @@ pub async fn run_event_loop<T: WireTransport>(
                 rec_fut = None;
                 let now = wall_ns();
                 if started_epoch == order_epoch {
+                    let had_failure = snaps.iter().any(Option::is_none);
                     let mut act = CoreAction::None;
                     for ev in snaps.into_iter().flatten() {
                         act = core.on_event(ev);
@@ -597,6 +634,11 @@ pub async fn run_event_loop<T: WireTransport>(
                     }
                     if act == CoreAction::None {
                         act = core.check_reconcile_heartbeat(now);
+                    }
+                    if had_failure && act == CoreAction::None {
+                        // Transient HTTP/gateway hiccup: fast-retry in 300ms instead of waiting a full reconcile_interval.
+                        let retry_delay = Duration::from_millis(300).min(cfg.reconcile_interval);
+                        rec_fut = Some((order_epoch, fetch_reconcile_events_after(retry_delay, venue_targets(&cfg), transport)));
                     }
                     act
                 } else {
@@ -997,6 +1039,45 @@ mod tests {
         };
         let (_tx, rx) = mpsc::channel::<MarketEvent>(4);
         assert!(matches!(run_event_loop(c, &t, rx, wall_ns()).await, HaltReason::Killed { latch: RiskLatch::KilledPositionDrift, .. }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct FlakyReconcileMock {
+        calls: AtomicUsize,
+    }
+
+    impl WireTransport for FlakyReconcileMock {
+        fn send_request<'a>(&'a self, r: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
+            Box::pin(async move {
+                if r.method == "GET" && r.path.contains("positions") {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    // Fail first startup GET and first in-loop GET, then succeed.
+                    if n == 0 || n == 2 {
+                        return Err("transient 502".into());
+                    }
+                    return Ok(json!({"positions": {}, "eof": true}));
+                }
+                if r.method == "GET" {
+                    return Ok(json!({"balances": [{"buyingPower": "75.00"}]}));
+                }
+                Ok(json!({"canceledOrderIds": []}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_reconcile_hiccup_retries_fast_without_false_kill() {
+        let d = tmp("flaky-rec");
+        let mut c = cfg(&d);
+        c.mode = RunMode::Live;
+        c.reconcile_interval = Duration::from_millis(40);
+        c.max_run = Some(Duration::from_millis(420));
+        let t = FlakyReconcileMock { calls: AtomicUsize::new(0) };
+        let (_tx, rx) = mpsc::channel::<MarketEvent>(4);
+        let res = run_event_loop(c.clone(), &t, rx, wall_ns()).await;
+        assert_eq!(res, HaltReason::ChannelClosed, "transient reconcile GET error must retry cleanly");
+        assert!(!c.kill_file.exists());
+        assert!(t.calls.load(Ordering::SeqCst) >= 4, "expected startup retry + fast in-loop retry");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

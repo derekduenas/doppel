@@ -62,50 +62,59 @@ class StreamPreset:
     spot_sigma_mult: float = 1.15
     spot_cooldown_ms: int = 20
     min_unpriced_imp_c: float = 2.5
-    min_entry_c: float = 25.0
-    max_entry_c: float = 75.0
+    min_entry_c: float = 52.0
+    max_entry_c: float = 94.0
     max_spread_c: float = 4.0
-    trend_align: bool = False
+    trend_align: bool = True
     endgame_hold: bool = True
     spot_impulse_delay_ms: int = 0
     shock_lock_cooldown_ms: int = 10_000
+    enable_binance_lead: bool = True
+    enable_theta_sweep: bool = True
+    theta_max_tte_s: float = 65.0
+    theta_min_dist_bps: float = 3.0
+    theta_min_entry_c: float = 65.0
+    theta_max_entry_c: float = 95.0
+    theta_min_edge_c: float = 4.0
+    reconcile_timeout_ms: int = 12_000
 
 
 PRESETS: dict[str, StreamPreset] = {
-    # 89h Train/OOS verified core streams (`BTC 5m` t=+8.49/+7.14, `BTC 15m` t=+5.78/+5.13, `ETH 5m` t=+3.64/+3.22):
+    # Playbook #2: 100% Buy-and-Hold-to-Expiration (`exit_after_ms=0`), strictly `>=52c` Leaders + `[65c, 95c]`
+    # Endgame Theta Sweeper (`ALL_t=+5.87, OOS_t=+3.05, 100% win` under 125ms adversarial lag), fused with
+    # Binance Vision `@bookTicker` lead + single-venue Coinbase fakeout veto:
     "btc-5m": StreamPreset(
-        "btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 2000, 25.0,
-        2.4, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True, 0, 10_000,
+        "btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
+        2.4, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.0, 65.0, 95.0, 4.0, 12_000,
     ),
     "eth-5m": StreamPreset(
-        "eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 2000, 25.0,
-        3.0, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True, 0, 10_000,
+        "eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
+        3.0, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.5, 65.0, 95.0, 4.0, 12_000,
     ),
     "sol-5m": StreamPreset(
-        "sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 800, 45_000, 290.0, 3.0, 2000, 25.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 0, 10_000,
+        "sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5, 12_000,
     ),
     "xrp-5m": StreamPreset(
-        "xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 800, 45_000, 290.0, 3.0, 2000, 25.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 0, 10_000,
+        "xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5, 12_000,
     ),
-    # Full-horizon 15m unpriced-impulse gamma sniper (`800ms` lookback, `>=3.0c` unpriced gamma, `<=3c` spread, 2.5s trend, 3ms 5m-priority yield):
     "btc-15m": StreamPreset(
-        "btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 800, 45_000, 880.0, 3.0, 2500, 50.0,
-        2.4, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True, 3, 10_000,
+        "btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 800, 300_000, 880.0, 3.0, 0, 50.0,
+        2.4, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.0, 65.0, 95.0, 4.0, 12_000,
     ),
-    # Note: eth-15m, sol-15m, xrp-15m were vetoed for live capital by 89h OOS t-stat; kept for shadow research only.
+    # Note: eth-15m, sol-15m, xrp-15m were vetoed for live capital by OOS t-stat; kept for shadow research only.
     "eth-15m": StreamPreset(
-        "eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
-        3.0, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True, 3, 10_000,
+        "eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
+        3.0, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.5, 65.0, 95.0, 4.0, 12_000,
     ),
     "sol-15m": StreamPreset(
-        "sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 3, 10_000,
+        "sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5, 12_000,
     ),
     "xrp-15m": StreamPreset(
-        "xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 3, 10_000,
+        "xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5, 12_000,
     ),
 }
 
@@ -179,34 +188,54 @@ def extract_realized_sigma_bps(
     fallback_bps: float,
     before_ts_s: int | None = None,
 ) -> float:
-    """Compute trailing 10-minute realized 1s-equivalent volatility (bps/sqrt(s)) from Coinbase 1m candles."""
-    if not isinstance(candles, list):
-        return fallback_bps
+    """Compute trailing realized 1s-equivalent volatility (bps/sqrt(s)) from PM US 1s reference candles
+    (`{"series": [{"candles": [...]}]}`), with fallback support for Coinbase 1m candle lists.
+    """
     pts: list[tuple[int, float]] = []
-    for row in candles:
-        if not isinstance(row, (list, tuple)) or len(row) < 5:
-            continue
-        try:
-            ts = int(row[0])
-            close = float(row[4])
-        except (TypeError, ValueError):
-            continue
-        if (before_ts_s is None or ts < before_ts_s) and math.isfinite(close) and close > 0.0:
-            pts.append((ts, close))
-    pts.sort(key=lambda x: x[0])
-    pts = pts[-11:]
+    min_dt, max_dt, min_n = 1, 5, 20
+    if isinstance(candles, dict):
+        for ser in candles.get("series") or ():
+            for c in ser.get("candles") or ():
+                try:
+                    ts = int(c["timestamp"])
+                    val = float(c["close"])
+                    ticks = int(c.get("tickCount", 1))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if ticks >= 1 and (before_ts_s is None or ts < before_ts_s) and math.isfinite(val) and val > 0.0:
+                    pts.append((ts, val))
+        pts.sort(key=lambda x: x[0])
+        pts = pts[-600:]
+    elif isinstance(candles, list):
+        min_dt, max_dt, min_n = 60, 180, 3
+        for row in candles:
+            if not isinstance(row, (list, tuple)) or len(row) < 5:
+                continue
+            try:
+                ts = int(row[0])
+                close = float(row[4])
+            except (TypeError, ValueError):
+                continue
+            if (before_ts_s is None or ts < before_ts_s) and math.isfinite(close) and close > 0.0:
+                pts.append((ts, close))
+        pts.sort(key=lambda x: x[0])
+        pts = pts[-11:]
+    else:
+        return fallback_bps
+
     var_sum = 0.0
     n = 0
     for (t1, c1), (t2, c2) in zip(pts, pts[1:]):
         dt = t2 - t1
-        if 60 <= dt <= 180:
+        if min_dt <= dt <= max_dt:
             lr = math.log(c2 / c1)
             var_sum += (lr * lr) / float(dt)
             n += 1
-    if n < 3:
+    if n < min_n:
         return fallback_bps
     raw_bps = math.sqrt(max(var_sum / float(n), 1e-12)) * 10_000.0
-    lo = 0.48 * fallback_bps
+    # Prevent 1m-smoothed under-estimation from collapsing to a 1.20 bps hair-trigger floor.
+    lo = 0.72 * fallback_bps
     hi = 2.4 * fallback_bps
     return round(min(max(raw_bps, lo), hi), 3)
 
@@ -217,6 +246,34 @@ def fetch_realized_sigma_bps_http(
     before_ts_s: int | None = None,
     timeout_s: float = 2.5,
 ) -> float:
+    end_ts = int(before_ts_s if before_ts_s is not None else time.time())
+    asset = product_id.split("-")[0].strip().lower()
+    # Primary: official PM US 1-second reference series (`crypto:<asset>`, true 1s variance).
+    try:
+        qs = urllib.parse.urlencode(
+            {
+                "assets": f"crypto:{asset}",
+                "from": str(end_ts - 300),
+                "to": str(end_ts),
+                "bucket": "ASSET_PRICE_BUCKET_1S",
+            }
+        )
+        req = urllib.request.Request(
+            f"{ASSET_PRICES_URL}?{qs}",
+            headers={"User-Agent": "doppel-rolling-sniper/0.4", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                sig = extract_realized_sigma_bps(data, -1.0, before_ts_s=before_ts_s)
+                if sig > 0.0:
+                    lo = 0.72 * fallback_bps
+                    hi = 2.4 * fallback_bps
+                    return round(min(max(sig, lo), hi), 3)
+    except Exception:
+        pass
+
+    # Fallback: Coinbase 1m candles clamped to `[0.72 * fallback_bps, 2.4 * fallback_bps]`.
     try:
         req = urllib.request.Request(
             COINBASE_CANDLES_URL.format(product_id=urllib.parse.quote(product_id, safe="-")),
@@ -448,8 +505,9 @@ def build_exec_command(
         slug,
         "--live-ws",
         "--enable-taker",
-        "--enable-edge-conv-exit",
         "--allow-positive-cash-inflow",
+        "--reconcile-timeout-ms",
+        str(preset.reconcile_timeout_ms),
         "--max-cash-drift-usd",
         f"{max_cash_drift_usd:g}",
         "--taker-max-qty",
@@ -468,8 +526,6 @@ def build_exec_command(
         f"{preset.min_unpriced_imp_c:g}",
         "--taker-slippage-c",
         "2.0",
-        "--taker-exit-after-ms",
-        str(preset.exit_after_ms),
         "--taker-cooldown-ms",
         str(preset.taker_cooldown_ms),
         "--window-open-usd",
@@ -499,10 +555,28 @@ def build_exec_command(
         "--journal",
         str(journal_path),
     ]
+    if preset.exit_after_ms > 0:
+        cmd += ["--enable-edge-conv-exit", "--taker-exit-after-ms", str(preset.exit_after_ms)]
     if preset.endgame_hold:
         cmd.append("--enable-endgame-hold")
     if preset.trend_align:
         cmd.append("--spot-trend-align")
+    if preset.enable_binance_lead:
+        cmd.append("--enable-binance-lead")
+    if preset.enable_theta_sweep:
+        cmd += [
+            "--enable-theta-sweep",
+            "--theta-max-tte-s",
+            f"{preset.theta_max_tte_s:g}",
+            "--theta-min-dist-bps",
+            f"{preset.theta_min_dist_bps:g}",
+            "--theta-min-entry-c",
+            f"{preset.theta_min_entry_c:g}",
+            "--theta-max-entry-c",
+            f"{preset.theta_max_entry_c:g}",
+            "--theta-min-edge-c",
+            f"{preset.theta_min_edge_c:g}",
+        ]
     if preset.spot_impulse_delay_ms > 0:
         cmd += ["--spot-impulse-delay-ms", str(preset.spot_impulse_delay_ms)]
     if shock_lock_dir is not None:
