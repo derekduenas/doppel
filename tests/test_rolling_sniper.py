@@ -81,6 +81,7 @@ def test_slug_and_boundary_extraction():
         sigma_bps=sig,
         shock_lock_dir=Path("/var/lib/doppel/sniper"),
     )
+    assert "--enable-taker" not in cmd
     assert "--enable-edge-conv-exit" not in cmd
     assert "--taker-exit-after-ms" not in cmd
     assert "--enable-binance-lead" in cmd
@@ -91,10 +92,10 @@ def test_slug_and_boundary_extraction():
     assert cmd[cmd.index("--reconcile-interval-ms") + 1] == "8000"
     assert cmd[cmd.index("--reconcile-timeout-ms") + 1] == "36000"
     assert cmd[cmd.index("--taker-min-entry-c") + 1] == "52"
-    assert cmd[cmd.index("--taker-max-entry-c") + 1] == "94"
+    assert cmd[cmd.index("--taker-max-entry-c") + 1] == "85"
     assert cmd[cmd.index("--theta-max-tte-s") + 1] == "65"
     assert cmd[cmd.index("--theta-min-entry-c") + 1] == "65"
-    assert cmd[cmd.index("--theta-max-entry-c") + 1] == "95"
+    assert cmd[cmd.index("--theta-max-entry-c") + 1] == "85"
     assert cmd[cmd.index("--theta-min-edge-c") + 1] == "4"
     assert cmd[cmd.index("--spot-min-thresh-bps") + 1] == "2.4"
     assert cmd[cmd.index("--spot-sigma-mult") + 1] == "1.15"
