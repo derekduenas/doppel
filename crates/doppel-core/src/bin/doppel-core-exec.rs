@@ -180,6 +180,14 @@ async fn main() -> ExitCode {
     if args.iter().any(|a| a == "--allow-positive-cash-inflow") {
         cfg.core.allow_positive_cash_inflow = true;
     }
+    match flag_i64(&args, "--reconcile-interval-ms") {
+        Ok(Some(ms)) => cfg.reconcile_interval = Duration::from_millis(ms as u64),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
     match flag_i64(&args, "--reconcile-timeout-ms") {
         Ok(Some(ms)) => cfg.core.reconcile_timeout_ns = ms * 1_000_000,
         Ok(None) => {}

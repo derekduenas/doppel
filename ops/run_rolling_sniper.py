@@ -76,7 +76,9 @@ class StreamPreset:
     theta_min_entry_c: float = 65.0
     theta_max_entry_c: float = 95.0
     theta_min_edge_c: float = 4.0
-    reconcile_timeout_ms: int = 12_000
+    reconcile_interval_ms: int = 8_000
+    reconcile_timeout_ms: int = 36_000
+    rollover_stagger_s: float = 0.0
 
 
 PRESETS: dict[str, StreamPreset] = {
@@ -85,36 +87,44 @@ PRESETS: dict[str, StreamPreset] = {
     # Binance Vision `@bookTicker` lead + single-venue Coinbase fakeout veto:
     "btc-5m": StreamPreset(
         "btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
-        2.4, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.0, 65.0, 95.0, 4.0, 12_000,
+        2.4, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.0, 65.0, 95.0, 4.0,
+        8_000, 36_000, 0.0,
     ),
     "eth-5m": StreamPreset(
         "eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
-        3.0, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.5, 65.0, 95.0, 4.0, 12_000,
+        3.0, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.5, 65.0, 95.0, 4.0,
+        8_000, 36_000, 1.4,
     ),
     "sol-5m": StreamPreset(
         "sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5, 12_000,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5,
+        8_000, 36_000, 2.1,
     ),
     "xrp-5m": StreamPreset(
         "xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5, 12_000,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5,
+        8_000, 36_000, 2.8,
     ),
     "btc-15m": StreamPreset(
         "btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 800, 300_000, 880.0, 3.0, 0, 50.0,
-        2.4, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.0, 65.0, 95.0, 4.0, 12_000,
+        2.4, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.0, 65.0, 95.0, 4.0,
+        8_000, 36_000, 0.7,
     ),
     # Note: eth-15m, sol-15m, xrp-15m were vetoed for live capital by OOS t-stat; kept for shadow research only.
     "eth-15m": StreamPreset(
         "eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        3.0, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.5, 65.0, 95.0, 4.0, 12_000,
+        3.0, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.5, 65.0, 95.0, 4.0,
+        8_000, 36_000, 1.8,
     ),
     "sol-15m": StreamPreset(
         "sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5, 12_000,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5,
+        8_000, 36_000, 2.4,
     ),
     "xrp-15m": StreamPreset(
         "xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5, 12_000,
+        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5,
+        8_000, 36_000, 3.0,
     ),
 }
 
@@ -506,6 +516,8 @@ def build_exec_command(
         "--live-ws",
         "--enable-taker",
         "--allow-positive-cash-inflow",
+        "--reconcile-interval-ms",
+        str(preset.reconcile_interval_ms),
         "--reconcile-timeout-ms",
         str(preset.reconcile_timeout_ms),
         "--max-cash-drift-usd",
@@ -651,9 +663,11 @@ def run_supervisor(
             sleeper(min(wait_s, 5.0))
             continue
 
-        # Wait at least 1.2s past window open so `timestamp == start_s - 1` is published.
-        if now < start_s + 1.2:
-            sleeper(start_s + 1.2 - now)
+        # Wait at least 1.2s (+ deterministic sibling rollover stagger) past window open so `timestamp == start_s - 1`
+        # is published and multi-stream `/v1/portfolio/positions` startups never burst simultaneously.
+        min_open_s = start_s + 1.2 + preset.rollover_stagger_s
+        if now < min_open_s:
+            sleeper(min_open_s - now)
 
         ptb = wait_for_boundary_price(
             preset.asset,
