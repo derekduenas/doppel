@@ -435,10 +435,16 @@ fn venue_targets(cfg: &RuntimeConfig) -> Vec<(Venue, String)> {
         .collect()
 }
 
-fn fetch_reconcile_events<'a, T: WireTransport>(
-    targets: Vec<(Venue, String)>,
-    transport: &'a T,
-) -> BoxFuture<'a, Vec<Option<MarketEvent>>> {
+struct ReconcileBatch {
+    snaps: Vec<Option<MarketEvent>>,
+    rate_limited: bool,
+}
+
+fn is_rate_limited_err(err: &str) -> bool {
+    err.contains("429") || err.contains("1015") || err.contains("Too Many Requests")
+}
+
+fn fetch_reconcile_events<'a, T: WireTransport>(targets: Vec<(Venue, String)>, transport: &'a T) -> BoxFuture<'a, ReconcileBatch> {
     fetch_reconcile_events_after(Duration::ZERO, targets, transport)
 }
 
@@ -446,12 +452,13 @@ fn fetch_reconcile_events_after<'a, T: WireTransport>(
     delay: Duration,
     targets: Vec<(Venue, String)>,
     transport: &'a T,
-) -> BoxFuture<'a, Vec<Option<MarketEvent>>> {
+) -> BoxFuture<'a, ReconcileBatch> {
     Box::pin(async move {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
         let mut snaps = Vec::with_capacity(targets.len());
+        let mut rate_limited = false;
         for (venue, market) in targets {
             let (pos_req, bal_req) = reconcile_requests(venue);
             let (pos_res, bal_res) = tokio::join!(transport.send_request(&pos_req), transport.send_request(&bal_req));
@@ -463,26 +470,42 @@ fn fetch_reconcile_events_after<'a, T: WireTransport>(
                         None
                     }
                 },
-                (Err(ep), _) => {
+                (Err(ep), bal_other) => {
+                    if is_rate_limited_err(&ep) {
+                        rate_limited = true;
+                    }
+                    if let Err(ref eb) = bal_other {
+                        if is_rate_limited_err(eb) {
+                            rate_limited = true;
+                        }
+                    }
                     eprintln!("reconcile_warn: venue={venue:?} positions_err={ep}");
                     None
                 }
                 (_, Err(eb)) => {
+                    if is_rate_limited_err(&eb) {
+                        rate_limited = true;
+                    }
                     eprintln!("reconcile_warn: venue={venue:?} balances_err={eb}");
                     None
                 }
             };
             snaps.push(snap);
         }
-        snaps
+        ReconcileBatch { snaps, rate_limited }
     })
 }
 
-async fn run_reconcile_pass<T: WireTransport>(cfg: &RuntimeConfig, transport: &T, core: &mut ExecutionCore, now: i64) -> CoreAction {
+async fn run_reconcile_pass<T: WireTransport>(
+    cfg: &RuntimeConfig,
+    transport: &T,
+    core: &mut ExecutionCore,
+    now: i64,
+) -> (CoreAction, bool) {
     let mut act = CoreAction::None;
-    let snaps = fetch_reconcile_events(venue_targets(cfg), transport).await;
+    let batch = fetch_reconcile_events(venue_targets(cfg), transport).await;
     // A failed or malformed reconcile yields None and does not refresh the heartbeat; it times out instead.
-    for ev in snaps.into_iter().flatten() {
+    for ev in batch.snaps.into_iter().flatten() {
         act = core.on_event(ev);
         if matches!(act, CoreAction::EmergencyKill { .. }) {
             break;
@@ -491,7 +514,7 @@ async fn run_reconcile_pass<T: WireTransport>(cfg: &RuntimeConfig, transport: &T
     if act == CoreAction::None {
         act = core.check_reconcile_heartbeat(now);
     }
-    act
+    (act, batch.rate_limited)
 }
 
 async fn halt<T: WireTransport>(cfg: &RuntimeConfig, transport: &T, latch: RiskLatch, why: &'static str) -> HaltReason {
@@ -536,19 +559,17 @@ pub async fn run_event_loop<T: WireTransport>(
     let keep_orders_gw_hot =
         cfg.mode == RunMode::Live && !cfg.core.enable_maker && !cfg.core.enable_pair && cfg.venues().contains(&Venue::Pmus);
     if cfg.mode == RunMode::Live {
-        // Seed initial venue cash offset and warm TLS 1.3 + HTTP/2 stream (plus the orders gateway in pure-taker mode).
-        // Retry up to 3 times on transient HTTP hiccups so startup never arms without a verified baseline.
+        // Seed initial venue cash offset and warm TLS 1.3 + HTTP/2 stream.
+        // Retry up to 3 times on transient HTTP hiccups (backing off longer on HTTP 429 / Cloudflare 1015)
+        // so startup never arms without a verified baseline.
+        let mut last_rate_limited = false;
         for attempt in 0..3u32 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                let backoff = if last_rate_limited { Duration::from_millis(3500) } else { Duration::from_millis(250) };
+                tokio::time::sleep(backoff).await;
             }
-            let rec_act = if keep_orders_gw_hot && attempt == 0 {
-                let warm_req = open_orders_request(Venue::Pmus, &cfg.ctx);
-                let (act, _) = tokio::join!(run_reconcile_pass(&cfg, transport, &mut core, wall_ns()), transport.send_request(&warm_req));
-                act
-            } else {
-                run_reconcile_pass(&cfg, transport, &mut core, wall_ns()).await
-            };
+            let (rec_act, rl) = run_reconcile_pass(&cfg, transport, &mut core, wall_ns()).await;
+            last_rate_limited = rl;
             if let CoreAction::EmergencyKill { latch } = rec_act {
                 return halt(&cfg, transport, latch, "initial_reconcile_failed").await;
             }
@@ -562,7 +583,8 @@ pub async fn run_event_loop<T: WireTransport>(
     }
     let mut failures = 0u32;
     let mut order_epoch: u64 = 0;
-    let mut rec_fut: Option<(u64, BoxFuture<'_, Vec<Option<MarketEvent>>>)> = None;
+    let mut fast_retried_this_tick = false;
+    let mut rec_fut: Option<(u64, BoxFuture<'_, ReconcileBatch>)> = None;
     let mut gw_warm_fut: Option<BoxFuture<'_, ()>> = None;
     let mut kill_tick = tokio::time::interval(cfg.kill_poll_interval);
     kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -570,7 +592,7 @@ pub async fn run_event_loop<T: WireTransport>(
     rec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut exit_tick = tokio::time::interval(Duration::from_millis(25));
     exit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut gw_warm_tick = tokio::time::interval(Duration::from_secs(8));
+    let mut gw_warm_tick = tokio::time::interval(Duration::from_secs(20));
     gw_warm_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     kill_tick.tick().await;
     rec_tick.tick().await;
@@ -613,10 +635,11 @@ pub async fn run_event_loop<T: WireTransport>(
                 core.on_event(MarketEvent::TimerTick { ts_ns: wall_ns() })
             }
             _ = rec_tick.tick(), if rec_fut.is_none() => {
+                fast_retried_this_tick = false;
                 rec_fut = Some((order_epoch, fetch_reconcile_events(venue_targets(&cfg), transport)));
                 continue;
             }
-            (started_epoch, snaps) = async {
+            (started_epoch, batch) = async {
                 let (ep, f) = rec_fut.as_mut().expect("guarded by is_some");
                 let ep_val = *ep;
                 (ep_val, f.await)
@@ -624,9 +647,9 @@ pub async fn run_event_loop<T: WireTransport>(
                 rec_fut = None;
                 let now = wall_ns();
                 if started_epoch == order_epoch {
-                    let had_failure = snaps.iter().any(Option::is_none);
+                    let had_failure = batch.snaps.iter().any(Option::is_none);
                     let mut act = CoreAction::None;
-                    for ev in snaps.into_iter().flatten() {
+                    for ev in batch.snaps.into_iter().flatten() {
                         act = core.on_event(ev);
                         if matches!(act, CoreAction::EmergencyKill { .. }) {
                             break;
@@ -635,9 +658,11 @@ pub async fn run_event_loop<T: WireTransport>(
                     if act == CoreAction::None {
                         act = core.check_reconcile_heartbeat(now);
                     }
-                    if had_failure && act == CoreAction::None {
-                        // Transient HTTP/gateway hiccup: fast-retry in 300ms instead of waiting a full reconcile_interval.
-                        let retry_delay = Duration::from_millis(300).min(cfg.reconcile_interval);
+                    if had_failure && act == CoreAction::None && !batch.rate_limited && !fast_retried_this_tick {
+                        // Non-429 transient HTTP/gateway hiccup: allow at most ONE fast retry per tick.
+                        // On HTTP 429 / Cloudflare 1015, yield until the next scheduled rec_tick so the sliding window drains.
+                        fast_retried_this_tick = true;
+                        let retry_delay = Duration::from_millis(500).min(cfg.reconcile_interval);
                         rec_fut = Some((order_epoch, fetch_reconcile_events_after(retry_delay, venue_targets(&cfg), transport)));
                     }
                     act
@@ -1078,6 +1103,47 @@ mod tests {
         assert_eq!(res, HaltReason::ChannelClosed, "transient reconcile GET error must retry cleanly");
         assert!(!c.kill_file.exists());
         assert!(t.calls.load(Ordering::SeqCst) >= 4, "expected startup retry + fast in-loop retry");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct RateLimitedReconcileMock {
+        calls: AtomicUsize,
+    }
+
+    impl WireTransport for RateLimitedReconcileMock {
+        fn send_request<'a>(&'a self, r: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
+            Box::pin(async move {
+                if r.method == "GET" && r.path.contains("positions") {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    // Succeed on startup (n == 0), return Cloudflare 429/1015 on first in-loop tick (n == 1), then succeed.
+                    if n == 1 {
+                        return Err("http 429 Too Many Requests: error code: 1015".into());
+                    }
+                    return Ok(json!({"positions": {}, "eof": true}));
+                }
+                if r.method == "GET" {
+                    return Ok(json!({"balances": [{"buyingPower": "75.00"}]}));
+                }
+                Ok(json!({"canceledOrderIds": []}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limited_reconcile_backs_off_without_retry_storm() {
+        let d = tmp("rl-rec");
+        let mut c = cfg(&d);
+        c.mode = RunMode::Live;
+        c.reconcile_interval = Duration::from_millis(80);
+        c.max_run = Some(Duration::from_millis(210));
+        let t = RateLimitedReconcileMock { calls: AtomicUsize::new(0) };
+        let (_tx, rx) = mpsc::channel::<MarketEvent>(4);
+        let res = run_event_loop(c.clone(), &t, rx, wall_ns()).await;
+        assert_eq!(res, HaltReason::ChannelClosed);
+        assert!(!c.kill_file.exists());
+        // Startup (1) + tick@80ms (429, no fast retry!) + tick@160ms (ok) => strictly 3 calls, never a spin storm.
+        let total = t.calls.load(Ordering::SeqCst);
+        assert!((3..=4).contains(&total), "429 must not trigger a fast-retry storm, got {total} calls");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

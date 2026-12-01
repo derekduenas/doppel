@@ -88,7 +88,8 @@ def test_slug_and_boundary_extraction():
     assert "--spot-trend-align" in cmd
     assert "--enable-endgame-hold" in cmd
     assert "--allow-positive-cash-inflow" in cmd
-    assert cmd[cmd.index("--reconcile-timeout-ms") + 1] == "12000"
+    assert cmd[cmd.index("--reconcile-interval-ms") + 1] == "8000"
+    assert cmd[cmd.index("--reconcile-timeout-ms") + 1] == "36000"
     assert cmd[cmd.index("--taker-min-entry-c") + 1] == "52"
     assert cmd[cmd.index("--taker-max-entry-c") + 1] == "94"
     assert cmd[cmd.index("--theta-max-tte-s") + 1] == "65"
