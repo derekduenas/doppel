@@ -92,11 +92,12 @@ def test_slug_and_boundary_extraction():
     assert cmd[cmd.index("--reconcile-interval-ms") + 1] == "8000"
     assert cmd[cmd.index("--reconcile-timeout-ms") + 1] == "36000"
     assert cmd[cmd.index("--taker-min-entry-c") + 1] == "52"
-    assert cmd[cmd.index("--taker-max-entry-c") + 1] == "85"
-    assert cmd[cmd.index("--theta-max-tte-s") + 1] == "65"
+    assert cmd[cmd.index("--taker-max-entry-c") + 1] == "88"
+    assert cmd[cmd.index("--theta-max-tte-s") + 1] == "90"
     assert cmd[cmd.index("--theta-min-entry-c") + 1] == "65"
-    assert cmd[cmd.index("--theta-max-entry-c") + 1] == "85"
+    assert cmd[cmd.index("--theta-max-entry-c") + 1] == "88"
     assert cmd[cmd.index("--theta-min-edge-c") + 1] == "4"
+    assert cmd[cmd.index("--theta-sigma-scale") + 1] == "0.65"
     assert cmd[cmd.index("--spot-min-thresh-bps") + 1] == "2.4"
     assert cmd[cmd.index("--spot-sigma-mult") + 1] == "1.15"
     assert cmd[cmd.index("--spot-cooldown-ms") + 1] == "20"
@@ -129,7 +130,8 @@ def test_slug_and_boundary_extraction():
     assert "--enable-binance-lead" in cmd15
     assert "--enable-theta-sweep" in cmd15
     assert "--taker-exit-after-ms" not in cmd15
-    assert cmd15[cmd15.index("--theta-max-tte-s") + 1] == "120"
+    assert cmd15[cmd15.index("--theta-max-tte-s") + 1] == "180"
+    assert cmd15[cmd15.index("--theta-sigma-scale") + 1] == "0.65"
     assert cmd15[cmd15.index("--spot-lb-ms") + 1] == "800"
     assert cmd15[cmd15.index("--taker-min-unpriced-impulse-c") + 1] == "3"
     assert cmd15[cmd15.index("--max-cash-drift-usd") + 1] == "12"
