@@ -108,9 +108,11 @@ pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<Mar
         let qty = json_f64(lvl.get("qty").unwrap_or(lvl.get("size").unwrap_or(&Value::Null)))?;
         if qty > 0.0 {
             let px_c = if lvl.get("px").is_some() || px_usd < 1.0 { px_usd * 100.0 } else { px_usd };
-            if px_c > best_bid_c {
+            if px_c > best_bid_c + 1e-9 {
                 best_bid_c = px_c;
                 bid_qty = qty;
+            } else if (px_c - best_bid_c).abs() <= 1e-9 {
+                bid_qty += qty;
             }
         }
     }
@@ -122,9 +124,11 @@ pub fn decode_pmus_book_frame(ts_ns: i64, seq: u64, frame: &Value) -> Option<Mar
         let qty = json_f64(lvl.get("qty").unwrap_or(lvl.get("size").unwrap_or(&Value::Null)))?;
         if qty > 0.0 {
             let px_c = if lvl.get("px").is_some() || px_usd < 1.0 { px_usd * 100.0 } else { px_usd };
-            if px_c < best_ask_c {
+            if px_c < best_ask_c - 1e-9 {
                 best_ask_c = px_c;
                 ask_qty = qty;
+            } else if (px_c - best_ask_c).abs() <= 1e-9 {
+                ask_qty += qty;
             }
         }
     }
@@ -201,6 +205,30 @@ mod tests {
                 assert!((book.best_bid_c - 48.0).abs() < 1e-9);
                 assert!((book.best_ask_c - 50.0).abs() < 1e-9);
                 assert!((book.bid_size - 120.0).abs() < 1e-9);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let agg_frame = json!({
+            "marketData": {
+                "bids": [
+                    {"px": {"value": "0.47"}, "qty": "200"},
+                    {"px": {"value": "0.48"}, "qty": "15"},
+                    {"px": {"value": "0.48"}, "qty": "25"}
+                ],
+                "offers": [
+                    {"px": {"value": "0.50"}, "qty": "3"},
+                    {"px": {"value": "0.50"}, "qty": "17"},
+                    {"px": {"value": "0.51"}, "qty": "100"}
+                ]
+            }
+        });
+        match decode_pmus_book_frame(1_500, 8, &agg_frame).expect("aggregated pmus decode ok") {
+            MarketEvent::PmusBook { book, .. } => {
+                assert!((book.best_bid_c - 48.0).abs() < 1e-9);
+                assert!((book.best_ask_c - 50.0).abs() < 1e-9);
+                assert!((book.bid_size - 40.0).abs() < 1e-9);
+                assert!((book.ask_size - 20.0).abs() < 1e-9);
             }
             other => panic!("unexpected event: {other:?}"),
         }

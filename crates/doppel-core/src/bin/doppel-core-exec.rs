@@ -161,6 +161,7 @@ async fn main() -> ExitCode {
     cfg.mode = mode;
     cfg.ctx.kalshi_ticker = flag(&args, "--kalshi-ticker");
     cfg.journal_path = flag(&args, "--journal").map(PathBuf::from);
+    cfg.shock_lock_file = flag(&args, "--shock-lock-file").map(PathBuf::from);
     if args.iter().any(|a| a == "--enable-maker") {
         cfg.core.enable_maker = true;
     }
@@ -186,6 +187,14 @@ async fn main() -> ExitCode {
     }
     match flag_i64(&args, "--taker-cooldown-ms") {
         Ok(Some(ms)) => cfg.core.taker_cooldown_ns = ms * 1_000_000,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    match flag_i64(&args, "--shock-lock-cooldown-ms") {
+        Ok(Some(ms)) => cfg.core.shock_lock_cooldown_ns = ms * 1_000_000,
         Ok(None) => {}
         Err(e) => {
             eprintln!("refused: {e}");
@@ -276,6 +285,13 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let impulse_delay_ms = match flag_i64(&args, "--spot-impulse-delay-ms") {
+                Ok(v) => v.unwrap_or(0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             if flag(&args, "--taker-min-entry-c").is_none() {
                 cfg.core.taker.min_entry_c = 20.0;
             }
@@ -295,6 +311,7 @@ async fn main() -> ExitCode {
                 sigma_mult,
                 emit_fair_updates: cfg.core.enable_edge_conv_exit,
                 require_trend_align: args.iter().any(|a| a == "--spot-trend-align"),
+                impulse_delay_ns: impulse_delay_ms * 1_000_000,
             })
         }
         (Ok(None), Ok(None)) => None,

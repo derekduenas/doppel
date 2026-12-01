@@ -17,6 +17,11 @@
 //!   lose more than `pair_max_hedge_loss_c` is replaced by flattening the PM US leg.
 //! - Reconciliation compares cash against the balance seen at the first reconcile (P1).
 
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
 use crate::engines::{
     eval_maker_quote, eval_s6_arb, eval_taker_snipe_impulse, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent, Side, TakerConfig,
     TakerOrderIntent,
@@ -69,6 +74,8 @@ pub struct CoreConfig {
     pub max_cash_drift_usd: f64,
     /// When true, positive cash inflows (e.g. prior-window settlements) ratchet the cash floor upward instead of killing.
     pub allow_positive_cash_inflow: bool,
+    /// Cross-stream shock de-duplication cooldown (ns) sharing `shock_lock_file` across sibling maturities.
+    pub shock_lock_cooldown_ns: i64,
 }
 
 impl Default for CoreConfig {
@@ -100,6 +107,7 @@ impl Default for CoreConfig {
             enable_endgame_hold: false,
             max_cash_drift_usd: 1.0,
             allow_positive_cash_inflow: false,
+            shock_lock_cooldown_ns: 10 * NS,
         }
     }
 }
@@ -223,6 +231,39 @@ struct Inflight {
 const MAX_INFLIGHT: usize = 16;
 const BOOK_HIST_CAP: usize = 64;
 
+struct ClaimGuard<'a>(&'a Path);
+
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+fn acquire_claim_guard(guard_path: &Path) -> Option<ClaimGuard<'_>> {
+    match OpenOptions::new().write(true).create_new(true).open(guard_path) {
+        Ok(_) => Some(ClaimGuard(guard_path)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let stale = std::fs::metadata(guard_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d > Duration::from_secs(2));
+            if stale {
+                let _ = std::fs::remove_file(guard_path);
+                OpenOptions::new().write(true).create_new(true).open(guard_path).ok().map(|_| ClaimGuard(guard_path))
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+fn is_shock_ts_active(prev_ns: i64, ts_ns: i64, cooldown_ns: i64) -> bool {
+    let age = i128::from(ts_ns) - i128::from(prev_ns);
+    age >= -5_000_000_000 && age < i128::from(cooldown_ns)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingTakerCtx {
     fair_side_c: f64,
@@ -267,6 +308,8 @@ pub struct ExecutionCore {
     last_exit_sent_ns: i64,
     last_taker_sent_ns: i64,
     last_taker_fill_ns: i64,
+    shock_lock_file: Option<PathBuf>,
+    active_shock_claim_ns: Option<i64>,
 }
 
 impl ExecutionCore {
@@ -310,7 +353,70 @@ impl ExecutionCore {
             last_exit_sent_ns: i64::MIN / 2,
             last_taker_sent_ns: i64::MIN / 2,
             last_taker_fill_ns: i64::MIN / 2,
+            shock_lock_file: None,
+            active_shock_claim_ns: None,
             cfg,
+        }
+    }
+
+    pub fn with_shock_lock(mut self, path: Option<PathBuf>) -> Self {
+        self.shock_lock_file = path;
+        self
+    }
+
+    fn read_shock_ts(lock_path: &Path) -> Option<i64> {
+        std::fs::read_to_string(lock_path).ok()?.trim().parse::<i64>().ok()
+    }
+
+    fn try_claim_shock_lock(&mut self, ts_ns: i64) -> bool {
+        if self.cfg.shock_lock_cooldown_ns <= 0 {
+            return true;
+        }
+        let Some(lock_path) = self.shock_lock_file.as_ref() else {
+            return true;
+        };
+        if let Some(prev_ns) = Self::read_shock_ts(lock_path) {
+            if is_shock_ts_active(prev_ns, ts_ns, self.cfg.shock_lock_cooldown_ns) {
+                return false;
+            }
+        }
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let guard_path = lock_path.with_extension("claiming");
+        let Some(_guard) = acquire_claim_guard(&guard_path) else {
+            return false;
+        };
+        if let Some(prev_ns) = Self::read_shock_ts(lock_path) {
+            if is_shock_ts_active(prev_ns, ts_ns, self.cfg.shock_lock_cooldown_ns) {
+                return false;
+            }
+        }
+        let tmp_path = lock_path.with_extension(format!("tmp.{}", std::process::id()));
+        let Ok(mut f) = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp_path) else {
+            return false;
+        };
+        if writeln!(f, "{ts_ns}").is_err() || std::fs::rename(&tmp_path, lock_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+        self.active_shock_claim_ns = Some(ts_ns);
+        true
+    }
+
+    /// Clear pending taker metadata and release any unclaimed cross-stream shock lock when an
+    /// opening synchronous IOC order returns `0` filled shares or fails to send.
+    pub fn on_taker_ioc_unfilled(&mut self) {
+        self.pending_taker_ctx = None;
+        if self.internal_pos.abs() < 1e-6 {
+            self.inflight = [None; MAX_INFLIGHT];
+        }
+        if let (Some(lock_path), Some(claimed_ns)) = (&self.shock_lock_file, self.active_shock_claim_ns.take()) {
+            let guard_path = lock_path.with_extension("claiming");
+            let _guard = acquire_claim_guard(&guard_path);
+            if Self::read_shock_ts(lock_path) == Some(claimed_ns) {
+                let _ = std::fs::remove_file(lock_path);
+            }
         }
     }
 
@@ -492,6 +598,7 @@ impl ExecutionCore {
                 self.last_exit_sent_ns = i64::MIN / 2;
                 self.last_taker_sent_ns = i64::MIN / 2;
                 self.last_taker_fill_ns = i64::MIN / 2;
+                self.active_shock_claim_ns = None;
                 CoreAction::None
             }
             MarketEvent::PmusFeedReset { ts_ns } => {
@@ -670,6 +777,7 @@ impl ExecutionCore {
             self.pos_hold_to_expiry = false;
             self.pending_taker_ctx = None;
         } else if prev_pos.abs() < 1e-6 || prev_pos.signum() != self.internal_pos.signum() {
+            self.active_shock_claim_ns = None;
             let entry_side_c = if self.internal_pos > 0.0 { price_up_c } else { 100.0 - price_up_c };
             self.pos_opened_ns = Some(ts_ns);
             self.pos_entry_side_c = Some(entry_side_c);
@@ -846,6 +954,9 @@ impl ExecutionCore {
             if let Some(intent) =
                 eval_taker_snipe_impulse(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns, allowed_side, unpriced_imp_c)
             {
+                if !self.try_claim_shock_lock(ts_ns) {
+                    return CoreAction::None;
+                }
                 if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(intent)) {
                     let fair_side_c = if intent.side == Side::BuyUp { 100.0 * out.p_star_up } else { 100.0 * (1.0 - out.p_star_up) };
                     self.pending_taker_ctx = Some(PendingTakerCtx {
@@ -857,6 +968,7 @@ impl ExecutionCore {
                     self.track_ioc(ts_ns, intent.side, intent.qty);
                     return a;
                 }
+                self.on_taker_ioc_unfilled();
             }
         }
 
@@ -1591,5 +1703,99 @@ mod tests {
             core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 8 * NS, venue: Venue::Pmus, venue_pos: 12.0, venue_cash_usd: 67.0 }),
             CoreAction::EmergencyKill { latch: RiskLatch::KilledCashDrift }
         ));
+    }
+
+    #[test]
+    fn shared_shock_lock_dedups_siblings_and_releases_on_unfilled_ioc() {
+        let dir = std::env::temp_dir().join(format!("doppel-shock-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_file = dir.join("shock-btc.lock");
+
+        let mut cfg = CoreConfig { enable_taker: true, shock_lock_cooldown_ns: 10 * NS, ..CoreConfig::default() };
+        cfg.taker.adverse_buffer_c = 2.0;
+        cfg.taker.min_unpriced_impulse_c = 2.5;
+
+        let mut core_5m = ExecutionCore::new(cfg, T0).with_shock_lock(Some(lock_file.clone()));
+        let mut core_15m = ExecutionCore::new(cfg, T0).with_shock_lock(Some(lock_file.clone()));
+
+        core_5m.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+        core_15m.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
+
+        // 1) 5m wins at t0 -> 15m suppressed at t0 + 3ms -> 15m allowed at t0 + 11s.
+        assert!(matches!(
+            core_5m.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 100_000_000,
+                spine: spine(0.60, 150.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 5.0,
+            }),
+            CoreAction::PlaceTaker(_)
+        ));
+        assert_eq!(
+            core_15m.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 103_000_000,
+                spine: spine(0.60, 450.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 5.0,
+            }),
+            CoreAction::None
+        );
+
+        // 2) If 5m's IOC returns unfilled (0 shares), release drops the lock so 15m succeeds at +50ms and commits via Fill!
+        core_5m.on_taker_ioc_unfilled();
+        assert!(matches!(
+            core_15m.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 150_000_000,
+                spine: spine(0.60, 450.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 5.0,
+            }),
+            CoreAction::PlaceTaker(_)
+        ));
+        assert_eq!(
+            core_15m.on_event(MarketEvent::Fill {
+                ts_ns: T0 + 151_000_000,
+                venue: Venue::Pmus,
+                side: Side::BuyUp,
+                price_up_c: 50.0,
+                qty: 10.0,
+                fee_usd: 0.05,
+            }),
+            CoreAction::None
+        );
+
+        // 3) While 15m holds the committed lock, another attempt at +3ms is blocked, then +11s succeeds cleanly!
+        assert_eq!(
+            core_5m.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 153_000_000,
+                spine: spine(0.60, 150.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 5.0,
+            }),
+            CoreAction::None
+        );
+        for sec in [4, 8, 11] {
+            assert_eq!(
+                core_5m.on_event(MarketEvent::ReconcileSnapshot {
+                    ts_ns: T0 + sec * NS,
+                    venue: Venue::Pmus,
+                    venue_pos: 0.0,
+                    venue_cash_usd: 100.0,
+                }),
+                CoreAction::None
+            );
+        }
+        core_5m.on_event(MarketEvent::PmusBook { ts_ns: T0 + 11 * NS + 150_000_000, seq: 2, book: book(48.0, 50.0) });
+        assert!(matches!(
+            core_5m.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 11 * NS + 160_000_000,
+                spine: spine(0.60, 139.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 5.0,
+            }),
+            CoreAction::PlaceTaker(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
