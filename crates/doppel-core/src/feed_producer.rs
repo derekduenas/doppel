@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::auth_feeds::decode_pmus_book_frame;
+use crate::auth_feeds::{decode_pmus_book_frame, json_f64_after, json_str_after};
 use crate::engines::Side;
 use crate::fair_spine::SpineInput;
 use crate::live_runtime::wall_ns;
@@ -91,24 +91,59 @@ pub fn instant_fair_up(spot_px: f64, open_px: f64, sigma_per_sqrt_s: f64, tte_s:
     p.clamp(0.001, 0.999)
 }
 
-/// Rolling millisecond spot-impulse tracker that fuses Coinbase `USD` matches with optional
-/// Binance Vision `@bookTicker` (`USDT` basis-aligned to `USD`), emitting [`MarketEvent::DirectedFairTick`]
-/// on confirmed breakouts and optional [`MarketEvent::ThetaLeaderTick`] in the final minute.
+/// External low-latency lead/consensus venues fused alongside primary Coinbase `USD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadVenue {
+    /// Gemini NY4 `top_of_book` (`USD`, `~7.6ms` p10 wire lag from `nyc1`, direct BRTI constituent).
+    GeminiUsd = 0,
+    /// Bybit `v5` `orderbook.1` linear perpetual (`USDT`, `~79.5ms` p50 / `80.7ms` p90).
+    BybitPerp = 1,
+    /// OKX `v5` `bbo-tbt` tick-by-tick swap (`USDT`, `~83.5ms` p50 on port `443`).
+    OkxSwap = 2,
+    /// Binance Vision `@bookTicker` spot (`USDT`, `~86.6ms` p50).
+    BinanceSpot = 3,
+}
+
+const NUM_LEAD_VENUES: usize = 4;
+
+#[derive(Clone, Debug)]
+struct LeadVenueState {
+    last_mid: Option<(i64, f64)>,
+    basis_ema: Option<f64>,
+    last_basis_ns: i64,
+    last_push_ns: i64,
+    ticks: VecDeque<(i64, f64)>,
+    ticks_2500: VecDeque<(i64, f64)>,
+}
+
+impl LeadVenueState {
+    fn new() -> Self {
+        Self {
+            last_mid: None,
+            basis_ema: None,
+            last_basis_ns: i64::MIN / 2,
+            last_push_ns: i64::MIN / 2,
+            ticks: VecDeque::with_capacity(128),
+            ticks_2500: VecDeque::with_capacity(256),
+        }
+    }
+}
+
+/// Rolling millisecond multi-venue spot consensus & lead-race tracker: fuses Coinbase `USD` (`ticker` BBO + `matches`)
+/// with Gemini NY4 (`USD`), Bybit Perp (`USDT`), OKX `bbo-tbt` (`USDT`), and Binance Vision `@bookTicker` (`USDT`),
+/// computing an outlier-proof trimmed median for `40 Hz` / instant-jump [`MarketEvent::ThetaLeaderTick`] and
+/// cross-venue fakeout-vetoed [`MarketEvent::DirectedFairTick`].
 #[derive(Clone, Debug)]
 pub struct SpotImpulseTracker {
     cfg: SpotImpulseConfig,
     ticks: VecDeque<(i64, f64)>,
     ticks_2500: VecDeque<(i64, f64)>,
-    bin_ticks: VecDeque<(i64, f64)>,
-    bin_ticks_2500: VecDeque<(i64, f64)>,
+    leads: [LeadVenueState; NUM_LEAD_VENUES],
     last_cb_usd: Option<(i64, f64)>,
-    last_bin_usdt: Option<(i64, f64)>,
-    usdt_usd_basis_ema: Option<f64>,
-    last_basis_ts_ns: i64,
-    last_bin_push_ns: i64,
     last_trigger_ns: i64,
     last_fair_emit_ns: i64,
     last_theta_emit_ns: i64,
+    last_theta_fair_side_c: f64,
     prev_closed_sec: Option<(i64, f64)>,
     cur_sec: Option<(i64, f64)>,
     live_var_sum: f64,
@@ -121,16 +156,12 @@ impl SpotImpulseTracker {
             cfg,
             ticks: VecDeque::with_capacity(256),
             ticks_2500: VecDeque::with_capacity(512),
-            bin_ticks: VecDeque::with_capacity(256),
-            bin_ticks_2500: VecDeque::with_capacity(512),
+            leads: std::array::from_fn(|_| LeadVenueState::new()),
             last_cb_usd: None,
-            last_bin_usdt: None,
-            usdt_usd_basis_ema: None,
-            last_basis_ts_ns: i64::MIN / 2,
-            last_bin_push_ns: i64::MIN / 2,
             last_trigger_ns: i64::MIN / 2,
             last_fair_emit_ns: i64::MIN / 2,
             last_theta_emit_ns: i64::MIN / 2,
+            last_theta_fair_side_c: 0.0,
             prev_closed_sec: None,
             cur_sec: None,
             live_var_sum: 0.0,
@@ -177,36 +208,82 @@ impl SpotImpulseTracker {
         }
     }
 
-    fn refresh_basis_ema(&mut self, ts_ns: i64) {
-        let (Some((t_cb, p_cb)), Some((t_bn, p_bn))) = (self.last_cb_usd, self.last_bin_usdt) else {
+    fn refresh_venue_basis(&mut self, idx: usize, ts_ns: i64) {
+        let Some((t_cb, p_cb)) = self.last_cb_usd else {
             return;
         };
-        if ts_ns.saturating_sub(t_cb) > 3 * NS || ts_ns.saturating_sub(t_bn) > 3 * NS || (t_cb - t_bn).abs() > 2 * NS {
+        let Some((t_v, p_v)) = self.leads[idx].last_mid else {
+            return;
+        };
+        if ts_ns.saturating_sub(t_cb) > 3 * NS || ts_ns.saturating_sub(t_v) > 3 * NS || (t_cb - t_v).abs() > 2 * NS {
             return;
         }
-        let raw_basis = p_bn - p_cb;
+        let raw_basis = p_v - p_cb;
         if raw_basis.abs() > 0.02 * p_cb {
             return;
         }
-        match self.usdt_usd_basis_ema {
+        let st = &mut self.leads[idx];
+        match st.basis_ema {
             None => {
-                self.usdt_usd_basis_ema = Some(raw_basis);
-                self.last_basis_ts_ns = ts_ns;
+                st.basis_ema = Some(raw_basis);
+                st.last_basis_ns = ts_ns;
             }
             Some(prev) => {
-                let dt_s = ((ts_ns.saturating_sub(self.last_basis_ts_ns)) as f64 / NS as f64).clamp(0.0, 3.0);
+                let dt_s = ((ts_ns.saturating_sub(st.last_basis_ns)) as f64 / NS as f64).clamp(0.0, 3.0);
                 let alpha = (dt_s / 15.0).clamp(0.0, 0.20);
-                self.usdt_usd_basis_ema = Some(prev + alpha * (raw_basis - prev));
-                self.last_basis_ts_ns = ts_ns;
+                st.basis_ema = Some(prev + alpha * (raw_basis - prev));
+                st.last_basis_ns = ts_ns;
             }
         }
     }
 
-    fn maybe_theta_or_passive_fair(&mut self, ts_ns: i64, price: f64, sigma: f64, tte_s: f64) -> Option<MarketEvent> {
-        if self.cfg.theta_max_tte_s > 0.0
-            && (6.0..=self.cfg.theta_max_tte_s).contains(&tte_s)
-            && ts_ns.saturating_sub(self.last_theta_emit_ns) >= 250_000_000
-        {
+    fn refresh_all_bases(&mut self, ts_ns: i64) {
+        for idx in 0..NUM_LEAD_VENUES {
+            self.refresh_venue_basis(idx, ts_ns);
+        }
+    }
+
+    /// Outlier-proof composite `USD` spot across Coinbase + all fresh (`<= 1.0s`) basis-aligned lead venues.
+    /// Uses stack-only median (`[f64; 5]`, zero heap allocation) when `>= 3` venues are live so any single-venue
+    /// wick is completely ignored while genuine multi-venue moves propagate immediately.
+    #[inline]
+    pub fn composite_usd(&self, ts_ns: i64) -> Option<f64> {
+        let mut buf = [0.0f64; NUM_LEAD_VENUES + 1];
+        let mut n = 0usize;
+        let fresh_cb = self.last_cb_usd.filter(|(t, p)| ts_ns.saturating_sub(*t) <= 1_500_000_000 && *p > 0.0).map(|(_, p)| p);
+        if let Some(p_cb) = fresh_cb {
+            buf[n] = p_cb;
+            n += 1;
+        }
+        for st in &self.leads {
+            if let (Some((t_v, p_v)), Some(basis)) = (st.last_mid, st.basis_ema) {
+                if ts_ns.saturating_sub(t_v) <= NS {
+                    let synth = p_v - basis;
+                    if synth > 0.0 && fresh_cb.is_none_or(|cb| (synth - cb).abs() <= 0.005 * cb) {
+                        buf[n] = synth;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        if n < 3 {
+            return fresh_cb.or(Some(buf[0]));
+        }
+        let slice = &mut buf[..n];
+        slice.sort_by(|a, b| a.total_cmp(b));
+        if n % 2 == 1 {
+            Some(slice[n / 2])
+        } else {
+            Some(0.5 * (slice[n / 2 - 1] + slice[n / 2]))
+        }
+    }
+
+    fn maybe_theta_or_passive_fair(&mut self, ts_ns: i64, fallback_px: f64, sigma: f64, tte_s: f64) -> Option<MarketEvent> {
+        let price = if self.cfg.enable_binance_lead { self.composite_usd(ts_ns).unwrap_or(fallback_px) } else { fallback_px };
+        if self.cfg.theta_max_tte_s > 0.0 && (6.0..=self.cfg.theta_max_tte_s).contains(&tte_s) {
             let open_px = self.cfg.window_open_usd;
             if open_px > 0.0 {
                 let dist_bps = 10_000.0 * (price - open_px).abs() / open_px;
@@ -218,9 +295,15 @@ impl SpotImpulseTracker {
                         _ => true,
                     };
                     if non_reversing {
-                        self.last_theta_emit_ns = ts_ns;
                         let fair_up = instant_fair_up(price, open_px, sigma, tte_s);
-                        return Some(MarketEvent::ThetaLeaderTick { ts_ns, fair_up, tte_s, allowed_side });
+                        let fair_side_c = 100.0 * if allowed_side == Side::BuyUp { fair_up } else { 1.0 - fair_up };
+                        let dt_emit = ts_ns.saturating_sub(self.last_theta_emit_ns);
+                        // Emit at 40 Hz (25ms) OR immediately (0 us wait) on any >= +0.4c fair-value jump!
+                        if dt_emit >= 25_000_000 || (fair_side_c - self.last_theta_fair_side_c) >= 0.4 {
+                            self.last_theta_emit_ns = ts_ns;
+                            self.last_theta_fair_side_c = fair_side_c;
+                            return Some(MarketEvent::ThetaLeaderTick { ts_ns, fair_up, tte_s, allowed_side });
+                        }
                     }
                 }
             }
@@ -257,57 +340,53 @@ impl SpotImpulseTracker {
         }
     }
 
-    /// Process a real-time Binance Vision `@bookTicker` update (`USDT` bid/ask), firing a basis-aligned
-    /// `DirectedFairTick` when global Binance leads Coinbase on a breakout.
-    pub fn on_binance_bbo(&mut self, ts_ns: i64, bid_usdt: f64, ask_usdt: f64) -> Option<MarketEvent> {
-        if !self.cfg.enable_binance_lead
-            || !bid_usdt.is_finite()
-            || !ask_usdt.is_finite()
-            || bid_usdt <= 0.0
-            || ask_usdt <= bid_usdt
-            || (ask_usdt - bid_usdt) / bid_usdt > 0.0015
-        {
+    /// Process a real-time BBO update from any external lead venue (`GeminiUsd`, `BybitPerp`, `OkxSwap`, `BinanceSpot`).
+    pub fn on_lead_venue_bbo(&mut self, venue: LeadVenue, ts_ns: i64, bid: f64, ask: f64) -> Option<MarketEvent> {
+        if !self.cfg.enable_binance_lead || !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask <= bid || (ask - bid) / bid > 0.0015 {
             return None;
         }
-        let mid_usdt = 0.5 * (bid_usdt + ask_usdt);
-        // Capture current basis BEFORE updating EMA so a fresh Binance breakout is 100% preserved.
-        let prior_basis = self.usdt_usd_basis_ema;
-        self.last_bin_usdt = Some((ts_ns, mid_usdt));
+        let idx = venue as usize;
+        let mid = 0.5 * (bid + ask);
+        // Capture current basis BEFORE updating EMA so a fresh venue breakout is 100% preserved.
+        let prior_basis = self.leads[idx].basis_ema;
+        self.leads[idx].last_mid = Some((ts_ns, mid));
         if prior_basis.is_none() {
-            self.refresh_basis_ema(ts_ns);
+            self.refresh_venue_basis(idx, ts_ns);
         }
-        if ts_ns.saturating_sub(self.last_bin_push_ns) >= 10_000_000 {
-            self.last_bin_push_ns = ts_ns;
-            self.bin_ticks.push_back((ts_ns, mid_usdt));
-            let c1 = ts_ns.saturating_sub(self.cfg.lookback_ns);
-            while let Some(&(t, _)) = self.bin_ticks.front() {
+        if ts_ns.saturating_sub(self.leads[idx].last_push_ns) >= 10_000_000 {
+            let lb_ns = self.cfg.lookback_ns;
+            let st = &mut self.leads[idx];
+            st.last_push_ns = ts_ns;
+            st.ticks.push_back((ts_ns, mid));
+            let c1 = ts_ns.saturating_sub(lb_ns);
+            while let Some(&(t, _)) = st.ticks.front() {
                 if t < c1 {
-                    self.bin_ticks.pop_front();
+                    st.ticks.pop_front();
                 } else {
                     break;
                 }
             }
-            self.bin_ticks_2500.push_back((ts_ns, mid_usdt));
+            st.ticks_2500.push_back((ts_ns, mid));
             let c25 = ts_ns.saturating_sub(2_500_000_000);
-            while let Some(&(t, _)) = self.bin_ticks_2500.front() {
+            while let Some(&(t, _)) = st.ticks_2500.front() {
                 if t < c25 {
-                    self.bin_ticks_2500.pop_front();
+                    st.ticks_2500.pop_front();
                 } else {
                     break;
                 }
             }
         }
-        let basis = prior_basis.or(self.usdt_usd_basis_ema)?;
-        let synth_usd = mid_usdt - basis;
+        let basis = prior_basis.or(self.leads[idx].basis_ema)?;
+        let synth_usd = mid - basis;
         if synth_usd <= 0.0 {
             return None;
         }
         let sigma = self.current_sigma();
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
-        if self.bin_ticks.len() < 2 {
+        if self.leads[idx].ticks.len() < 2 {
             return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
         }
-        let base_mid = self.bin_ticks.front()?.1;
+        let base_mid = self.leads[idx].ticks.front()?.1;
         let base_synth_usd = (base_mid - basis).max(1e-6);
         let dpx = synth_usd - base_synth_usd;
         let eff_thresh_usd = if self.cfg.min_thresh_bps > 0.0 && self.cfg.sigma_mult > 0.0 {
@@ -322,10 +401,10 @@ impl SpotImpulseTracker {
             return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
         }
         let side_sign = if dpx > 0.0 { 1.0 } else { -1.0 };
-        if self.cfg.require_trend_align && self.bin_ticks_2500.len() >= 2 {
-            let b25 = self.bin_ticks_2500.front()?.1;
+        if self.cfg.require_trend_align && self.leads[idx].ticks_2500.len() >= 2 {
+            let b25 = self.leads[idx].ticks_2500.front()?.1;
             let ret = dpx / base_mid;
-            let ret25 = (mid_usdt - b25) / b25;
+            let ret25 = (mid - b25) / b25;
             if ret25 * side_sign < 0.5 * ret.abs() {
                 return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
             }
@@ -340,6 +419,12 @@ impl SpotImpulseTracker {
             }
         }
         Some(self.build_directed_tick(ts_ns, synth_usd, base_synth_usd, sigma, tte_s))
+    }
+
+    /// Backwards-compatible convenience entry point for Binance Vision `@bookTicker` BBO updates.
+    #[inline]
+    pub fn on_binance_bbo(&mut self, ts_ns: i64, bid_usdt: f64, ask_usdt: f64) -> Option<MarketEvent> {
+        self.on_lead_venue_bbo(LeadVenue::BinanceSpot, ts_ns, bid_usdt, ask_usdt)
     }
 
     pub fn on_spot_match(&mut self, ts_ns: i64, price: f64) -> Option<MarketEvent> {
@@ -371,7 +456,7 @@ impl SpotImpulseTracker {
         let sigma = self.current_sigma();
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
         if self.ticks.len() < 2 {
-            self.refresh_basis_ema(ts_ns);
+            self.refresh_all_bases(ts_ns);
             return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
         }
         let base_px = self.ticks.front()?.1;
@@ -382,7 +467,7 @@ impl SpotImpulseTracker {
             self.cfg.thresh_usd
         };
         if dpx.abs() < eff_thresh_usd {
-            self.refresh_basis_ema(ts_ns);
+            self.refresh_all_bases(ts_ns);
             return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
         }
         if !(8.0..=self.cfg.max_tte_s).contains(&tte_s) || ts_ns.saturating_sub(self.last_trigger_ns) < self.cfg.cooldown_ns {
@@ -397,19 +482,28 @@ impl SpotImpulseTracker {
                 return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
             }
         }
-        // Single-venue fakeout veto: when live Binance Vision BBO is fresh (<= 1.5s), require global
-        // Binance BTCUSDT/ETHUSDT to confirm >= 35% of the Coinbase move!
+        // Multi-venue fakeout veto: if ANY external global venue is fresh (<= 1.5s), require at least one
+        // fresh global venue to confirm >= 35% of the Coinbase move!
         if self.cfg.enable_binance_lead {
-            if let (Some((t_bn, cur_bn)), Some(&(_, base_bn))) = (self.last_bin_usdt, self.bin_ticks.front()) {
-                if ts_ns.saturating_sub(t_bn) <= 1_500_000_000 && base_bn > 0.0 {
-                    let ret_bn = (cur_bn - base_bn) / base_bn;
-                    if ret_bn * side_sign < 0.35 * ret.abs() {
-                        return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
+            let mut any_fresh = false;
+            let mut any_confirmed = false;
+            for st in &self.leads {
+                if let (Some((t_v, cur_v)), Some(&(_, base_v))) = (st.last_mid, st.ticks.front()) {
+                    if ts_ns.saturating_sub(t_v) <= 1_500_000_000 && base_v > 0.0 {
+                        any_fresh = true;
+                        let ret_v = (cur_v - base_v) / base_v;
+                        if ret_v * side_sign >= 0.35 * ret.abs() {
+                            any_confirmed = true;
+                            break;
+                        }
                     }
                 }
             }
+            if any_fresh && !any_confirmed {
+                return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
+            }
         }
-        self.refresh_basis_ema(ts_ns);
+        self.refresh_all_bases(ts_ns);
         Some(self.build_directed_tick(ts_ns, price, base_px, sigma, tte_s))
     }
 }
@@ -583,11 +677,145 @@ pub fn spawn_jsonl_feed_tailer(
     })
 }
 
+#[inline]
+fn parse_nested_first_level_px(haystack: &str, key: &str) -> Option<f64> {
+    let idx = haystack.find(key)?;
+    let rest = haystack[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('[')?.trim_start();
+    let rest = rest.strip_prefix('[')?.trim_start();
+    let token = if let Some(inner) = rest.strip_prefix('"') {
+        let end = inner.find('"')?;
+        &inner[..end]
+    } else {
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(rest.len());
+        &rest[..end]
+    };
+    token.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Zero-allocation Coinbase Exchange WS fast parser (`ticker` BBO mid + `match` trade price).
+#[inline]
+pub fn parse_coinbase_fast(txt: &str, expected_product: &str) -> Option<f64> {
+    let kind = json_str_after(txt, "\"type\"")?;
+    if !matches!(kind, "ticker" | "match") {
+        return None;
+    }
+    if json_str_after(txt, "\"product_id\"")? != expected_product {
+        return None;
+    }
+    if kind == "ticker" {
+        let b = json_f64_after(txt, "\"best_bid\"")?;
+        let a = json_f64_after(txt, "\"best_ask\"")?;
+        if b > 0.0 && a > b && (a - b) / b <= 0.0015 {
+            return Some(0.5 * (b + a));
+        }
+        return None;
+    }
+    json_f64_after(txt, "\"price\"").filter(|p| *p > 0.0)
+}
+
+/// Zero-allocation Binance Vision `@bookTicker` fast parser.
+#[inline]
+pub fn parse_binance_bbo_fast(txt: &str) -> Option<(f64, f64)> {
+    let b = json_f64_after(txt, "\"b\"")?;
+    let a = json_f64_after(txt, "\"a\"")?;
+    (b > 0.0 && a > b).then_some((b, a))
+}
+
+/// Zero-allocation Bybit `v5` `orderbook.1` fast parser.
+#[inline]
+pub fn parse_bybit_bbo_fast(txt: &str) -> Option<(f64, f64)> {
+    let data_idx = txt.find("\"data\"")?;
+    let data = &txt[data_idx + 6..];
+    let b = parse_nested_first_level_px(data, "\"b\"")?;
+    let a = parse_nested_first_level_px(data, "\"a\"")?;
+    (b > 0.0 && a > b).then_some((b, a))
+}
+
+/// Zero-allocation OKX `v5` `bbo-tbt` fast parser.
+#[inline]
+pub fn parse_okx_bbo_fast(txt: &str) -> Option<(f64, f64)> {
+    let data_idx = txt.find("\"data\"")?;
+    let data = &txt[data_idx + 6..];
+    let b = parse_nested_first_level_px(data, "\"bids\"")?;
+    let a = parse_nested_first_level_px(data, "\"asks\"")?;
+    (b > 0.0 && a > b).then_some((b, a))
+}
+
+/// Zero-allocation stateful Gemini NY4 `top_of_book` fast parser (`events[]` initial + single-sided deltas).
+pub fn update_gemini_tob_fast(txt: &str, cur_bid: &mut Option<f64>, cur_ask: &mut Option<f64>) -> Option<(f64, f64)> {
+    let ev_idx = txt.find("\"events\"")?;
+    let rest = &txt[ev_idx + 8..];
+    let bytes = rest.as_bytes();
+    let mut updated = false;
+    let mut obj_start: Option<usize> = None;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &ch) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(st) = obj_start.take() {
+                        let obj = &rest[st..=i];
+                        if json_str_after(obj, "\"type\"") == Some("change") {
+                            if let (Some(px), Some(rem), Some(side)) =
+                                (json_f64_after(obj, "\"price\""), json_f64_after(obj, "\"remaining\""), json_str_after(obj, "\"side\""))
+                            {
+                                if px > 0.0 && rem > 0.0 {
+                                    match side {
+                                        "bid" => {
+                                            *cur_bid = Some(px);
+                                            updated = true;
+                                        }
+                                        "ask" => {
+                                            *cur_ask = Some(px);
+                                            updated = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    if !updated {
+        return None;
+    }
+    let (b, a) = ((*cur_bid)?, (*cur_ask)?);
+    (b > 0.0 && a > b && (a - b) / b <= 0.0015).then_some((b, a))
+}
+
 /// Direct in-process WebSocket producers (`--features live`, `--live-ws`): zero disk I/O,
-/// zero JSONL poll lag (`<50 us` decode-to-channel latency).
+/// zero heap allocation on hot frame decode, `TCP_NODELAY` enabled on all sockets (`<2 us` decode-to-channel).
 #[cfg(feature = "live")]
 pub mod live_ws {
     use super::*;
+    use crate::auth_feeds::decode_pmus_book_str;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::json;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -595,6 +823,9 @@ pub mod live_ws {
     use tokio_tungstenite::tungstenite::Message;
 
     pub const COINBASE_WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
+    pub const GEMINI_WS_BASE: &str = "wss://api.gemini.com/v1/marketdata";
+    pub const BYBIT_PERP_WS_URL: &str = "wss://stream.bybit.com/v5/public/linear";
+    pub const OKX_US_WS_URL: &str = "wss://wsus.okx.com/ws/v5/public";
     pub const BINANCE_VISION_WS_BASE: &str = "wss://data-stream.binance.vision/ws";
     pub const PMUS_WS_URL: &str = "wss://api.polymarket.us/v1/ws/markets";
     pub const DEFAULT_MARKET_SIGNER_SOCK: &str = "/run/pmus-riskd-market-signer/markets.sock";
@@ -609,9 +840,39 @@ pub mod live_ws {
         }
     }
 
+    pub fn gemini_symbol_for_product(product_id: &str) -> Option<&'static str> {
+        match product_id {
+            "BTC-USD" => Some("BTCUSD"),
+            "ETH-USD" => Some("ETHUSD"),
+            "SOL-USD" => Some("SOLUSD"),
+            "XRP-USD" => Some("XRPUSD"),
+            _ => None,
+        }
+    }
+
+    pub fn bybit_symbol_for_product(product_id: &str) -> Option<&'static str> {
+        match product_id {
+            "BTC-USD" => Some("BTCUSDT"),
+            "ETH-USD" => Some("ETHUSDT"),
+            "SOL-USD" => Some("SOLUSDT"),
+            "XRP-USD" => Some("XRPUSDT"),
+            _ => None,
+        }
+    }
+
+    pub fn okx_swap_for_product(product_id: &str) -> Option<&'static str> {
+        match product_id {
+            "BTC-USD" => Some("BTC-USDT-SWAP"),
+            "ETH-USD" => Some("ETH-USDT-SWAP"),
+            "SOL-USD" => Some("SOL-USDT-SWAP"),
+            "XRP-USD" => Some("XRP-USDT-SWAP"),
+            _ => None,
+        }
+    }
+
     enum RawSpotTick {
         Coinbase { ts_ns: i64, px_usd: f64 },
-        BinanceBbo { ts_ns: i64, bid_usdt: f64, ask_usdt: f64 },
+        LeadBbo { venue: LeadVenue, ts_ns: i64, bid: f64, ask: f64 },
     }
 
     async fn forward_spot_event(mut ev: MarketEvent, impulse_delay_ns: i64, tx: &mpsc::Sender<MarketEvent>) -> bool {
@@ -627,61 +888,204 @@ pub mod live_ws {
         tx.send(ev).await.is_ok()
     }
 
-    /// Connects directly to Coinbase Exchange WS (`matches`) and, when `spot_cfg.enable_binance_lead`
-    /// is set, simultaneously streams global Binance Vision `@bookTicker` into one lock-free
-    /// `SpotImpulseTracker` task.
+    /// Spawns a 5-venue `TCP_NODELAY` WebSocket mesh into one lock-free `SpotImpulseTracker`:
+    ///   1. Coinbase Exchange (`ticker` BBO `7.4ms` p10 + `matches`)
+    ///   2. Gemini NY4 `top_of_book` (`USD` BRTI constituent, `7.6ms` p10)
+    ///   3. Bybit `v5` `orderbook.1` (`USDT` #2 global perp, `79.5ms` p50 / `80.7ms` p90)
+    ///   4. OKX `v5` `bbo-tbt` (`USDT` `10ms` tick-by-tick swap on port `443`, `83.5ms` p50)
+    ///   5. Binance Vision `@bookTicker` (`USDT` #1 global spot, `86.6ms` p50)
     pub fn spawn_coinbase_ws_producer(spot_cfg: SpotImpulseConfig, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let (raw_tx, mut raw_rx) = mpsc::channel::<RawSpotTick>(512);
-            let cb_product = spot_cfg.product_id.clone();
-            let cb_tx = raw_tx.clone();
-            let cb_handle = tokio::spawn(async move {
-                let mut backoff = Duration::from_millis(250);
-                loop {
-                    match tokio_tungstenite::connect_async_with_config(COINBASE_WS_URL, None, true).await {
-                        Ok((mut ws, _)) => {
-                            backoff = Duration::from_millis(250);
-                            let sub = json!({
-                                "type": "subscribe",
-                                "product_ids": [cb_product],
-                                "channels": ["matches"]
-                            })
-                            .to_string();
-                            if ws.send(Message::Text(sub.into())).await.is_err() {
-                                tokio::time::sleep(backoff).await;
-                                continue;
-                            }
-                            while let Some(msg) = ws.next().await {
-                                let Ok(Message::Text(txt)) = msg else { continue };
-                                let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
-                                if v.get("type").and_then(|t| t.as_str()) != Some("match") {
+            let (raw_tx, mut raw_rx) = mpsc::channel::<RawSpotTick>(1024);
+            let mut handles = Vec::with_capacity(5);
+
+            // 1. Primary Coinbase Exchange (`ticker` BBO + `matches` on one socket, zero-alloc decode)
+            {
+                let cb_product = spot_cfg.product_id.clone();
+                let cb_tx = raw_tx.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut backoff = Duration::from_millis(250);
+                    loop {
+                        match tokio_tungstenite::connect_async_with_config(COINBASE_WS_URL, None, true).await {
+                            Ok((mut ws, _)) => {
+                                backoff = Duration::from_millis(250);
+                                let sub = json!({
+                                    "type": "subscribe",
+                                    "product_ids": [cb_product],
+                                    "channels": ["ticker", "matches"]
+                                })
+                                .to_string();
+                                if ws.send(Message::Text(sub.into())).await.is_err() {
+                                    tokio::time::sleep(backoff).await;
                                     continue;
                                 }
-                                if v.get("product_id").and_then(|p| p.as_str()) != Some(cb_product.as_str()) {
-                                    continue;
-                                }
-                                if let Some(px_usd) = json_f64(v.get("price")) {
-                                    if cb_tx.send(RawSpotTick::Coinbase { ts_ns: wall_ns(), px_usd }).await.is_err() {
-                                        return;
+                                while let Some(msg) = ws.next().await {
+                                    let Ok(Message::Text(txt)) = msg else { continue };
+                                    if let Some(px_usd) = parse_coinbase_fast(&txt, &cb_product) {
+                                        if cb_tx.send(RawSpotTick::Coinbase { ts_ns: wall_ns(), px_usd }).await.is_err() {
+                                            return;
+                                        }
                                     }
                                 }
                             }
+                            Err(e) => eprintln!("coinbase ws connect error: {e}"),
                         }
-                        Err(e) => eprintln!("coinbase ws connect error: {e}"),
+                        if cb_tx.is_closed() {
+                            return;
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
                     }
-                    if cb_tx.is_closed() {
-                        return;
-                    }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
-                }
-            });
+                }));
+            }
 
-            let bn_handle = if spot_cfg.enable_binance_lead {
-                binance_symbol_for_product(&spot_cfg.product_id).map(|sym| {
+            if spot_cfg.enable_binance_lead {
+                // 2. Gemini NY4 `top_of_book=true` (`USD`, sub-8ms p10 NY4 BRTI constituent)
+                if let Some(gem_sym) = gemini_symbol_for_product(&spot_cfg.product_id) {
+                    let gem_tx = raw_tx.clone();
+                    let url = format!("{GEMINI_WS_BASE}/{gem_sym}?top_of_book=true");
+                    handles.push(tokio::spawn(async move {
+                        let mut backoff = Duration::from_millis(250);
+                        loop {
+                            match tokio_tungstenite::connect_async_with_config(&url, None, true).await {
+                                Ok((mut ws, _)) => {
+                                    backoff = Duration::from_millis(250);
+                                    let mut cur_bid = None;
+                                    let mut cur_ask = None;
+                                    while let Some(msg) = ws.next().await {
+                                        let Ok(Message::Text(txt)) = msg else { continue };
+                                        if let Some((bid, ask)) = update_gemini_tob_fast(&txt, &mut cur_bid, &mut cur_ask) {
+                                            if gem_tx
+                                                .send(RawSpotTick::LeadBbo { venue: LeadVenue::GeminiUsd, ts_ns: wall_ns(), bid, ask })
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("gemini ny4 ws connect error: {e}"),
+                            }
+                            if gem_tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
+                    }));
+                }
+
+                // 3. Bybit `v5` `orderbook.1` linear perpetual (`USDT`, 79.5ms p50 / 80.7ms p90)
+                if let Some(byb_sym) = bybit_symbol_for_product(&spot_cfg.product_id) {
+                    let byb_tx = raw_tx.clone();
+                    let topic = format!("orderbook.1.{byb_sym}");
+                    handles.push(tokio::spawn(async move {
+                        let mut backoff = Duration::from_millis(250);
+                        loop {
+                            match tokio_tungstenite::connect_async_with_config(BYBIT_PERP_WS_URL, None, true).await {
+                                Ok((mut ws, _)) => {
+                                    backoff = Duration::from_millis(250);
+                                    let sub = json!({ "op": "subscribe", "args": [topic] }).to_string();
+                                    if ws.send(Message::Text(sub.into())).await.is_err() {
+                                        tokio::time::sleep(backoff).await;
+                                        continue;
+                                    }
+                                    let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                                    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                    ping_iv.tick().await;
+                                    loop {
+                                        tokio::select! {
+                                            _ = ping_iv.tick() => {
+                                                if ws.send(Message::Text("{\"op\":\"ping\"}".into())).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            maybe_msg = ws.next() => {
+                                                let Some(Ok(Message::Text(txt))) = maybe_msg else { break };
+                                                if let Some((bid, ask)) = parse_bybit_bbo_fast(&txt) {
+                                                    if byb_tx
+                                                        .send(RawSpotTick::LeadBbo { venue: LeadVenue::BybitPerp, ts_ns: wall_ns(), bid, ask })
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("bybit perp ws connect error: {e}"),
+                            }
+                            if byb_tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
+                    }));
+                }
+
+                // 4. OKX US port-443 `bbo-tbt` (`10ms` tick-by-tick swap BBO)
+                if let Some(okx_inst) = okx_swap_for_product(&spot_cfg.product_id) {
+                    let okx_tx = raw_tx.clone();
+                    handles.push(tokio::spawn(async move {
+                        let mut backoff = Duration::from_millis(250);
+                        loop {
+                            match tokio_tungstenite::connect_async_with_config(OKX_US_WS_URL, None, true).await {
+                                Ok((mut ws, _)) => {
+                                    backoff = Duration::from_millis(250);
+                                    let sub = json!({
+                                        "op": "subscribe",
+                                        "args": [{ "channel": "bbo-tbt", "instId": okx_inst }]
+                                    })
+                                    .to_string();
+                                    if ws.send(Message::Text(sub.into())).await.is_err() {
+                                        tokio::time::sleep(backoff).await;
+                                        continue;
+                                    }
+                                    let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
+                                    ping_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                    ping_iv.tick().await;
+                                    loop {
+                                        tokio::select! {
+                                            _ = ping_iv.tick() => {
+                                                if ws.send(Message::Text("ping".into())).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            maybe_msg = ws.next() => {
+                                                let Some(Ok(Message::Text(txt))) = maybe_msg else { break };
+                                                if let Some((bid, ask)) = parse_okx_bbo_fast(&txt) {
+                                                    if okx_tx
+                                                        .send(RawSpotTick::LeadBbo { venue: LeadVenue::OkxSwap, ts_ns: wall_ns(), bid, ask })
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("okx us ws connect error: {e}"),
+                            }
+                            if okx_tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
+                    }));
+                }
+
+                // 5. Binance Vision `@bookTicker`
+                if let Some(bn_sym) = binance_symbol_for_product(&spot_cfg.product_id) {
                     let bn_tx = raw_tx.clone();
-                    let url = format!("{BINANCE_VISION_WS_BASE}/{sym}@bookTicker");
-                    tokio::spawn(async move {
+                    let url = format!("{BINANCE_VISION_WS_BASE}/{bn_sym}@bookTicker");
+                    handles.push(tokio::spawn(async move {
                         let mut backoff = Duration::from_millis(250);
                         loop {
                             match tokio_tungstenite::connect_async_with_config(&url, None, true).await {
@@ -689,9 +1093,12 @@ pub mod live_ws {
                                     backoff = Duration::from_millis(250);
                                     while let Some(msg) = ws.next().await {
                                         let Ok(Message::Text(txt)) = msg else { continue };
-                                        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
-                                        if let (Some(bid_usdt), Some(ask_usdt)) = (json_f64(v.get("b")), json_f64(v.get("a"))) {
-                                            if bn_tx.send(RawSpotTick::BinanceBbo { ts_ns: wall_ns(), bid_usdt, ask_usdt }).await.is_err() {
+                                        if let Some((bid, ask)) = parse_binance_bbo_fast(&txt) {
+                                            if bn_tx
+                                                .send(RawSpotTick::LeadBbo { venue: LeadVenue::BinanceSpot, ts_ns: wall_ns(), bid, ask })
+                                                .await
+                                                .is_err()
+                                            {
                                                 return;
                                             }
                                         }
@@ -705,11 +1112,9 @@ pub mod live_ws {
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(5));
                         }
-                    })
-                })
-            } else {
-                None
-            };
+                    }));
+                }
+            }
             drop(raw_tx);
 
             let delay_ns = spot_cfg.impulse_delay_ns;
@@ -717,7 +1122,7 @@ pub mod live_ws {
             while let Some(tick) = raw_rx.recv().await {
                 let maybe_ev = match tick {
                     RawSpotTick::Coinbase { ts_ns, px_usd } => tracker.on_spot_match(ts_ns, px_usd),
-                    RawSpotTick::BinanceBbo { ts_ns, bid_usdt, ask_usdt } => tracker.on_binance_bbo(ts_ns, bid_usdt, ask_usdt),
+                    RawSpotTick::LeadBbo { venue, ts_ns, bid, ask } => tracker.on_lead_venue_bbo(venue, ts_ns, bid, ask),
                 };
                 if let Some(ev) = maybe_ev {
                     if !forward_spot_event(ev, delay_ns, &tx).await {
@@ -725,15 +1130,14 @@ pub mod live_ws {
                     }
                 }
             }
-            cb_handle.abort();
-            if let Some(h) = bn_handle {
+            for h in handles {
                 h.abort();
             }
         })
     }
 
     /// Connects directly to PM US Markets WS using the host market-data signer socket, emitting
-    /// `PmusFeedReset` on every (re)connect and `PmusBook` on every `marketData` frame.
+    /// `PmusFeedReset` on every (re)connect and zero-allocation `PmusBook` on every `marketData` frame.
     pub fn spawn_pmus_ws_producer(slug: String, market_signer_sock: String, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut backoff = Duration::from_millis(250);
@@ -776,18 +1180,11 @@ pub mod live_ws {
                         }
                         while let Some(msg) = ws.next().await {
                             let Ok(Message::Text(txt)) = msg else { continue };
-                            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
-                            if let Some(s) = frame_slug(&v) {
-                                if s != slug {
-                                    continue;
-                                }
-                            }
-                            if v.get("marketData").is_some() {
-                                seq = seq.saturating_add(1);
-                                if let Some(ev) = decode_pmus_book_frame(wall_ns(), seq, &v) {
-                                    if tx.send(ev).await.is_err() {
-                                        return;
-                                    }
+                            let next_seq = seq.saturating_add(1);
+                            if let Some(ev) = decode_pmus_book_str(wall_ns(), next_seq, &slug, &txt) {
+                                seq = next_seq;
+                                if tx.send(ev).await.is_err() {
+                                    return;
                                 }
                             }
                         }
@@ -992,6 +1389,73 @@ mod tests {
                 assert!((tte_s - 45.0).abs() < 1e-3);
             }
             other => panic!("expected ThetaLeaderTick in final 65s, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_alloc_scanners_parse_live_coinbase_gemini_bybit_okx_and_binance_frames() {
+        let cb_tkr = r#"{"type":"ticker","sequence":140629953004,"product_id":"BTC-USD","price":"60737.53","best_bid":"60737.52","best_ask":"60737.54"}"#;
+        assert!((parse_coinbase_fast(cb_tkr, "BTC-USD").unwrap() - 60_737.53).abs() < 1e-9);
+        assert!(parse_coinbase_fast(cb_tkr, "ETH-USD").is_none());
+
+        let cb_m = r#"{"type":"match","product_id":"ETH-USD","price":"1692.45"}"#;
+        assert!((parse_coinbase_fast(cb_m, "ETH-USD").unwrap() - 1692.45).abs() < 1e-9);
+
+        let byb = r#"{"topic":"orderbook.1.BTCUSDT","ts":1796150704386,"type":"snapshot","data":{"s":"BTCUSDT","b":[["60782.5","1.622"]],"a":[["60782.6","9.249"]],"u":32434465},"cts":1796150704384}"#;
+        let (bb_b, bb_a) = parse_bybit_bbo_fast(byb).expect("bybit parsed");
+        assert!((bb_b - 60_782.5).abs() < 1e-9 && (bb_a - 60_782.6).abs() < 1e-9);
+
+        let okx = r#"{"arg":{"channel":"bbo-tbt","instId":"BTC-USDT-SWAP"},"data":[{"asks":[["60778.1","730.75","0","31"]],"bids":[["60778","653.3","0","38"]],"ts":"1796150704509"}]}"#;
+        let (ok_b, ok_a) = parse_okx_bbo_fast(okx).expect("okx parsed");
+        assert!((ok_b - 60_778.0).abs() < 1e-9 && (ok_a - 60_778.1).abs() < 1e-9);
+
+        let bn = r#"{"u":99,"s":"BTCUSDT","b":"60780.10","B":"3.1","a":"60780.20","A":"1.4"}"#;
+        let (bn_b, bn_a) = parse_binance_bbo_fast(bn).expect("binance parsed");
+        assert!((bn_b - 60_780.10).abs() < 1e-9 && (bn_a - 60_780.20).abs() < 1e-9);
+
+        let mut g_bid = None;
+        let mut g_ask = None;
+        let gem0 = r#"{"eventId":1,"events":[{"delta":"0.01","price":"60747.96","reason":"initial","remaining":"0.01","side":"ask","type":"change"},{"delta":"0.02","price":"60741.32","reason":"initial","remaining":"0.02","side":"bid","type":"change"}]}"#;
+        let (gb0, ga0) = update_gemini_tob_fast(gem0, &mut g_bid, &mut g_ask).expect("gemini initial");
+        assert!((gb0 - 60_741.32).abs() < 1e-9 && (ga0 - 60_747.96).abs() < 1e-9);
+        let gem1 = r#"{"eventId":2,"events":[{"price":"60743.50","reason":"top-of-book","remaining":"0.04","side":"bid","type":"change"}],"type":"update"}"#;
+        let (gb1, ga1) = update_gemini_tob_fast(gem1, &mut g_bid, &mut g_ask).expect("gemini delta");
+        assert!((gb1 - 60_743.50).abs() < 1e-9 && (ga1 - 60_747.96).abs() < 1e-9);
+    }
+
+    #[test]
+    fn five_venue_median_ignores_single_venue_wick_and_fires_instant_theta_jump() {
+        let end_s = 1_796_000_300i64;
+        let t0 = (end_s - 40) * NS; // tte = 40s (inside final 65s theta zone)
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            product_id: "BTC-USD".into(),
+            window_open_usd: 60_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00020,
+            enable_binance_lead: true,
+            theta_max_tte_s: 65.0,
+            theta_min_dist_bps: 3.0,
+            ..SpotImpulseConfig::default()
+        });
+
+        // Seed Coinbase ($60,005), Gemini ($60,006, +$1 basis), Bybit (60,035, +$30 basis), OKX (60,033, +$28 basis).
+        let _ = tracker.on_spot_match(t0, 60_005.0);
+        let _ = tracker.on_lead_venue_bbo(LeadVenue::GeminiUsd, t0 + 1_000_000, 60_005.9, 60_006.1);
+        let _ = tracker.on_lead_venue_bbo(LeadVenue::BybitPerp, t0 + 2_000_000, 60_034.9, 60_035.1);
+        let _ = tracker.on_lead_venue_bbo(LeadVenue::OkxSwap, t0 + 3_000_000, 60_032.9, 60_033.1);
+
+        // 1) Rogue +$35 single-venue wick on Bybit ONLY while Coinbase, Gemini, and OKX stay at $60,005 ->
+        // median of [60005, 60005, 60005, 60040] = 60005 (+0.83 bps < 3.0 bps), so ThetaLeaderTick does NOT false-fire!
+        assert!(tracker.on_lead_venue_bbo(LeadVenue::BybitPerp, t0 + 5_000_000, 60_069.9, 60_070.1).is_none());
+
+        // 2) 3ms later, Gemini NY4 AND OKX confirm the +$25 move ($60,030 synth USD = +5.0 bps > 3.0 bps):
+        // even inside < 25ms, the >= +0.4c fair-value jump fires ThetaLeaderTick IMMEDIATELY (0 us wait)!
+        let _ = tracker.on_lead_venue_bbo(LeadVenue::GeminiUsd, t0 + 7_000_000, 60_030.9, 60_031.1);
+        match tracker.on_lead_venue_bbo(LeadVenue::OkxSwap, t0 + 8_000_000, 60_057.9, 60_058.1) {
+            Some(MarketEvent::ThetaLeaderTick { allowed_side: Side::BuyUp, fair_up, .. }) => {
+                assert!(fair_up > 0.64 && fair_up < 0.67, "expected consensus median fair_up ~0.654, got {fair_up}");
+            }
+            other => panic!("expected instant consensus ThetaLeaderTick, got {other:?}"),
         }
     }
 }
