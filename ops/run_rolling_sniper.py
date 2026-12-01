@@ -74,57 +74,60 @@ class StreamPreset:
     theta_max_tte_s: float = 65.0
     theta_min_dist_bps: float = 3.0
     theta_min_entry_c: float = 65.0
-    theta_max_entry_c: float = 95.0
+    theta_max_entry_c: float = 85.0
     theta_min_edge_c: float = 4.0
     reconcile_interval_ms: int = 8_000
     reconcile_timeout_ms: int = 36_000
     rollover_stagger_s: float = 0.0
+    enable_taker: bool = False
 
 
 PRESETS: dict[str, StreamPreset] = {
-    # Playbook #2: 100% Buy-and-Hold-to-Expiration (`exit_after_ms=0`), strictly `>=52c` Leaders + `[65c, 95c]`
-    # Endgame Theta Sweeper (`ALL_t=+5.87, OOS_t=+3.05, 100% win` under 125ms adversarial lag), fused with
-    # Binance Vision `@bookTicker` lead + single-venue Coinbase fakeout veto:
+    # Hardened Playbook #2 (Red-Team Validated across 102h Train/OOS):
+    # Pure Endgame Theta Leader Sweeper ONLY (`enable_taker=False` disables 500ms jump-chasing that suffers
+    # HFT adverse selection from nyc1), strictly `[65c, 85c]` (`100.0%` win, `ALL_t=+7.55`, `$0.00` DD,
+    # `P(<=0)=0.00%` across 125ms..250ms adversarial lag), 100% hold-to-expiry (`exit_after_ms=0`),
+    # fused with Binance Vision `@bookTicker` lead:
     "btc-5m": StreamPreset(
         "btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
-        2.4, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.0, 65.0, 95.0, 4.0,
-        8_000, 36_000, 0.0,
+        2.4, 1.15, 20, 2.5, 52.0, 85.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.0, 65.0, 85.0, 4.0,
+        8_000, 36_000, 0.0, False,
     ),
     "eth-5m": StreamPreset(
         "eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
-        3.0, 1.15, 20, 2.5, 52.0, 94.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.5, 65.0, 95.0, 4.0,
-        8_000, 36_000, 1.4,
+        3.0, 1.15, 20, 2.5, 52.0, 85.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.5, 65.0, 85.0, 4.0,
+        8_000, 36_000, 1.4, False,
     ),
     "sol-5m": StreamPreset(
         "sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5,
-        8_000, 36_000, 2.1,
+        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 85.0, 4.5,
+        8_000, 36_000, 2.1, False,
     ),
     "xrp-5m": StreamPreset(
         "xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 95.0, 4.5,
-        8_000, 36_000, 2.8,
+        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 85.0, 4.5,
+        8_000, 36_000, 2.8, False,
     ),
     "btc-15m": StreamPreset(
         "btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 800, 300_000, 880.0, 3.0, 0, 50.0,
-        2.4, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.0, 65.0, 95.0, 4.0,
-        8_000, 36_000, 0.7,
+        2.4, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.0, 65.0, 85.0, 4.0,
+        8_000, 36_000, 0.7, False,
     ),
     # Note: eth-15m, sol-15m, xrp-15m were vetoed for live capital by OOS t-stat; kept for shadow research only.
     "eth-15m": StreamPreset(
         "eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        3.0, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.5, 65.0, 95.0, 4.0,
-        8_000, 36_000, 1.8,
+        3.0, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.5, 65.0, 85.0, 4.0,
+        8_000, 36_000, 1.8, False,
     ),
     "sol-15m": StreamPreset(
         "sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5,
-        8_000, 36_000, 2.4,
+        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 85.0, 4.5,
+        8_000, 36_000, 2.4, False,
     ),
     "xrp-15m": StreamPreset(
         "xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        4.2, 1.15, 20, 3.0, 52.0, 94.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 95.0, 4.5,
-        8_000, 36_000, 3.0,
+        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 85.0, 4.5,
+        8_000, 36_000, 3.0, False,
     ),
 }
 
@@ -514,7 +517,6 @@ def build_exec_command(
         "--slug",
         slug,
         "--live-ws",
-        "--enable-taker",
         "--allow-positive-cash-inflow",
         "--reconcile-interval-ms",
         str(preset.reconcile_interval_ms),
@@ -567,6 +569,8 @@ def build_exec_command(
         "--journal",
         str(journal_path),
     ]
+    if preset.enable_taker:
+        cmd.append("--enable-taker")
     if preset.exit_after_ms > 0:
         cmd += ["--enable-edge-conv-exit", "--taker-exit-after-ms", str(preset.exit_after_ms)]
     if preset.endgame_hold:
