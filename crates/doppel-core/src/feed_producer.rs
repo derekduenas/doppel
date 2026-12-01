@@ -39,6 +39,8 @@ pub struct SpotImpulseConfig {
     pub sigma_mult: f64,
     /// When true, emits throttled `MarketEvent::SpotFairUpdate` (20 Hz) for edge-convergence exits.
     pub emit_fair_updates: bool,
+    /// When true, vetoes impulses that oppose the trailing 2.5s spot trend (`ret_2500ms * sign(dpx) < 0.5 * |ret|`).
+    pub require_trend_align: bool,
 }
 
 /// Instantaneous normal-CDF Up probability from live spot vs window opening price.
@@ -62,6 +64,7 @@ pub fn instant_fair_up(spot_px: f64, open_px: f64, sigma_per_sqrt_s: f64, tte_s:
 pub struct SpotImpulseTracker {
     cfg: SpotImpulseConfig,
     ticks: VecDeque<(i64, f64)>,
+    ticks_2500: VecDeque<(i64, f64)>,
     last_trigger_ns: i64,
     last_fair_emit_ns: i64,
     prev_closed_sec: Option<(i64, f64)>,
@@ -75,6 +78,7 @@ impl SpotImpulseTracker {
         Self {
             cfg,
             ticks: VecDeque::with_capacity(256),
+            ticks_2500: VecDeque::with_capacity(512),
             last_trigger_ns: i64::MIN / 2,
             last_fair_emit_ns: i64::MIN / 2,
             prev_closed_sec: None,
@@ -146,6 +150,17 @@ impl SpotImpulseTracker {
                 break;
             }
         }
+        if self.cfg.require_trend_align {
+            self.ticks_2500.push_back((ts_ns, price));
+            let c25 = ts_ns.saturating_sub(2_500_000_000);
+            while let Some(&(t, _)) = self.ticks_2500.front() {
+                if t < c25 {
+                    self.ticks_2500.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
         let sigma = self.current_sigma();
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
         if self.ticks.len() < 2 {
@@ -168,9 +183,22 @@ impl SpotImpulseTracker {
             return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
         }
         self.last_trigger_ns = ts_ns;
+        if self.cfg.require_trend_align && self.ticks_2500.len() >= 2 {
+            let b25 = self.ticks_2500.front()?.1;
+            let ret = dpx / base_px;
+            let ret25 = (price - b25) / b25;
+            let side_sign = if dpx > 0.0 { 1.0 } else { -1.0 };
+            if ret25 * side_sign < 0.5 * ret.abs() {
+                return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
+            }
+        }
         self.last_fair_emit_ns = ts_ns;
         let brti_fair_up = instant_fair_up(price, self.cfg.window_open_usd, sigma, tte_s);
+        let base_tte_s = tte_s + (self.cfg.lookback_ns.max(0) as f64 / NS as f64);
+        let base_fair_up = instant_fair_up(base_px, self.cfg.window_open_usd, sigma, base_tte_s);
         let allowed_side = if dpx > 0.0 { Side::BuyUp } else { Side::SellUp };
+        let impulse_delta_c = 100.0
+            * if allowed_side == Side::BuyUp { (brti_fair_up - base_fair_up).max(0.0) } else { (base_fair_up - brti_fair_up).max(0.0) };
         Some(MarketEvent::DirectedFairTick {
             ts_ns,
             spine: SpineInput {
@@ -182,6 +210,7 @@ impl SpotImpulseTracker {
                 oracle_basis_abs_c: 0.0,
             },
             allowed_side,
+            impulse_delta_c,
         })
     }
 }
@@ -548,6 +577,7 @@ mod tests {
             min_thresh_bps: 0.0,
             sigma_mult: 0.0,
             emit_fair_updates: false,
+            require_trend_align: false,
         });
         let mut seq = 0;
 
@@ -590,6 +620,7 @@ mod tests {
             min_thresh_bps: 2.4, // $21.60 floor @ $90k when 1.15 * 1.5 = 1.725 bps
             sigma_mult: 1.15,
             emit_fair_updates: true,
+            require_trend_align: true,
         });
 
         // First tick emits passive SpotFairUpdate (~0.50).
@@ -597,9 +628,18 @@ mod tests {
         // Tick 10ms later is throttled (< 50ms).
         assert!(tracker.on_spot_match(t0 + 10_000_000, 90_001.0).is_none());
         // +$22.50 (+2.5 bps) move inside 200ms clears dynamic 2.4 bps ($21.60) even though < static $25.20!
+        match tracker.on_spot_match(t0 + 200_000_000, 90_022.5) {
+            Some(MarketEvent::DirectedFairTick { allowed_side: Side::BuyUp, impulse_delta_c, .. }) => {
+                assert!(impulse_delta_c > 3.0, "expected >3c impulse near open, got {impulse_delta_c}");
+            }
+            other => panic!("expected BuyUp DirectedFairTick, got {other:?}"),
+        }
+
+        // Verify 2.5s trend-alignment vetoes a 500ms dead-cat bounce inside a sharp 2s sell-off:
+        let _ = tracker.on_spot_match(t0 + 1_300_000_000, 89_920.0); // -$80 over 1.3s
         assert!(matches!(
-            tracker.on_spot_match(t0 + 200_000_000, 90_022.5),
-            Some(MarketEvent::DirectedFairTick { allowed_side: Side::BuyUp, .. })
+            tracker.on_spot_match(t0 + 1_600_000_000, 89_945.0), // +$25 bounce in 300ms, still -$55 over 1.6s!
+            Some(MarketEvent::SpotFairUpdate { .. })
         ));
 
         // Feed 120 seconds of violent +/- 5.5 bps/s whip-saws so realized sigma climbs near the 6.0 bps cap.

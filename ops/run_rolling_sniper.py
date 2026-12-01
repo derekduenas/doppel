@@ -53,25 +53,58 @@ class StreamPreset:
     spot_thresh_bps: float
     sigma_bps: float
     spot_lb_ms: int
-    spot_cooldown_ms: int
+    taker_cooldown_ms: int
     spot_max_tte_s: float
     adverse_buffer_c: float
     exit_after_ms: int
     default_qty: float
     spot_min_thresh_bps: float = 2.4
     spot_sigma_mult: float = 1.15
+    spot_cooldown_ms: int = 20
+    min_unpriced_imp_c: float = 2.5
+    min_entry_c: float = 25.0
+    max_entry_c: float = 75.0
+    max_spread_c: float = 4.0
+    trend_align: bool = False
+    endgame_hold: bool = True
 
 
 PRESETS: dict[str, StreamPreset] = {
-    "btc-5m": StreamPreset("btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 2.4, 1.15),
-    "eth-5m": StreamPreset("eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 3.0, 1.15),
-    "sol-5m": StreamPreset("sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 4.2, 1.15),
-    "xrp-5m": StreamPreset("xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 500, 300_000, 290.0, 3.0, 2000, 25.0, 4.2, 1.15),
-    # 15m presets restrict sniping to the high-gamma final 5 minutes (`spot_max_tte_s = 300.0`, `60s` cooldown).
-    "btc-15m": StreamPreset("btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 500, 60_000, 300.0, 3.0, 2000, 50.0, 2.4, 1.15),
-    "eth-15m": StreamPreset("eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 500, 60_000, 300.0, 3.0, 2000, 40.0, 3.0, 1.15),
-    "sol-15m": StreamPreset("sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 500, 60_000, 300.0, 3.0, 2000, 40.0, 4.2, 1.15),
-    "xrp-15m": StreamPreset("xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 500, 60_000, 300.0, 3.0, 2000, 40.0, 4.2, 1.15),
+    # 89h Train/OOS verified core streams (`BTC 5m` t=+8.49/+7.14, `BTC 15m` t=+5.78/+5.13, `ETH 5m` t=+3.64/+3.22):
+    "btc-5m": StreamPreset(
+        "btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 2000, 25.0,
+        2.4, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True,
+    ),
+    "eth-5m": StreamPreset(
+        "eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 2000, 25.0,
+        3.0, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True,
+    ),
+    "sol-5m": StreamPreset(
+        "sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 800, 45_000, 290.0, 3.0, 2000, 25.0,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+    ),
+    "xrp-5m": StreamPreset(
+        "xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 800, 45_000, 290.0, 3.0, 2000, 25.0,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+    ),
+    # Full-horizon 15m unpriced-impulse gamma sniper (`800ms` lookback, `>=3.0c` unpriced gamma, `<=3c` spread, 2.5s trend):
+    "btc-15m": StreamPreset(
+        "btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 800, 45_000, 880.0, 3.0, 2500, 50.0,
+        2.4, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True,
+    ),
+    # Note: eth-15m, sol-15m, xrp-15m were vetoed for live capital by 89h OOS t-stat; kept for shadow research only.
+    "eth-15m": StreamPreset(
+        "eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
+        3.0, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True,
+    ),
+    "sol-15m": StreamPreset(
+        "sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+    ),
+    "xrp-15m": StreamPreset(
+        "xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+    ),
 }
 
 
@@ -350,6 +383,19 @@ def load_daily_pnl(state_dir: Path, utc_day: str) -> float:
     return float(json.loads(path.read_text(encoding="utf-8")).get("realized_pnl_usd", 0.0))
 
 
+def load_portfolio_daily_pnl(root_state_dir: Path, utc_day: str) -> float:
+    """Sum realized UTC-day P&L across all sibling stream directories for an account-wide hard loss stop."""
+    if not root_state_dir.is_dir():
+        return 0.0
+    total = 0.0
+    for lpath in root_state_dir.glob(f"*/ledger-{utc_day}.json"):
+        try:
+            total += float(json.loads(lpath.read_text(encoding="utf-8")).get("realized_pnl_usd", 0.0))
+        except Exception:
+            continue
+    return round(total, 4)
+
+
 def record_window_summary(state_dir: Path, utc_day: str, summary: dict) -> float:
     state_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = state_dir / f"ledger-{utc_day}.json"
@@ -387,6 +433,7 @@ def build_exec_command(
     pmus_signer_sock: Path | None,
     pmus_market_signer_sock: Path | None,
     sigma_bps: float | None = None,
+    max_cash_drift_usd: float = 1.0,
 ) -> list[str]:
     thresh_usd = round(open_usd * (preset.spot_thresh_bps / 10_000.0), 6)
     eff_sigma_bps = sigma_bps if (sigma_bps is not None and sigma_bps > 0.0) else preset.sigma_bps
@@ -399,18 +446,29 @@ def build_exec_command(
         "--live-ws",
         "--enable-taker",
         "--enable-edge-conv-exit",
+        "--allow-positive-cash-inflow",
+        "--max-cash-drift-usd",
+        f"{max_cash_drift_usd:g}",
         "--taker-max-qty",
         f"{qty:g}",
         "--taker-max-inventory",
         f"{qty:g}",
         "--taker-adverse-buffer-c",
         f"{preset.adverse_buffer_c:g}",
+        "--taker-min-entry-c",
+        f"{preset.min_entry_c:g}",
+        "--taker-max-entry-c",
+        f"{preset.max_entry_c:g}",
+        "--taker-max-spread-c",
+        f"{preset.max_spread_c:g}",
+        "--taker-min-unpriced-impulse-c",
+        f"{preset.min_unpriced_imp_c:g}",
         "--taker-slippage-c",
         "2.0",
         "--taker-exit-after-ms",
         str(preset.exit_after_ms),
         "--taker-cooldown-ms",
-        str(preset.spot_cooldown_ms),
+        str(preset.taker_cooldown_ms),
         "--window-open-usd",
         f"{open_usd:.8f}",
         "--window-end-s",
@@ -428,7 +486,7 @@ def build_exec_command(
         "--spot-sigma-mult",
         f"{preset.spot_sigma_mult:g}",
         "--spot-cooldown-ms",
-        "1000",
+        str(preset.spot_cooldown_ms),
         "--spot-max-tte-s",
         f"{preset.spot_max_tte_s:g}",
         "--max-run-ms",
@@ -438,6 +496,10 @@ def build_exec_command(
         "--journal",
         str(journal_path),
     ]
+    if preset.endgame_hold:
+        cmd.append("--enable-endgame-hold")
+    if preset.trend_align:
+        cmd.append("--spot-trend-align")
     if pmus_market_signer_sock is not None:
         cmd += ["--pmus-market-signer-sock", str(pmus_market_signer_sock)]
     if mode == "live":
@@ -458,7 +520,8 @@ def run_supervisor(
     preset = PRESETS[args.preset]
     qty = args.qty if args.qty is not None else preset.default_qty
     kill_file = Path(args.kill_file)
-    state_dir = Path(args.state_dir) / preset.name
+    root_state_dir = Path(args.state_dir)
+    state_dir = root_state_dir / preset.name
     journals_dir = state_dir / "journals"
     journals_dir.mkdir(parents=True, exist_ok=True)
 
@@ -486,7 +549,7 @@ def run_supervisor(
 
         now = clock()
         utc_day = datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).strftime("%Y%m%d")
-        daily_pnl = load_daily_pnl(state_dir, utc_day)
+        daily_pnl = min(load_daily_pnl(state_dir, utc_day), load_portfolio_daily_pnl(root_state_dir, utc_day))
         if daily_pnl <= -abs(args.daily_loss_stop_usd):
             write_kill_latch(kill_file, f"daily_loss_stop_hit:{daily_pnl:.2f}")
             print(f"halted: daily P&L {daily_pnl:+.2f} breached -{abs(args.daily_loss_stop_usd):.2f}", file=sys.stderr)
@@ -542,6 +605,7 @@ def run_supervisor(
             pmus_signer_sock=Path(args.pmus_signer_sock) if args.pmus_signer_sock else None,
             pmus_market_signer_sock=Path(args.pmus_market_signer_sock) if args.pmus_market_signer_sock else None,
             sigma_bps=live_sigma_bps,
+            max_cash_drift_usd=args.max_cash_drift_usd,
         )
         print(
             f"[{preset.name}] {slug} mode={args.mode} ptb={ptb:.4f} sigma_bps={live_sigma_bps:.2f} qty={qty:g} run_ms={run_ms}",
@@ -580,9 +644,10 @@ def run_supervisor(
             }
         )
         cum_pnl = record_window_summary(state_dir, utc_day, summary)
+        port_pnl = load_portfolio_daily_pnl(root_state_dir, utc_day)
         print(
             f"[{preset.name}] {slug} done rc={proc.returncode} orders={summary['orders']} fills={summary['fills']} "
-            f"win_pnl={summary['realized_pnl_usd']:+.2f} day_pnl={cum_pnl:+.2f} http_p50={summary['http_ms_p50']}",
+            f"win_pnl={summary['realized_pnl_usd']:+.2f} day_pnl={cum_pnl:+.2f} port_pnl={port_pnl:+.2f} http_p50={summary['http_ms_p50']}",
             file=sys.stderr,
             flush=True,
         )
@@ -591,9 +656,10 @@ def run_supervisor(
             print(f"halted: doppel-core-exec exited with rc={proc.returncode}", file=sys.stderr)
             return proc.returncode if proc.returncode != 0 else 10
 
-        if cum_pnl <= -abs(args.daily_loss_stop_usd):
-            write_kill_latch(kill_file, f"daily_loss_stop_hit:{cum_pnl:.2f}")
-            print(f"halted: daily P&L {cum_pnl:+.2f} breached -{abs(args.daily_loss_stop_usd):.2f}", file=sys.stderr)
+        worst_pnl = min(cum_pnl, port_pnl)
+        if worst_pnl <= -abs(args.daily_loss_stop_usd):
+            write_kill_latch(kill_file, f"daily_loss_stop_hit:{worst_pnl:.2f}")
+            print(f"halted: daily P&L {worst_pnl:+.2f} breached -{abs(args.daily_loss_stop_usd):.2f}", file=sys.stderr)
             return 10
 
         windows_done += 1
@@ -609,6 +675,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--mode", choices=("shadow", "live"), default="shadow")
     ap.add_argument("--qty", type=float, default=None, help="Max IOC contracts per snipe (defaults to preset)")
     ap.add_argument("--daily-loss-stop-usd", type=float, default=60.0)
+    ap.add_argument("--max-cash-drift-usd", type=float, default=1.0, help="Reconcile cash drift budget (increase when sharing account across sibling streams)")
     ap.add_argument("--binary", default="/opt/doppel-bin/doppel-core-exec")
     ap.add_argument("--state-dir", default="/var/lib/doppel/sniper")
     ap.add_argument("--kill-file", default="/var/lib/doppel/core/KILL")

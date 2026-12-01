@@ -144,6 +144,10 @@ pub struct ReconcileGuard {
     pub max_pos_drift: f64,
     pub max_cash_drift_usd: f64,
     pub max_interval_ns: i64,
+    /// When true (rolling multi-window / multi-stream mode), unexpected positive cash inflows
+    /// (e.g. prior-window settlement payouts or deposits) ratchet `cash_offset_usd` upward instead of
+    /// latching `KilledCashDrift`, while locking in the higher floor against any subsequent shortfall.
+    pub allow_positive_cash_inflow: bool,
     last_ok_ns: i64,
     latch: RiskLatch,
     /// venue cash minus internal cash at the first successful reconcile: internal cash starts at 0,
@@ -157,6 +161,7 @@ impl ReconcileGuard {
             max_pos_drift: 1.0,
             max_cash_drift_usd: 1.0,
             max_interval_ns: 5_000_000_000, // 5 s
+            allow_positive_cash_inflow: false,
             last_ok_ns: start_ns,
             latch: RiskLatch::Armed,
             cash_offset_usd: None,
@@ -220,9 +225,19 @@ impl ReconcileGuard {
         let offset = *self.cash_offset_usd.get_or_insert(venue_cash_usd - internal_cash_usd);
         let diff = venue_cash_usd - (internal_cash_usd + offset);
         let pos_allow = self.max_cash_drift_usd + positive_rebate_headroom_usd.max(0.0);
-        if diff < -self.max_cash_drift_usd || diff > pos_allow {
+        if diff < -self.max_cash_drift_usd {
             self.latch = RiskLatch::KilledCashDrift;
             return self.latch;
+        }
+        if diff > pos_allow {
+            if self.allow_positive_cash_inflow {
+                if let Some(off) = self.cash_offset_usd.as_mut() {
+                    *off += diff - pos_allow;
+                }
+            } else {
+                self.latch = RiskLatch::KilledCashDrift;
+                return self.latch;
+            }
         }
         self.last_ok_ns = now_ns;
         self.latch
