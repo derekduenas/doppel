@@ -51,6 +51,9 @@ pub struct SpotImpulseConfig {
     /// whenever spot sits `>= theta_min_dist_bps` beyond `window_open_usd` without reversing.
     pub theta_max_tte_s: f64,
     pub theta_min_dist_bps: f64,
+    /// Diffusive volatility calibration scale applied to `current_sigma()` inside `ThetaLeaderTick`
+    /// (`0.65` corrects `1s` microstructure bid-ask bounce to true `65s–180s` diffusive volatility).
+    pub theta_sigma_scale: f64,
 }
 
 impl Default for SpotImpulseConfig {
@@ -72,6 +75,7 @@ impl Default for SpotImpulseConfig {
             enable_binance_lead: false,
             theta_max_tte_s: 0.0,
             theta_min_dist_bps: 3.0,
+            theta_sigma_scale: 1.0,
         }
     }
 }
@@ -295,7 +299,9 @@ impl SpotImpulseTracker {
                         _ => true,
                     };
                     if non_reversing {
-                        let fair_up = instant_fair_up(price, open_px, sigma, tte_s);
+                        let scale = if self.cfg.theta_sigma_scale > 0.0 { self.cfg.theta_sigma_scale.clamp(0.1, 2.0) } else { 1.0 };
+                        let theta_sigma = (sigma * scale).max(1e-6);
+                        let fair_up = instant_fair_up(price, open_px, theta_sigma, tte_s);
                         let fair_side_c = 100.0 * if allowed_side == Side::BuyUp { fair_up } else { 1.0 - fair_up };
                         let dt_emit = ts_ns.saturating_sub(self.last_theta_emit_ns);
                         // Emit at 40 Hz (25ms) OR immediately (0 us wait) on any >= +0.4c fair-value jump!

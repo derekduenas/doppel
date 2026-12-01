@@ -71,63 +71,64 @@ class StreamPreset:
     shock_lock_cooldown_ms: int = 10_000
     enable_binance_lead: bool = True
     enable_theta_sweep: bool = True
-    theta_max_tte_s: float = 65.0
+    theta_max_tte_s: float = 90.0
     theta_min_dist_bps: float = 3.0
     theta_min_entry_c: float = 65.0
-    theta_max_entry_c: float = 85.0
+    theta_max_entry_c: float = 88.0
     theta_min_edge_c: float = 4.0
     reconcile_interval_ms: int = 8_000
     reconcile_timeout_ms: int = 36_000
     rollover_stagger_s: float = 0.0
     enable_taker: bool = False
+    theta_sigma_scale: float = 0.65
 
 
 PRESETS: dict[str, StreamPreset] = {
-    # Hardened Playbook #2 (Red-Team Validated across 102h Train/OOS):
-    # Pure Endgame Theta Leader Sweeper ONLY (`enable_taker=False` disables 500ms jump-chasing that suffers
-    # HFT adverse selection from nyc1), strictly `[65c, 85c]` (`100.0%` win, `ALL_t=+7.55`, `$0.00` DD,
-    # `P(<=0)=0.00%` across 125ms..250ms adversarial lag), 100% hold-to-expiry (`exit_after_ms=0`),
-    # fused with Binance Vision `@bookTicker` lead:
+    # Tournament Winner `T03_cal_s065_65_88_90s` (102h Train/OOS under 125ms_adv + 50ms maker-cancel):
+    # Pure Endgame Theta Leader Sweeper ONLY (`enable_taker=False`, `exit_after_ms=0`), calibrated `0.65x`
+    # diffusive vol scale (`theta_sigma_scale=0.65`), strictly `[65c, 88c]`, `tte <= 90s` (`5m`) / `<= 180s` (`15m`),
+    # `edge >= 4.0c` post-Dec-31 (`5.2 trades/d`, `86.7%` Train / `85.7%` OOS win, `+$9.16/d` reb / `+$8.57/d` post-Dec-31,
+    # `P(<=0) = 4.46%` on 10,000x block bootstrap):
     "btc-5m": StreamPreset(
         "btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
-        2.4, 1.15, 20, 2.5, 52.0, 85.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.0, 65.0, 85.0, 4.0,
-        8_000, 36_000, 0.0, False,
+        2.4, 1.15, 20, 2.5, 52.0, 88.0, 4.0, True, True, 0, 10_000, True, True, 90.0, 3.0, 65.0, 88.0, 4.0,
+        8_000, 36_000, 0.0, False, 0.65,
     ),
     "eth-5m": StreamPreset(
         "eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 0, 25.0,
-        3.0, 1.15, 20, 2.5, 52.0, 85.0, 4.0, True, True, 0, 10_000, True, True, 65.0, 3.5, 65.0, 85.0, 4.0,
-        8_000, 36_000, 1.4, False,
+        3.0, 1.15, 20, 2.5, 52.0, 88.0, 4.0, True, True, 0, 10_000, True, True, 90.0, 3.5, 65.0, 88.0, 4.0,
+        8_000, 36_000, 1.4, False, 0.65,
     ),
     "sol-5m": StreamPreset(
         "sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
-        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 85.0, 4.5,
-        8_000, 36_000, 2.1, False,
+        4.2, 1.15, 20, 3.0, 52.0, 88.0, 3.5, True, True, 0, 10_000, True, True, 90.0, 4.5, 65.0, 88.0, 4.5,
+        8_000, 36_000, 2.1, False, 0.65,
     ),
     "xrp-5m": StreamPreset(
         "xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 800, 300_000, 290.0, 3.0, 0, 25.0,
-        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 0, 10_000, True, True, 65.0, 4.5, 65.0, 85.0, 4.5,
-        8_000, 36_000, 2.8, False,
+        4.2, 1.15, 20, 3.0, 52.0, 88.0, 3.5, True, True, 0, 10_000, True, True, 90.0, 4.5, 65.0, 88.0, 4.5,
+        8_000, 36_000, 2.8, False, 0.65,
     ),
     "btc-15m": StreamPreset(
         "btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 800, 300_000, 880.0, 3.0, 0, 50.0,
-        2.4, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.0, 65.0, 85.0, 4.0,
-        8_000, 36_000, 0.7, False,
+        2.4, 1.15, 20, 3.0, 52.0, 88.0, 3.5, True, True, 3, 10_000, True, True, 180.0, 3.0, 65.0, 88.0, 4.0,
+        8_000, 36_000, 0.7, False, 0.65,
     ),
     # Note: eth-15m, sol-15m, xrp-15m were vetoed for live capital by OOS t-stat; kept for shadow research only.
     "eth-15m": StreamPreset(
         "eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        3.0, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 3.5, 65.0, 85.0, 4.0,
-        8_000, 36_000, 1.8, False,
+        3.0, 1.15, 20, 3.0, 52.0, 88.0, 3.5, True, True, 3, 10_000, True, True, 180.0, 3.5, 65.0, 88.0, 4.0,
+        8_000, 36_000, 1.8, False, 0.65,
     ),
     "sol-15m": StreamPreset(
         "sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 85.0, 4.5,
-        8_000, 36_000, 2.4, False,
+        4.2, 1.15, 20, 3.0, 52.0, 88.0, 3.5, True, True, 3, 10_000, True, True, 180.0, 4.5, 65.0, 88.0, 4.5,
+        8_000, 36_000, 2.4, False, 0.65,
     ),
     "xrp-15m": StreamPreset(
         "xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 800, 300_000, 880.0, 3.0, 0, 40.0,
-        4.2, 1.15, 20, 3.0, 52.0, 85.0, 3.5, True, True, 3, 10_000, True, True, 120.0, 4.5, 65.0, 85.0, 4.5,
-        8_000, 36_000, 3.0, False,
+        4.2, 1.15, 20, 3.0, 52.0, 88.0, 3.5, True, True, 3, 10_000, True, True, 180.0, 4.5, 65.0, 88.0, 4.5,
+        8_000, 36_000, 3.0, False, 0.65,
     ),
 }
 
@@ -592,6 +593,8 @@ def build_exec_command(
             f"{preset.theta_max_entry_c:g}",
             "--theta-min-edge-c",
             f"{preset.theta_min_edge_c:g}",
+            "--theta-sigma-scale",
+            f"{preset.theta_sigma_scale:g}",
         ]
     if preset.spot_impulse_delay_ms > 0:
         cmd += ["--spot-impulse-delay-ms", str(preset.spot_impulse_delay_ms)]

@@ -329,6 +329,18 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let theta_sigma_scale = match flag_f64(&args, "--theta-sigma-scale") {
+                Ok(Some(v)) if v > 0.0 => v,
+                Ok(None) => 1.0,
+                Ok(Some(v)) => {
+                    eprintln!("refused: --theta-sigma-scale must be positive, got {v}");
+                    return ExitCode::from(2);
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             if flag(&args, "--taker-min-entry-c").is_none() {
                 cfg.core.taker.min_entry_c = 20.0;
             }
@@ -352,6 +364,7 @@ async fn main() -> ExitCode {
                 enable_binance_lead: args.iter().any(|a| a == "--enable-binance-lead"),
                 theta_max_tte_s,
                 theta_min_dist_bps,
+                theta_sigma_scale,
             })
         }
         (Ok(None), Ok(None)) => None,
