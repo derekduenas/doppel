@@ -87,6 +87,58 @@ pub fn eval_taker_snipe_directed(
     eval_taker_snipe_impulse(cfg, p_star_up, book, inv_up, now_ns, allowed_side, None)
 }
 
+struct SideProbe {
+    side: Side,
+    entry_c: f64,
+    yes_touch_c: f64,
+    touch_size: f64,
+    room: f64,
+    raw_gross_c: f64,
+}
+
+#[inline]
+fn eval_taker_side(cfg: &TakerConfig, p: SideProbe, unpriced_impulse_c: Option<f64>, now_ns: i64) -> Option<TakerOrderIntent> {
+    if !(cfg.min_entry_c..=cfg.max_entry_c).contains(&p.entry_c) || p.touch_size <= 0.0 {
+        return None;
+    }
+    let ref_qty = cfg.max_qty.min(p.room.max(0.0));
+    if ref_qty < 1.0 {
+        return None;
+    }
+    let gross_edge_c =
+        if cfg.min_unpriced_impulse_c > 0.0 { p.raw_gross_c.min(unpriced_impulse_c.unwrap_or(0.0) + 0.5) } else { p.raw_gross_c };
+    let fee_qty = ref_qty.min(p.touch_size).max(1.0);
+    let probe_fee_c = pmus_taker_fee_cents(p.entry_c / 100.0, fee_qty, now_ns);
+    let probe_net_c = gross_edge_c - probe_fee_c;
+    if probe_net_c < cfg.adverse_buffer_c {
+        return None;
+    }
+    // Edge-capped IOC cross tolerance: never pay more than (net_edge_c - 2.0c) or cfg.slippage_c.
+    let probe_slip = (probe_net_c - 2.0).floor().clamp(0.0, cfg.slippage_c.max(0.0));
+    // When `dyn_slip >= 1.0c`, the IOC crosses past L1 and can sweep stacked L2 levels behind thin top-of-book dust.
+    let mut qty = if probe_slip >= 1.0 { ref_qty } else { ref_qty.min(p.touch_size) };
+    if qty < 1.0 {
+        return None;
+    }
+    let mut fee_c = pmus_taker_fee_cents(p.entry_c / 100.0, qty, now_ns);
+    let mut net_edge_c = gross_edge_c - fee_c;
+    let mut dyn_slip = (net_edge_c - 2.0).floor().clamp(0.0, cfg.slippage_c.max(0.0));
+    if dyn_slip < 1.0 && qty > p.touch_size {
+        qty = ref_qty.min(p.touch_size);
+        if qty < 1.0 {
+            return None;
+        }
+        fee_c = pmus_taker_fee_cents(p.entry_c / 100.0, qty, now_ns);
+        net_edge_c = gross_edge_c - fee_c;
+        dyn_slip = (net_edge_c - 2.0).floor().clamp(0.0, cfg.slippage_c.max(0.0));
+    }
+    if net_edge_c < cfg.adverse_buffer_c {
+        return None;
+    }
+    let limit_c = if p.side == Side::BuyUp { (p.yes_touch_c + dyn_slip).min(99.0) } else { (p.yes_touch_c - dyn_slip).max(1.0) };
+    Some(TakerOrderIntent { side: p.side, limit_c, qty, net_edge_c })
+}
+
 /// Engine B with impulse-direction, max-spread, and unpriced-impulse gamma constraints.
 #[inline]
 pub fn eval_taker_snipe_impulse(
@@ -116,41 +168,39 @@ pub fn eval_taker_snipe_impulse(
     let fair_c = 100.0 * p_star_up;
 
     // Check BuyUp (cross ask).
-    if allowed_side.is_none_or(|s| s == Side::BuyUp) && (cfg.min_entry_c..=cfg.max_entry_c).contains(&book.best_ask_c) {
-        let room_buy = (cfg.max_inventory - inv_up).max(0.0);
-        let buy_qty = cfg.max_qty.min(book.ask_size).min(room_buy);
-        if buy_qty >= 1.0 {
-            let raw_gross_c = fair_c - book.best_ask_c;
-            let gross_edge_c =
-                if cfg.min_unpriced_impulse_c > 0.0 { raw_gross_c.min(unpriced_impulse_c.unwrap_or(0.0) + 0.5) } else { raw_gross_c };
-            let fee_c = pmus_taker_fee_cents(book.best_ask_c / 100.0, buy_qty, now_ns);
-            let net_edge_c = gross_edge_c - fee_c;
-            if net_edge_c >= cfg.adverse_buffer_c {
-                // Edge-capped IOC cross tolerance: never pay more than (net_edge_c - 2.0c) or cfg.slippage_c.
-                let dyn_slip = (net_edge_c - 2.0).floor().clamp(0.0, cfg.slippage_c.max(0.0));
-                let limit_c = (book.best_ask_c + dyn_slip).min(99.0);
-                return Some(TakerOrderIntent { side: Side::BuyUp, limit_c, qty: buy_qty, net_edge_c });
-            }
+    if allowed_side.is_none_or(|s| s == Side::BuyUp) {
+        if let Some(intent) = eval_taker_side(
+            cfg,
+            SideProbe {
+                side: Side::BuyUp,
+                entry_c: book.best_ask_c,
+                yes_touch_c: book.best_ask_c,
+                touch_size: book.ask_size,
+                room: cfg.max_inventory - inv_up,
+                raw_gross_c: fair_c - book.best_ask_c,
+            },
+            unpriced_impulse_c,
+            now_ns,
+        ) {
+            return Some(intent);
         }
     }
 
     // Check SellUp (cross bid -> buy No at 100 - best_bid_c).
-    let no_entry_c = 100.0 - book.best_bid_c;
-    if allowed_side.is_none_or(|s| s == Side::SellUp) && (cfg.min_entry_c..=cfg.max_entry_c).contains(&no_entry_c) {
-        let room_sell = (cfg.max_inventory + inv_up).max(0.0);
-        let sell_qty = cfg.max_qty.min(book.bid_size).min(room_sell);
-        if sell_qty >= 1.0 {
-            let raw_gross_c = book.best_bid_c - fair_c;
-            let gross_edge_c =
-                if cfg.min_unpriced_impulse_c > 0.0 { raw_gross_c.min(unpriced_impulse_c.unwrap_or(0.0) + 0.5) } else { raw_gross_c };
-            let fee_c = pmus_taker_fee_cents(book.best_bid_c / 100.0, sell_qty, now_ns);
-            let net_edge_c = gross_edge_c - fee_c;
-            if net_edge_c >= cfg.adverse_buffer_c {
-                let dyn_slip = (net_edge_c - 2.0).floor().clamp(0.0, cfg.slippage_c.max(0.0));
-                let limit_c = (book.best_bid_c - dyn_slip).max(1.0);
-                return Some(TakerOrderIntent { side: Side::SellUp, limit_c, qty: sell_qty, net_edge_c });
-            }
-        }
+    if allowed_side.is_none_or(|s| s == Side::SellUp) {
+        return eval_taker_side(
+            cfg,
+            SideProbe {
+                side: Side::SellUp,
+                entry_c: 100.0 - book.best_bid_c,
+                yes_touch_c: book.best_bid_c,
+                touch_size: book.bid_size,
+                room: cfg.max_inventory + inv_up,
+                raw_gross_c: book.best_bid_c - fair_c,
+            },
+            unpriced_impulse_c,
+            now_ns,
+        );
     }
 
     None
@@ -330,4 +380,44 @@ pub fn eval_s6_arb(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fair_spine::REBATE_CUTOFF_NS;
+
+    #[test]
+    fn taker_sweeps_full_qty_when_slippage_crosses_past_l1_dust() {
+        let book = BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 2.0, ask_size: 2.0 };
+        let t0 = REBATE_CUTOFF_NS - 10_000_000_000;
+
+        // With slippage_c = 2.0 and +4.5c net edge -> dyn_slip = 2c -> requests full max_qty (16.0), not capped at L1 dust (2.0).
+        let cfg_sweep = TakerConfig {
+            adverse_buffer_c: 3.0,
+            max_qty: 16.0,
+            max_inventory: 16.0,
+            min_entry_c: 25.0,
+            max_entry_c: 75.0,
+            slippage_c: 2.0,
+            max_spread_c: 4.0,
+            min_unpriced_impulse_c: 2.5,
+        };
+        let buy_intent = eval_taker_snipe_impulse(&cfg_sweep, 0.56, &book, 0.0, t0, Some(Side::BuyUp), Some(4.5))
+            .expect("BuyUp should trigger with 4.5c unpriced impulse");
+        assert!((buy_intent.qty - 16.0).abs() < 1e-9, "expected full 16.0 sweep, got {}", buy_intent.qty);
+        assert!((buy_intent.limit_c - 52.0).abs() < 1e-9);
+
+        let sell_intent = eval_taker_snipe_impulse(&cfg_sweep, 0.42, &book, 0.0, t0, Some(Side::SellUp), Some(4.5))
+            .expect("SellUp should trigger with 4.5c unpriced impulse");
+        assert!((sell_intent.qty - 16.0).abs() < 1e-9, "expected full 16.0 sweep on SellUp, got {}", sell_intent.qty);
+        assert!((sell_intent.limit_c - 46.0).abs() < 1e-9);
+
+        // With slippage_c = 0.0 (dyn_slip == 0.0), L1 touch quantity strictly caps size to 2.0.
+        let cfg_no_slip = TakerConfig { slippage_c: 0.0, ..cfg_sweep };
+        let touch_only = eval_taker_snipe_impulse(&cfg_no_slip, 0.56, &book, 0.0, t0, Some(Side::BuyUp), Some(4.5))
+            .expect("BuyUp should trigger at L1 size");
+        assert!((touch_only.qty - 2.0).abs() < 1e-9, "expected L1 cap 2.0 without slippage, got {}", touch_only.qty);
+        assert!((touch_only.limit_c - 50.0).abs() < 1e-9);
+    }
 }

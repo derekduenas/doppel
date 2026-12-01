@@ -65,6 +65,7 @@ def test_slug_and_boundary_extraction():
         pmus_signer_sock=None,
         pmus_market_signer_sock=None,
         sigma_bps=sig,
+        shock_lock_dir=Path("/var/lib/doppel/sniper"),
     )
     assert "--enable-edge-conv-exit" in cmd
     assert "--enable-endgame-hold" in cmd
@@ -75,6 +76,9 @@ def test_slug_and_boundary_extraction():
     assert cmd[cmd.index("--taker-min-unpriced-impulse-c") + 1] == "2.5"
     assert cmd[cmd.index("--taker-max-spread-c") + 1] == "4"
     assert cmd[cmd.index("--sigma-bps") + 1] == f"{sig:g}"
+    assert "--spot-impulse-delay-ms" not in cmd
+    assert cmd[cmd.index("--shock-lock-file") + 1] == "/var/lib/doppel/sniper/shock-btc.lock"
+    assert cmd[cmd.index("--shock-lock-cooldown-ms") + 1] == "10000"
 
     cmd15 = mod.build_exec_command(
         binary=Path("/opt/doppel-bin/doppel-core-exec"),
@@ -92,11 +96,15 @@ def test_slug_and_boundary_extraction():
         pmus_market_signer_sock=None,
         sigma_bps=sig,
         max_cash_drift_usd=12.0,
+        shock_lock_dir=Path("/var/lib/doppel/sniper"),
     )
     assert "--spot-trend-align" in cmd15
     assert cmd15[cmd15.index("--spot-lb-ms") + 1] == "800"
     assert cmd15[cmd15.index("--taker-min-unpriced-impulse-c") + 1] == "3"
     assert cmd15[cmd15.index("--max-cash-drift-usd") + 1] == "12"
+    assert cmd15[cmd15.index("--spot-impulse-delay-ms") + 1] == "3"
+    assert cmd15[cmd15.index("--shock-lock-file") + 1] == "/var/lib/doppel/sniper/shock-btc.lock"
+    assert cmd15[cmd15.index("--shock-lock-cooldown-ms") + 1] == "10000"
 
 
 def test_live_journal_pnl_and_telemetry_summary(tmp_path: Path):

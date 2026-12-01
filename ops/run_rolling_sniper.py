@@ -67,43 +67,45 @@ class StreamPreset:
     max_spread_c: float = 4.0
     trend_align: bool = False
     endgame_hold: bool = True
+    spot_impulse_delay_ms: int = 0
+    shock_lock_cooldown_ms: int = 10_000
 
 
 PRESETS: dict[str, StreamPreset] = {
     # 89h Train/OOS verified core streams (`BTC 5m` t=+8.49/+7.14, `BTC 15m` t=+5.78/+5.13, `ETH 5m` t=+3.64/+3.22):
     "btc-5m": StreamPreset(
         "btc-5m", "btc", "5m", 300, "BTC-USD", 2.8, 2.5, 500, 300_000, 290.0, 3.0, 2000, 25.0,
-        2.4, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True,
+        2.4, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True, 0, 10_000,
     ),
     "eth-5m": StreamPreset(
         "eth-5m", "eth", "5m", 300, "ETH-USD", 3.5, 3.5, 500, 300_000, 290.0, 3.0, 2000, 25.0,
-        3.0, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True,
+        3.0, 1.15, 20, 2.5, 25.0, 75.0, 4.0, False, True, 0, 10_000,
     ),
     "sol-5m": StreamPreset(
         "sol-5m", "sol", "5m", 300, "SOL-USD", 5.0, 5.5, 800, 45_000, 290.0, 3.0, 2000, 25.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 0, 10_000,
     ),
     "xrp-5m": StreamPreset(
         "xrp-5m", "xrp", "5m", 300, "XRP-USD", 5.0, 5.5, 800, 45_000, 290.0, 3.0, 2000, 25.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 0, 10_000,
     ),
-    # Full-horizon 15m unpriced-impulse gamma sniper (`800ms` lookback, `>=3.0c` unpriced gamma, `<=3c` spread, 2.5s trend):
+    # Full-horizon 15m unpriced-impulse gamma sniper (`800ms` lookback, `>=3.0c` unpriced gamma, `<=3c` spread, 2.5s trend, 3ms 5m-priority yield):
     "btc-15m": StreamPreset(
         "btc-15m", "btc", "15m", 900, "BTC-USD", 2.8, 2.5, 800, 45_000, 880.0, 3.0, 2500, 50.0,
-        2.4, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True,
+        2.4, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True, 3, 10_000,
     ),
     # Note: eth-15m, sol-15m, xrp-15m were vetoed for live capital by 89h OOS t-stat; kept for shadow research only.
     "eth-15m": StreamPreset(
         "eth-15m", "eth", "15m", 900, "ETH-USD", 3.5, 3.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
-        3.0, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True,
+        3.0, 1.15, 20, 3.0, 25.0, 75.0, 3.0, True, True, 3, 10_000,
     ),
     "sol-15m": StreamPreset(
         "sol-15m", "sol", "15m", 900, "SOL-USD", 5.0, 5.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 3, 10_000,
     ),
     "xrp-15m": StreamPreset(
         "xrp-15m", "xrp", "15m", 900, "XRP-USD", 5.0, 5.5, 800, 45_000, 880.0, 3.0, 2500, 40.0,
-        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True,
+        4.2, 1.15, 20, 3.0, 28.0, 72.0, 3.0, True, True, 3, 10_000,
     ),
 }
 
@@ -434,6 +436,7 @@ def build_exec_command(
     pmus_market_signer_sock: Path | None,
     sigma_bps: float | None = None,
     max_cash_drift_usd: float = 1.0,
+    shock_lock_dir: Path | None = None,
 ) -> list[str]:
     thresh_usd = round(open_usd * (preset.spot_thresh_bps / 10_000.0), 6)
     eff_sigma_bps = sigma_bps if (sigma_bps is not None and sigma_bps > 0.0) else preset.sigma_bps
@@ -500,6 +503,15 @@ def build_exec_command(
         cmd.append("--enable-endgame-hold")
     if preset.trend_align:
         cmd.append("--spot-trend-align")
+    if preset.spot_impulse_delay_ms > 0:
+        cmd += ["--spot-impulse-delay-ms", str(preset.spot_impulse_delay_ms)]
+    if shock_lock_dir is not None:
+        cmd += [
+            "--shock-lock-file",
+            str(shock_lock_dir / f"shock-{preset.asset}.lock"),
+            "--shock-lock-cooldown-ms",
+            str(preset.shock_lock_cooldown_ms),
+        ]
     if pmus_market_signer_sock is not None:
         cmd += ["--pmus-market-signer-sock", str(pmus_market_signer_sock)]
     if mode == "live":
@@ -606,6 +618,7 @@ def run_supervisor(
             pmus_market_signer_sock=Path(args.pmus_market_signer_sock) if args.pmus_market_signer_sock else None,
             sigma_bps=live_sigma_bps,
             max_cash_drift_usd=args.max_cash_drift_usd,
+            shock_lock_dir=root_state_dir,
         )
         print(
             f"[{preset.name}] {slug} mode={args.mode} ptb={ptb:.4f} sigma_bps={live_sigma_bps:.2f} qty={qty:g} run_ms={run_ms}",

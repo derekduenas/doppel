@@ -41,6 +41,9 @@ pub struct SpotImpulseConfig {
     pub emit_fair_updates: bool,
     /// When true, vetoes impulses that oppose the trailing 2.5s spot trend (`ret_2500ms * sign(dpx) < 0.5 * |ret|`).
     pub require_trend_align: bool,
+    /// Optional delay (ns) before forwarding a `DirectedFairTick` on live Coinbase WS so higher-gamma
+    /// `5m` streams claim any shared cross-stream shock lock before `15m` streams.
+    pub impulse_delay_ns: i64,
 }
 
 /// Instantaneous normal-CDF Up probability from live spot vs window opening price.
@@ -428,7 +431,16 @@ pub mod live_ws {
                                 continue;
                             }
                             if let Some(px) = json_f64(v.get("price")) {
-                                if let Some(ev) = tracker.on_spot_match(wall_ns(), px) {
+                                if let Some(mut ev) = tracker.on_spot_match(wall_ns(), px) {
+                                    if spot_cfg.impulse_delay_ns > 0 {
+                                        if let MarketEvent::DirectedFairTick { ref mut ts_ns, ref mut spine, .. } = ev {
+                                            tokio::time::sleep(Duration::from_nanos(spot_cfg.impulse_delay_ns as u64)).await;
+                                            let now = wall_ns();
+                                            let dt_s = (now.saturating_sub(*ts_ns)) as f64 / 1_000_000_000.0;
+                                            *ts_ns = now;
+                                            spine.tte_s = (spine.tte_s - dt_s).max(0.0);
+                                        }
+                                    }
                                     if tx.send(ev).await.is_err() {
                                         return;
                                     }
@@ -578,6 +590,7 @@ mod tests {
             sigma_mult: 0.0,
             emit_fair_updates: false,
             require_trend_align: false,
+            impulse_delay_ns: 0,
         });
         let mut seq = 0;
 
@@ -621,6 +634,7 @@ mod tests {
             sigma_mult: 1.15,
             emit_fair_updates: true,
             require_trend_align: true,
+            impulse_delay_ns: 0,
         });
 
         // First tick emits passive SpotFairUpdate (~0.50).

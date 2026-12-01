@@ -43,6 +43,7 @@ pub struct RuntimeConfig {
     pub ctx: WireCtx,
     pub kill_file: PathBuf,
     pub journal_path: Option<PathBuf>,
+    pub shock_lock_file: Option<PathBuf>,
     pub reconcile_interval: Duration,
     pub kill_poll_interval: Duration,
     pub max_run: Option<Duration>,
@@ -59,6 +60,7 @@ impl RuntimeConfig {
             ctx: WireCtx { pmus_slug: pmus_slug.into(), kalshi_ticker: None, inv_up: 0.0, quote_ttl_s: 20 },
             kill_file,
             journal_path: None,
+            shock_lock_file: None,
             reconcile_interval: Duration::from_secs(2),
             kill_poll_interval: Duration::from_millis(250),
             max_run: None,
@@ -420,24 +422,46 @@ pub async fn kill_all<T: WireTransport>(cfg: &RuntimeConfig, transport: &T, why:
     cancel_and_confirm(cfg, transport).await
 }
 
+fn venue_targets(cfg: &RuntimeConfig) -> Vec<(Venue, String)> {
+    cfg.venues()
+        .into_iter()
+        .map(|venue| {
+            let market = match venue {
+                Venue::Pmus => cfg.ctx.pmus_slug.clone(),
+                Venue::Kalshi => cfg.ctx.kalshi_ticker.clone().unwrap_or_default(),
+            };
+            (venue, market)
+        })
+        .collect()
+}
+
+fn fetch_reconcile_events<'a, T: WireTransport>(
+    targets: Vec<(Venue, String)>,
+    transport: &'a T,
+) -> BoxFuture<'a, Vec<Option<MarketEvent>>> {
+    Box::pin(async move {
+        let mut snaps = Vec::with_capacity(targets.len());
+        for (venue, market) in targets {
+            let (pos_req, bal_req) = reconcile_requests(venue);
+            let (pos_res, bal_res) = tokio::join!(transport.send_request(&pos_req), transport.send_request(&bal_req));
+            let snap = match (pos_res, bal_res) {
+                (Ok(p), Ok(b)) => parse_reconcile_snapshot(venue, &market, wall_ns(), &p, &b).ok(),
+                _ => None,
+            };
+            snaps.push(snap);
+        }
+        snaps
+    })
+}
+
 async fn run_reconcile_pass<T: WireTransport>(cfg: &RuntimeConfig, transport: &T, core: &mut ExecutionCore, now: i64) -> CoreAction {
     let mut act = CoreAction::None;
-    for venue in cfg.venues() {
-        let market = match venue {
-            Venue::Pmus => cfg.ctx.pmus_slug.clone(),
-            Venue::Kalshi => cfg.ctx.kalshi_ticker.clone().unwrap_or_default(),
-        };
-        let (pos_req, bal_req) = reconcile_requests(venue);
-        let snap = match (transport.send_request(&pos_req).await, transport.send_request(&bal_req).await) {
-            (Ok(p), Ok(b)) => parse_reconcile_snapshot(venue, &market, now, &p, &b).ok(),
-            _ => None,
-        };
-        // A failed or malformed reconcile does not refresh the heartbeat; it times out instead.
-        if let Some(ev) = snap {
-            act = core.on_event(ev);
-            if matches!(act, CoreAction::EmergencyKill { .. }) {
-                break;
-            }
+    let snaps = fetch_reconcile_events(venue_targets(cfg), transport).await;
+    // A failed or malformed reconcile yields None and does not refresh the heartbeat; it times out instead.
+    for ev in snaps.into_iter().flatten() {
+        act = core.on_event(ev);
+        if matches!(act, CoreAction::EmergencyKill { .. }) {
+            break;
         }
     }
     if act == CoreAction::None {
@@ -480,27 +504,42 @@ pub async fn run_event_loop<T: WireTransport>(
     mut rx: mpsc::Receiver<MarketEvent>,
     start_ns: i64,
 ) -> HaltReason {
-    let mut core = ExecutionCore::new(cfg.core, start_ns);
+    let mut core = ExecutionCore::new(cfg.core, start_ns).with_shock_lock(cfg.shock_lock_file.clone());
     let mut ids = ClientOrderIdGen::new(start_ns as u64 ^ u64::from(std::process::id()));
     if cfg.kill_file.exists() {
         return halt(&cfg, transport, RiskLatch::KilledOperator, "kill_file_present_at_start").await;
     }
+    let keep_orders_gw_hot =
+        cfg.mode == RunMode::Live && !cfg.core.enable_maker && !cfg.core.enable_pair && cfg.venues().contains(&Venue::Pmus);
     if cfg.mode == RunMode::Live {
-        // Seed initial venue cash offset and warm the TLS 1.3 + HTTP/2 stream before the first tick.
-        if let CoreAction::EmergencyKill { latch } = run_reconcile_pass(&cfg, transport, &mut core, wall_ns()).await {
+        // Seed initial venue cash offset and warm TLS 1.3 + HTTP/2 stream (plus the orders gateway in pure-taker mode).
+        let rec_act = if keep_orders_gw_hot {
+            let warm_req = open_orders_request(Venue::Pmus, &cfg.ctx);
+            let (act, _) = tokio::join!(run_reconcile_pass(&cfg, transport, &mut core, wall_ns()), transport.send_request(&warm_req));
+            act
+        } else {
+            run_reconcile_pass(&cfg, transport, &mut core, wall_ns()).await
+        };
+        if let CoreAction::EmergencyKill { latch } = rec_act {
             return halt(&cfg, transport, latch, "initial_reconcile_failed").await;
         }
     }
     let mut failures = 0u32;
+    let mut order_epoch: u64 = 0;
+    let mut rec_fut: Option<(u64, BoxFuture<'_, Vec<Option<MarketEvent>>>)> = None;
+    let mut gw_warm_fut: Option<BoxFuture<'_, ()>> = None;
     let mut kill_tick = tokio::time::interval(cfg.kill_poll_interval);
     kill_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut rec_tick = tokio::time::interval(cfg.reconcile_interval);
     rec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut exit_tick = tokio::time::interval(Duration::from_millis(25));
     exit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut gw_warm_tick = tokio::time::interval(Duration::from_secs(8));
+    gw_warm_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     kill_tick.tick().await;
     rec_tick.tick().await;
     exit_tick.tick().await;
+    gw_warm_tick.tick().await;
     let has_max_run = cfg.max_run.is_some();
     let max_run_sleep = tokio::time::sleep(cfg.max_run.unwrap_or(Duration::from_secs(86_400 * 365)));
     tokio::pin!(max_run_sleep);
@@ -509,8 +548,14 @@ pub async fn run_event_loop<T: WireTransport>(
 
     loop {
         let action = tokio::select! {
-            _ = &mut term => return halt(&cfg, transport, RiskLatch::KilledOperator, "signal").await,
+            _ = &mut term => {
+                drop(rec_fut);
+                drop(gw_warm_fut);
+                return halt(&cfg, transport, RiskLatch::KilledOperator, "signal").await;
+            }
             _ = &mut max_run_sleep, if has_max_run => {
+                drop(rec_fut);
+                drop(gw_warm_fut);
                 if core.has_resting() {
                     let outcome = cancel_and_confirm(&cfg, transport).await;
                     if !outcome.confirmed {
@@ -522,6 +567,8 @@ pub async fn run_event_loop<T: WireTransport>(
             }
             _ = kill_tick.tick() => {
                 if cfg.kill_file.exists() {
+                    drop(rec_fut);
+                    drop(gw_warm_fut);
                     return halt(&cfg, transport, RiskLatch::KilledOperator, "kill_file").await;
                 }
                 continue;
@@ -529,9 +576,56 @@ pub async fn run_event_loop<T: WireTransport>(
             _ = exit_tick.tick(), if cfg.core.taker_exit_after_ns > 0 => {
                 core.on_event(MarketEvent::TimerTick { ts_ns: wall_ns() })
             }
-            _ = rec_tick.tick() => run_reconcile_pass(&cfg, transport, &mut core, wall_ns()).await,
+            _ = rec_tick.tick(), if rec_fut.is_none() => {
+                rec_fut = Some((order_epoch, fetch_reconcile_events(venue_targets(&cfg), transport)));
+                continue;
+            }
+            (started_epoch, snaps) = async {
+                let (ep, f) = rec_fut.as_mut().expect("guarded by is_some");
+                let ep_val = *ep;
+                (ep_val, f.await)
+            }, if rec_fut.is_some() => {
+                rec_fut = None;
+                let now = wall_ns();
+                if started_epoch == order_epoch {
+                    let mut act = CoreAction::None;
+                    for ev in snaps.into_iter().flatten() {
+                        act = core.on_event(ev);
+                        if matches!(act, CoreAction::EmergencyKill { .. }) {
+                            break;
+                        }
+                    }
+                    if act == CoreAction::None {
+                        act = core.check_reconcile_heartbeat(now);
+                    }
+                    act
+                } else {
+                    // Snapshot straddled an in-flight order/fill: discard stale view and resample immediately.
+                    rec_fut = Some((order_epoch, fetch_reconcile_events(venue_targets(&cfg), transport)));
+                    let act = core.check_reconcile_heartbeat(now);
+                    if act == CoreAction::None {
+                        continue;
+                    }
+                    act
+                }
+            }
+            _ = gw_warm_tick.tick(), if keep_orders_gw_hot && gw_warm_fut.is_none() => {
+                let req = open_orders_request(Venue::Pmus, &cfg.ctx);
+                gw_warm_fut = Some(Box::pin(async move {
+                    let _ = transport.send_request(&req).await;
+                }));
+                continue;
+            }
+            () = async {
+                gw_warm_fut.as_mut().expect("guarded by is_some").await;
+            }, if gw_warm_fut.is_some() => {
+                gw_warm_fut = None;
+                continue;
+            }
             ev = rx.recv() => match ev {
                 None => {
+                    drop(rec_fut);
+                    drop(gw_warm_fut);
                     if core.has_resting() {
                         return halt(&cfg, transport, RiskLatch::KilledOperator, "market_data_closed_with_orders_resting").await;
                     }
@@ -541,27 +635,40 @@ pub async fn run_event_loop<T: WireTransport>(
             },
         };
         if let CoreAction::EmergencyKill { latch } = action {
+            drop(rec_fut);
+            drop(gw_warm_fut);
             return halt(&cfg, transport, latch, "risk_latch").await;
         }
+        let is_opening_taker = matches!(action, CoreAction::PlaceTaker(_)) && core.internal_pos.abs() < 1e-6;
         cfg.ctx.inv_up = core.internal_pos;
         let batch = translate_action(action, &mut ids, &cfg.ctx);
         for cmd in batch.iter() {
             let Some(req) = encode_wire_request(cmd, &cfg.ctx, wall_ns()) else { continue };
-            match transport.send_request(&req).await {
+            order_epoch = order_epoch.wrapping_add(1);
+            let res = transport.send_request(&req).await;
+            order_epoch = order_epoch.wrapping_add(1);
+            match res {
                 Ok(resp) => {
                     failures = 0;
                     if let VenueWireCommand::PmusOrder { intent, limit_c, .. } = cmd {
                         if let Some(fill_ev) = parse_pmus_order_fill(intent, limit_c, wall_ns(), &resp) {
                             let _ = core.on_event(fill_ev);
                             cfg.ctx.inv_up = core.internal_pos;
+                        } else if is_opening_taker {
+                            core.on_taker_ioc_unfilled();
                         }
                     }
                 }
                 Err(e) => {
+                    if is_opening_taker {
+                        core.on_taker_ioc_unfilled();
+                    }
                     failures += 1;
                     eprintln!("request failed ({failures}/{}): {} {}: {e}", cfg.max_send_failures, req.method, req.path);
                     if failures >= cfg.max_send_failures {
                         core.kill(RiskLatch::KilledTransport);
+                        drop(rec_fut);
+                        drop(gw_warm_fut);
                         return halt(&cfg, transport, RiskLatch::KilledTransport, "repeated_send_failures").await;
                     }
                 }
@@ -757,6 +864,139 @@ mod tests {
         assert_eq!(run_event_loop(c.clone(), &t, rx, now).await, HaltReason::ChannelClosed);
         assert!(!c.kill_file.exists(), "scheduled window rollover must not write KILL latch");
         assert!(t.cancels_seen.load(Ordering::SeqCst) >= 1, "resting maker quote must be cancelled on rollover");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct StraddleReconcileMock {
+        slug: String,
+        get_delay: Duration,
+        venue_pos: Mutex<f64>,
+        venue_cash: Mutex<f64>,
+        order_sent_at: Mutex<Option<std::time::Instant>>,
+        orders_sent: AtomicUsize,
+        reconcile_gets: AtomicUsize,
+    }
+
+    impl WireTransport for StraddleReconcileMock {
+        fn send_request<'a>(&'a self, req: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
+            let r = req.clone();
+            Box::pin(async move {
+                if r.method == "POST" && r.path == "/v1/orders" {
+                    *self.order_sent_at.lock().unwrap() = Some(std::time::Instant::now());
+                    self.orders_sent.fetch_add(1, Ordering::SeqCst);
+                    *self.venue_pos.lock().unwrap() += 10.0;
+                    *self.venue_cash.lock().unwrap() -= 5.05;
+                    return Ok(json!({
+                        "executions": [{
+                            "cumQuantity": "10",
+                            "lastShares": "10",
+                            "lastPx": {"value": "0.50"}
+                        }]
+                    }));
+                }
+                if r.path == "/v1/orders/open/cancel" {
+                    return Ok(json!({"canceledOrderIds": []}));
+                }
+                if r.method == "GET" && r.path == "/v1/portfolio/positions" {
+                    let pos_at_start = *self.venue_pos.lock().unwrap();
+                    self.reconcile_gets.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(self.get_delay).await;
+                    if pos_at_start.abs() < 1e-9 {
+                        return Ok(json!({"positions": {}, "eof": true}));
+                    }
+                    return Ok(json!({
+                        "positions": { self.slug.clone(): { "netPositionDecimal": pos_at_start.to_string() } },
+                        "eof": true
+                    }));
+                }
+                if r.method == "GET" && r.path == "/v1/account/balances" {
+                    let cash_at_start = *self.venue_cash.lock().unwrap();
+                    tokio::time::sleep(self.get_delay).await;
+                    return Ok(json!({"balances": [{"buyingPower": format!("{cash_at_start:.4}")}]}));
+                }
+                Ok(json!({}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_reconcile_does_not_stall_taker_or_false_kill_on_straddle() {
+        let d = tmp("straddle");
+        let mut c = cfg(&d);
+        c.core.enable_taker = true;
+        c.core.taker.max_qty = 10.0;
+        c.core.taker.max_inventory = 10.0;
+        c.reconcile_interval = Duration::from_millis(10);
+        c.max_run = Some(Duration::from_millis(320));
+        let t = StraddleReconcileMock {
+            slug: c.ctx.pmus_slug.clone(),
+            get_delay: Duration::from_millis(120),
+            venue_pos: Mutex::new(0.0),
+            venue_cash: Mutex::new(100.0),
+            order_sent_at: Mutex::new(None),
+            orders_sent: AtomicUsize::new(0),
+            reconcile_gets: AtomicUsize::new(0),
+        };
+        let (tx, rx) = mpsc::channel::<MarketEvent>(16);
+        let now = wall_ns();
+        let fair_sent_at = std::sync::Arc::new(Mutex::new(None));
+        let fair_sent_bg = std::sync::Arc::clone(&fair_sent_at);
+        let slug_tx = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = slug_tx
+                .send(MarketEvent::PmusBook {
+                    ts_ns: wall_ns(),
+                    seq: 1,
+                    book: BookTop { best_bid_c: 48.0, best_ask_c: 50.0, bid_size: 100.0, ask_size: 100.0 },
+                })
+                .await;
+            *fair_sent_bg.lock().unwrap() = Some(std::time::Instant::now());
+            let _ = slug_tx
+                .send(MarketEvent::FairTick {
+                    ts_ns: wall_ns(),
+                    spine: SpineInput {
+                        brti_fair_up: 0.58,
+                        delta_meta_logit: 0.0,
+                        delta_kalshi_logit: 0.0,
+                        delta_perp_logit: 0.0,
+                        tte_s: 200.0,
+                        oracle_basis_abs_c: 0.0,
+                    },
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        });
+
+        let res = run_event_loop(c.clone(), &t, rx, now).await;
+        assert_eq!(res, HaltReason::ChannelClosed, "straddling reconcile must not false-kill");
+        assert!(!c.kill_file.exists());
+        assert_eq!(t.orders_sent.load(Ordering::SeqCst), 1);
+        assert!(t.reconcile_gets.load(Ordering::SeqCst) >= 2, "must resample after discarding straddled snapshot");
+        let t_fair = fair_sent_at.lock().unwrap().expect("fair sent");
+        let t_order = t.order_sent_at.lock().unwrap().expect("order sent");
+        let dispatch_ms = t_order.saturating_duration_since(t_fair).as_millis();
+        assert!(dispatch_ms < 45, "order dispatch stalled during slow reconcile: {dispatch_ms}ms");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn idle_position_drift_still_latches_kill() {
+        let d = tmp("idle-drift");
+        let mut c = cfg(&d);
+        c.reconcile_interval = Duration::from_millis(15);
+        c.max_run = Some(Duration::from_millis(250));
+        let t = StraddleReconcileMock {
+            slug: c.ctx.pmus_slug.clone(),
+            get_delay: Duration::from_millis(5),
+            venue_pos: Mutex::new(5.0),
+            venue_cash: Mutex::new(100.0),
+            order_sent_at: Mutex::new(None),
+            orders_sent: AtomicUsize::new(0),
+            reconcile_gets: AtomicUsize::new(0),
+        };
+        let (_tx, rx) = mpsc::channel::<MarketEvent>(4);
+        assert!(matches!(run_event_loop(c, &t, rx, wall_ns()).await, HaltReason::Killed { latch: RiskLatch::KilledPositionDrift, .. }));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
