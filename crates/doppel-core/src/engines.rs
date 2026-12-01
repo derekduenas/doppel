@@ -32,17 +32,31 @@ pub struct TakerConfig {
     pub adverse_buffer_c: f64,
     pub max_qty: f64,
     pub max_inventory: f64,
-    /// Minimum contract entry price (cents) allowed for a new taker entry (e.g. 20.0c).
+    /// Minimum contract entry price (cents) allowed for a new taker entry (e.g. 25.0c).
     pub min_entry_c: f64,
-    /// Maximum contract entry price (cents) allowed for a new taker entry (e.g. 80.0c).
+    /// Maximum contract entry price (cents) allowed for a new taker entry (e.g. 75.0c).
     pub max_entry_c: f64,
-    /// Optional IOC cross-tolerance (cents) added to limit price (e.g. 1.0c) when touch edge clears adverse_buffer_c.
+    /// Optional IOC cross-tolerance (cents) added to limit price when touch edge clears adverse_buffer_c.
     pub slippage_c: f64,
+    /// Maximum PM US bid-ask spread (cents) permitted for a taker IOC entry (e.g. 3.0c or 4.0c).
+    pub max_spread_c: f64,
+    /// When > 0, requires true unpriced spot-impulse gamma (`unpriced_imp_c >= min_unpriced_impulse_c`)
+    /// and caps gross edge at `unpriced_imp_c + 0.5c` so static Black-Scholes level disagreement never fires.
+    pub min_unpriced_impulse_c: f64,
 }
 
 impl Default for TakerConfig {
     fn default() -> Self {
-        Self { adverse_buffer_c: 0.75, max_qty: 50.0, max_inventory: 200.0, min_entry_c: 1.0, max_entry_c: 99.0, slippage_c: 0.0 }
+        Self {
+            adverse_buffer_c: 0.75,
+            max_qty: 50.0,
+            max_inventory: 200.0,
+            min_entry_c: 1.0,
+            max_entry_c: 99.0,
+            slippage_c: 0.0,
+            max_spread_c: 99.0,
+            min_unpriced_impulse_c: 0.0,
+        }
     }
 }
 
@@ -57,7 +71,7 @@ pub struct TakerOrderIntent {
 /// Engine B: evaluate whether to fire an urgent IOC taker order on PM US.
 #[inline]
 pub fn eval_taker_snipe(cfg: &TakerConfig, p_star_up: f64, book: &BookTop, inv_up: f64, now_ns: i64) -> Option<TakerOrderIntent> {
-    eval_taker_snipe_directed(cfg, p_star_up, book, inv_up, now_ns, None)
+    eval_taker_snipe_impulse(cfg, p_star_up, book, inv_up, now_ns, None, None)
 }
 
 /// Engine B with optional impulse-direction constraint (`allowed_side`).
@@ -70,12 +84,33 @@ pub fn eval_taker_snipe_directed(
     now_ns: i64,
     allowed_side: Option<Side>,
 ) -> Option<TakerOrderIntent> {
+    eval_taker_snipe_impulse(cfg, p_star_up, book, inv_up, now_ns, allowed_side, None)
+}
+
+/// Engine B with impulse-direction, max-spread, and unpriced-impulse gamma constraints.
+#[inline]
+pub fn eval_taker_snipe_impulse(
+    cfg: &TakerConfig,
+    p_star_up: f64,
+    book: &BookTop,
+    inv_up: f64,
+    now_ns: i64,
+    allowed_side: Option<Side>,
+    unpriced_impulse_c: Option<f64>,
+) -> Option<TakerOrderIntent> {
     if !p_star_up.is_finite()
         || !book.best_bid_c.is_finite()
         || !book.best_ask_c.is_finite()
         || book.best_bid_c <= 0.0
         || book.best_ask_c >= 100.0
+        || book.best_ask_c <= book.best_bid_c
     {
+        return None;
+    }
+    if book.best_ask_c - book.best_bid_c > cfg.max_spread_c + 1e-6 {
+        return None;
+    }
+    if cfg.min_unpriced_impulse_c > 0.0 && unpriced_impulse_c.is_none_or(|u| !u.is_finite() || u < cfg.min_unpriced_impulse_c) {
         return None;
     }
     let fair_c = 100.0 * p_star_up;
@@ -85,7 +120,9 @@ pub fn eval_taker_snipe_directed(
         let room_buy = (cfg.max_inventory - inv_up).max(0.0);
         let buy_qty = cfg.max_qty.min(book.ask_size).min(room_buy);
         if buy_qty >= 1.0 {
-            let gross_edge_c = fair_c - book.best_ask_c;
+            let raw_gross_c = fair_c - book.best_ask_c;
+            let gross_edge_c =
+                if cfg.min_unpriced_impulse_c > 0.0 { raw_gross_c.min(unpriced_impulse_c.unwrap_or(0.0) + 0.5) } else { raw_gross_c };
             let fee_c = pmus_taker_fee_cents(book.best_ask_c / 100.0, buy_qty, now_ns);
             let net_edge_c = gross_edge_c - fee_c;
             if net_edge_c >= cfg.adverse_buffer_c {
@@ -103,7 +140,9 @@ pub fn eval_taker_snipe_directed(
         let room_sell = (cfg.max_inventory + inv_up).max(0.0);
         let sell_qty = cfg.max_qty.min(book.bid_size).min(room_sell);
         if sell_qty >= 1.0 {
-            let gross_edge_c = book.best_bid_c - fair_c;
+            let raw_gross_c = book.best_bid_c - fair_c;
+            let gross_edge_c =
+                if cfg.min_unpriced_impulse_c > 0.0 { raw_gross_c.min(unpriced_impulse_c.unwrap_or(0.0) + 0.5) } else { raw_gross_c };
             let fee_c = pmus_taker_fee_cents(book.best_bid_c / 100.0, sell_qty, now_ns);
             let net_edge_c = gross_edge_c - fee_c;
             if net_edge_c >= cfg.adverse_buffer_c {

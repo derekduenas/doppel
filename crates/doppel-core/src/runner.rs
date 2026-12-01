@@ -18,7 +18,7 @@
 //! - Reconciliation compares cash against the balance seen at the first reconcile (P1).
 
 use crate::engines::{
-    eval_maker_quote, eval_s6_arb, eval_taker_snipe_directed, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent, Side, TakerConfig,
+    eval_maker_quote, eval_s6_arb, eval_taker_snipe_impulse, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent, Side, TakerConfig,
     TakerOrderIntent,
 };
 use crate::fair_spine::{evaluate_spine, kalshi_taker_fee_usd, FairSpineConfig, SpineInput};
@@ -59,8 +59,16 @@ pub struct CoreConfig {
     /// When > 0, minimum nanoseconds between actual taker IOC entries (only armed when an opening fill executes).
     pub taker_cooldown_ns: i64,
     /// When true alongside `taker_exit_after_ns > 0`, takes profit early (`>= 400ms`) on fair convergence,
-    /// stops out on `-1.5c` spot reversal, and extends up to `4s` while `fair - bid >= 3.0c`.
+    /// stops out on `-1.5c` spot reversal, and extends up to `2 * taker_exit_after_ns` while `target - bid >= 3.0c`.
     pub enable_edge_conv_exit: bool,
+    /// Spot-impulse lookback window (ns) used to subtract already-repriced PM US book moves.
+    pub spot_lookback_ns: i64,
+    /// When true, holds decisive final-40s snipes (`tte_s <= 40s`, `fair_side_c >= 72c`) to binary settlement.
+    pub enable_endgame_hold: bool,
+    /// Maximum unexpected downside cash drift (USD) allowed before `ReconcileGuard` latches `KilledCashDrift`.
+    pub max_cash_drift_usd: f64,
+    /// When true, positive cash inflows (e.g. prior-window settlements) ratchet the cash floor upward instead of killing.
+    pub allow_positive_cash_inflow: bool,
 }
 
 impl Default for CoreConfig {
@@ -88,6 +96,10 @@ impl Default for CoreConfig {
             taker_exit_after_ns: 0,
             taker_cooldown_ns: 0,
             enable_edge_conv_exit: false,
+            spot_lookback_ns: 500_000_000,
+            enable_endgame_hold: false,
+            max_cash_drift_usd: 1.0,
+            allow_positive_cash_inflow: false,
         }
     }
 }
@@ -126,6 +138,7 @@ pub enum MarketEvent {
         ts_ns: i64,
         spine: SpineInput,
         allowed_side: Side,
+        impulse_delta_c: f64,
     },
     Fill {
         ts_ns: i64,
@@ -208,6 +221,14 @@ struct Inflight {
 }
 
 const MAX_INFLIGHT: usize = 16;
+const BOOK_HIST_CAP: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct PendingTakerCtx {
+    fair_side_c: f64,
+    unpriced_imp_c: f64,
+    tte_s: f64,
+}
 
 pub struct ExecutionCore {
     cfg: CoreConfig,
@@ -219,6 +240,9 @@ pub struct ExecutionCore {
     ratchet: AverageCostRatchet,
     pmus_book: Option<BookTop>,
     pmus_book_ns: i64,
+    book_hist: [Option<(i64, BookTop)>; BOOK_HIST_CAP],
+    book_hist_head: usize,
+    last_book_hist_ns: i64,
     needs_book_resync: bool,
     kalshi: Option<(i64, f64, f64)>,
     window_end_s: Option<i64>,
@@ -236,6 +260,9 @@ pub struct ExecutionCore {
     pub kalshi_cash_usd: f64,
     pos_opened_ns: Option<i64>,
     pos_entry_side_c: Option<f64>,
+    pos_anchor_target_c: Option<(f64, f64)>,
+    pos_hold_to_expiry: bool,
+    pending_taker_ctx: Option<PendingTakerCtx>,
     last_spot_fair_up: Option<(i64, f64)>,
     last_exit_sent_ns: i64,
     last_taker_sent_ns: i64,
@@ -244,15 +271,21 @@ pub struct ExecutionCore {
 
 impl ExecutionCore {
     pub fn new(cfg: CoreConfig, start_ns: i64) -> Self {
+        let mut reconcile = ReconcileGuard::new(start_ns);
+        reconcile.max_cash_drift_usd = cfg.max_cash_drift_usd.max(0.01);
+        reconcile.allow_positive_cash_inflow = cfg.allow_positive_cash_inflow;
         Self {
             shield: ToxicityShield::new(cfg.toxicity),
             tb: TokenBucket::new(cfg.rate_per_sec, cfg.burst, cfg.cancel_reserve, start_ns),
             seq: SeqGuard::default(),
-            reconcile: ReconcileGuard::new(start_ns),
+            reconcile,
             kalshi_reconcile: ReconcileGuard::new(start_ns),
             ratchet: AverageCostRatchet::default(),
             pmus_book: None,
             pmus_book_ns: 0,
+            book_hist: [None; BOOK_HIST_CAP],
+            book_hist_head: 0,
+            last_book_hist_ns: i64::MIN / 2,
             needs_book_resync: false,
             kalshi: None,
             window_end_s: None,
@@ -270,12 +303,33 @@ impl ExecutionCore {
             kalshi_cash_usd: 0.0,
             pos_opened_ns: None,
             pos_entry_side_c: None,
+            pos_anchor_target_c: None,
+            pos_hold_to_expiry: false,
+            pending_taker_ctx: None,
             last_spot_fair_up: None,
             last_exit_sent_ns: i64::MIN / 2,
             last_taker_sent_ns: i64::MIN / 2,
             last_taker_fill_ns: i64::MIN / 2,
             cfg,
         }
+    }
+
+    fn record_book_hist(&mut self, ts_ns: i64, book: BookTop) {
+        if ts_ns.saturating_sub(self.last_book_hist_ns) >= 30_000_000 {
+            self.book_hist[self.book_hist_head] = Some((ts_ns, book));
+            self.book_hist_head = (self.book_hist_head + 1) % BOOK_HIST_CAP;
+            self.last_book_hist_ns = ts_ns;
+        }
+    }
+
+    fn book_at_or_before(&self, target_ns: i64) -> Option<BookTop> {
+        let mut best: Option<(i64, BookTop)> = None;
+        for (t, b) in self.book_hist.iter().flatten() {
+            if *t <= target_ns && target_ns.saturating_sub(*t) <= self.cfg.max_book_age_ns && best.is_none_or(|(bt, _)| *t > bt) {
+                best = Some((*t, *b));
+            }
+        }
+        best.map(|(_, b)| b)
     }
 
     pub fn config(&self) -> &CoreConfig {
@@ -417,6 +471,9 @@ impl ExecutionCore {
             MarketEvent::WindowReset { end_s } => {
                 self.ratchet.reset();
                 self.pmus_book = None;
+                self.book_hist = [None; BOOK_HIST_CAP];
+                self.book_hist_head = 0;
+                self.last_book_hist_ns = i64::MIN / 2;
                 self.kalshi = None;
                 self.window_end_s = Some(end_s);
                 self.working = None;
@@ -428,6 +485,9 @@ impl ExecutionCore {
                 self.resting_cancel_pending = false;
                 self.pos_opened_ns = None;
                 self.pos_entry_side_c = None;
+                self.pos_anchor_target_c = None;
+                self.pos_hold_to_expiry = false;
+                self.pending_taker_ctx = None;
                 self.last_spot_fair_up = None;
                 self.last_exit_sent_ns = i64::MIN / 2;
                 self.last_taker_sent_ns = i64::MIN / 2;
@@ -437,6 +497,9 @@ impl ExecutionCore {
             MarketEvent::PmusFeedReset { ts_ns } => {
                 self.seq.reset();
                 self.pmus_book = None;
+                self.book_hist = [None; BOOK_HIST_CAP];
+                self.book_hist_head = 0;
+                self.last_book_hist_ns = i64::MIN / 2;
                 self.needs_book_resync = true;
                 if self.has_resting() {
                     return self.cancel_all(ts_ns, "pmus_feed_reconnect");
@@ -450,6 +513,10 @@ impl ExecutionCore {
                     // everything resting was priced off a book we may have missed updates of.
                     self.pmus_book = Some(book);
                     self.pmus_book_ns = ts_ns;
+                    self.book_hist = [None; BOOK_HIST_CAP];
+                    self.book_hist_head = 0;
+                    self.last_book_hist_ns = i64::MIN / 2;
+                    self.record_book_hist(ts_ns, book);
                     self.needs_book_resync = false;
                     if self.has_resting() || !self.resting_cancel_pending {
                         return self.cancel_all(ts_ns, "pmus_ws_sequence_break");
@@ -459,6 +526,7 @@ impl ExecutionCore {
                 SeqAction::Ok => {
                     self.pmus_book = Some(book);
                     self.pmus_book_ns = ts_ns;
+                    self.record_book_hist(ts_ns, book);
                     self.needs_book_resync = false;
                     if self.cfg.enable_edge_conv_exit && self.internal_pos.abs() >= 1.0 {
                         return self.on_timer(ts_ns);
@@ -484,13 +552,13 @@ impl ExecutionCore {
                 if spine.brti_fair_up.is_finite() {
                     self.last_spot_fair_up = Some((ts_ns, spine.brti_fair_up));
                 }
-                self.on_fair(ts_ns, spine, None)
+                self.on_fair(ts_ns, spine, None, None)
             }
-            MarketEvent::DirectedFairTick { ts_ns, spine, allowed_side } => {
+            MarketEvent::DirectedFairTick { ts_ns, spine, allowed_side, impulse_delta_c } => {
                 if spine.brti_fair_up.is_finite() {
                     self.last_spot_fair_up = Some((ts_ns, spine.brti_fair_up));
                 }
-                self.on_fair(ts_ns, spine, Some(allowed_side))
+                self.on_fair(ts_ns, spine, Some(allowed_side), Some(impulse_delta_c))
             }
             MarketEvent::TimerTick { ts_ns } => self.on_timer(ts_ns),
             MarketEvent::SpotFairUpdate { ts_ns, fair_up } => {
@@ -522,7 +590,21 @@ impl ExecutionCore {
         if self.needs_book_resync || ts_ns - self.pmus_book_ns > self.cfg.max_book_age_ns {
             return CoreAction::None;
         }
-        if self.cfg.enable_edge_conv_exit {
+        if self.pos_hold_to_expiry {
+            if age_ns < 400_000_000 {
+                return CoreAction::None;
+            }
+            let crash_stop = match (self.last_spot_fair_up.filter(|(t, _)| ts_ns.saturating_sub(*t) <= 2 * NS), self.pos_anchor_target_c) {
+                (Some((_, fair_up)), Some((_, entry_fair_c))) => {
+                    let fair_side_c = if self.internal_pos > 0.0 { 100.0 * fair_up } else { 100.0 * (1.0 - fair_up) };
+                    fair_side_c < entry_fair_c - 6.0
+                }
+                _ => false,
+            };
+            if !crash_stop {
+                return CoreAction::None;
+            }
+        } else if self.cfg.enable_edge_conv_exit {
             if age_ns < 400_000_000 {
                 return CoreAction::None;
             }
@@ -531,10 +613,14 @@ impl ExecutionCore {
             let should_exit = match self.last_spot_fair_up.filter(|(t, _)| ts_ns.saturating_sub(*t) <= 2 * NS) {
                 Some((_, fair_up)) => {
                     let fair_side_c = if self.internal_pos > 0.0 { 100.0 * fair_up } else { 100.0 * (1.0 - fair_up) };
-                    let entry_c = self.pos_entry_side_c.unwrap_or(fair_side_c);
-                    let take_profit = side_bid_c >= fair_side_c - 0.5;
-                    let stop_reversal = fair_side_c < entry_c - 1.5;
-                    let time_up = age_ns >= self.cfg.taker_exit_after_ns && ((fair_side_c - side_bid_c) < 3.0 || age_ns >= max_hold_ns);
+                    let target_side_c = match self.pos_anchor_target_c {
+                        Some((target_base_c, entry_fair_c)) => target_base_c + (fair_side_c - entry_fair_c),
+                        None => fair_side_c,
+                    };
+                    let entry_c = self.pos_entry_side_c.unwrap_or(target_side_c);
+                    let take_profit = side_bid_c >= target_side_c - 0.5;
+                    let stop_reversal = target_side_c < entry_c - 1.5;
+                    let time_up = age_ns >= self.cfg.taker_exit_after_ns && ((target_side_c - side_bid_c) < 3.0 || age_ns >= max_hold_ns);
                     take_profit || stop_reversal || time_up
                 }
                 None => age_ns >= self.cfg.taker_exit_after_ns,
@@ -580,9 +666,32 @@ impl ExecutionCore {
         if self.internal_pos.abs() < 1e-6 {
             self.pos_opened_ns = None;
             self.pos_entry_side_c = None;
+            self.pos_anchor_target_c = None;
+            self.pos_hold_to_expiry = false;
+            self.pending_taker_ctx = None;
         } else if prev_pos.abs() < 1e-6 || prev_pos.signum() != self.internal_pos.signum() {
+            let entry_side_c = if self.internal_pos > 0.0 { price_up_c } else { 100.0 - price_up_c };
             self.pos_opened_ns = Some(ts_ns);
-            self.pos_entry_side_c = Some(if self.internal_pos > 0.0 { price_up_c } else { 100.0 - price_up_c });
+            self.pos_entry_side_c = Some(entry_side_c);
+            if let Some(ctx) = self.pending_taker_ctx.take() {
+                if self.cfg.taker.min_unpriced_impulse_c > 0.0 {
+                    let target_base_c = (entry_side_c + ctx.unpriced_imp_c.max(2.0)).clamp(1.0, 99.0);
+                    self.pos_anchor_target_c = Some((target_base_c, ctx.fair_side_c));
+                } else {
+                    self.pos_anchor_target_c = None;
+                }
+                if self.cfg.enable_endgame_hold && ctx.tte_s <= 40.0 && ctx.fair_side_c >= 72.0 {
+                    self.pos_hold_to_expiry = true;
+                    if self.pos_anchor_target_c.is_none() {
+                        self.pos_anchor_target_c = Some((ctx.fair_side_c, ctx.fair_side_c));
+                    }
+                } else {
+                    self.pos_hold_to_expiry = false;
+                }
+            } else {
+                self.pos_anchor_target_c = None;
+                self.pos_hold_to_expiry = false;
+            }
             self.last_taker_fill_ns = ts_ns;
         }
         self.internal_cash_usd -= signed * price_up_c / 100.0 + fee;
@@ -660,7 +769,7 @@ impl ExecutionCore {
         }
     }
 
-    fn on_fair(&mut self, ts_ns: i64, spine: SpineInput, allowed_side: Option<Side>) -> CoreAction {
+    fn on_fair(&mut self, ts_ns: i64, spine: SpineInput, allowed_side: Option<Side>, impulse_delta_c: Option<f64>) -> CoreAction {
         let hb = self.check_reconcile_heartbeat(ts_ns);
         if hb != CoreAction::None {
             return hb;
@@ -725,8 +834,25 @@ impl ExecutionCore {
                 || (ts_ns.saturating_sub(self.last_taker_fill_ns) >= self.cfg.taker_cooldown_ns
                     && ts_ns.saturating_sub(self.last_taker_sent_ns) >= miss_retry_ns))
         {
-            if let Some(intent) = eval_taker_snipe_directed(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns, allowed_side) {
+            let unpriced_imp_c = impulse_delta_c.map(|imp_c| {
+                let pre_book = self.book_at_or_before(ts_ns.saturating_sub(self.cfg.spot_lookback_ns.max(0)));
+                let repriced_c = match (allowed_side, pre_book) {
+                    (Some(Side::BuyUp), Some(pb)) => (book.best_ask_c - pb.best_ask_c).max(0.0),
+                    (Some(Side::SellUp), Some(pb)) => ((100.0 - book.best_bid_c) - (100.0 - pb.best_bid_c)).max(0.0),
+                    _ => 0.0,
+                };
+                (imp_c - repriced_c).max(0.0)
+            });
+            if let Some(intent) =
+                eval_taker_snipe_impulse(&self.cfg.taker, out.p_star_up, &book, worst_pos, ts_ns, allowed_side, unpriced_imp_c)
+            {
                 if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(intent)) {
+                    let fair_side_c = if intent.side == Side::BuyUp { 100.0 * out.p_star_up } else { 100.0 * (1.0 - out.p_star_up) };
+                    self.pending_taker_ctx = Some(PendingTakerCtx {
+                        fair_side_c,
+                        unpriced_imp_c: unpriced_imp_c.unwrap_or(intent.net_edge_c),
+                        tte_s: spine.tte_s,
+                    });
                     self.last_taker_sent_ns = ts_ns;
                     self.track_ioc(ts_ns, intent.side, intent.qty);
                     return a;
@@ -1108,7 +1234,12 @@ mod tests {
         // Book is 48/50, fair is 0.40 (below bid), so an undirected tick would SellUp @ 48c.
         // With allowed_side = BuyUp (because Coinbase spiked UP), SellUp MUST be vetoed.
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
-        let act = core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 2, spine: spine(0.40, 150.0, 0.0), allowed_side: Side::BuyUp });
+        let act = core.on_event(MarketEvent::DirectedFairTick {
+            ts_ns: T0 + 2,
+            spine: spine(0.40, 150.0, 0.0),
+            allowed_side: Side::BuyUp,
+            impulse_delta_c: 5.0,
+        });
         assert_eq!(act, CoreAction::None);
     }
 
@@ -1158,21 +1289,36 @@ mod tests {
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
         // Rejected tick (insufficient edge: fair 0.51 vs 50c ask) must NOT arm the 60s trade cooldown.
         assert_eq!(
-            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 2, spine: spine(0.51, 150.0, 0.0), allowed_side: Side::BuyUp }),
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 2,
+                spine: spine(0.51, 150.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 1.0,
+            }),
             CoreAction::None
         );
         // 5s later (with fresh book & reconcile heartbeat), real breakout (fair 0.58 vs 50c ask) MUST still fire!
         core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 4 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 5 * NS - 1, seq: 2, book: book(48.0, 50.0) });
         assert!(matches!(
-            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 5 * NS, spine: spine(0.58, 145.0, 0.0), allowed_side: Side::BuyUp }),
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 5 * NS,
+                spine: spine(0.58, 145.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 8.0,
+            }),
             CoreAction::PlaceTaker(_)
         ));
         // 4s later (inside 10s miss retry debounce), another breakout is suppressed.
         core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 8 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 9 * NS - 1, seq: 3, book: book(48.0, 50.0) });
         assert_eq!(
-            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 9 * NS, spine: spine(0.62, 141.0, 0.0), allowed_side: Side::BuyUp }),
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 9 * NS,
+                spine: spine(0.62, 141.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 8.0,
+            }),
             CoreAction::None
         );
         // 11s after an UNFILLED IOC miss (still inside 60s full cooldown), bot MUST re-arm and fire again!
@@ -1180,7 +1326,12 @@ mod tests {
         core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 15 * NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 100.0 });
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 16 * NS - 1, seq: 4, book: book(48.0, 50.0) });
         assert!(matches!(
-            core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 16 * NS, spine: spine(0.62, 134.0, 0.0), allowed_side: Side::BuyUp }),
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 16 * NS,
+                spine: spine(0.62, 134.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 8.0,
+            }),
             CoreAction::PlaceTaker(_)
         ));
         // Once an opening FILL arrives, the full 60s cooldown arms (suppressed even 15s later after flat!).
@@ -1213,7 +1364,8 @@ mod tests {
             core.on_event(MarketEvent::DirectedFairTick {
                 ts_ns: T0 + 32 * NS + 1,
                 spine: spine(0.64, 118.0, 0.0),
-                allowed_side: Side::BuyUp
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 8.0,
             }),
             CoreAction::None
         );
@@ -1226,7 +1378,12 @@ mod tests {
 
         // 1) Early take-profit (>= 400ms) when PM US bid catches up to fair_up - 0.5c:
         core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 1, seq: 1, book: book(48.0, 50.0) });
-        let _ = core.on_event(MarketEvent::DirectedFairTick { ts_ns: T0 + 2, spine: spine(0.56, 180.0, 0.0), allowed_side: Side::BuyUp });
+        let _ = core.on_event(MarketEvent::DirectedFairTick {
+            ts_ns: T0 + 2,
+            spine: spine(0.56, 180.0, 0.0),
+            allowed_side: Side::BuyUp,
+            impulse_delta_c: 6.0,
+        });
         core.on_event(MarketEvent::Fill {
             ts_ns: T0 + 10,
             venue: Venue::Pmus,
@@ -1297,6 +1454,142 @@ mod tests {
         assert!(matches!(
             core.on_event(MarketEvent::SpotFairUpdate { ts_ns: t2 + 700_000_000, fair_up: 0.50 }),
             CoreAction::FlattenPmus(t) if t.side == Side::BuyUp && (t.limit_c - 51.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn unpriced_impulse_vetoes_phantom_wing_edge_repriced_books_and_anchors_exit() {
+        let mut cfg = CoreConfig {
+            enable_taker: true,
+            taker_exit_after_ns: 2 * NS,
+            enable_edge_conv_exit: true,
+            spot_lookback_ns: 500_000_000,
+            ..CoreConfig::default()
+        };
+        cfg.taker.adverse_buffer_c = 3.0;
+        cfg.taker.min_entry_c = 25.0;
+        cfg.taker.max_entry_c = 75.0;
+        cfg.taker.max_spread_c = 3.0;
+        cfg.taker.min_unpriced_impulse_c = 2.5;
+        let mut core = ExecutionCore::new(cfg, T0);
+
+        // Case A (0040z live bug): YES is 70/72 (NO ask = 30c), static fair_up = 0.56 (NO fair = 44c, +14c phantom edge!),
+        // but actual 500ms impulse only shifted fair by 1.2c -> MUST BE VETOED!
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 10_000_000, seq: 1, book: book(70.0, 72.0) });
+        assert_eq!(
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 500_000_000,
+                spine: spine(0.56, 170.0, 0.0),
+                allowed_side: Side::SellUp,
+                impulse_delta_c: 1.2,
+            }),
+            CoreAction::None
+        );
+
+        // Case B (wide spread > 3.0c): book 46/51 (5c spread) -> VETOED even on 6c impulse!
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 600_000_000, seq: 2, book: book(46.0, 51.0) });
+        assert_eq!(
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 650_000_000,
+                spine: spine(0.60, 169.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 6.0,
+            }),
+            CoreAction::None
+        );
+
+        // Case C (already repriced book): 500ms ago ask was 50c; now ask is 54c (+4c already repriced!), impulse was 5.0c
+        // -> unpriced_imp_c = 1.0c < 2.5c -> VETOED!
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + NS, seq: 3, book: book(48.0, 50.0) });
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + NS + 500_000_000, seq: 4, book: book(52.0, 54.0) });
+        assert_eq!(
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + NS + 510_000_000,
+                spine: spine(0.60, 165.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 5.0,
+            }),
+            CoreAction::None
+        );
+
+        // Case D (genuine stale book): 500ms ago ask was 54c and is STILL 54c while impulse_delta_c = 4.0c (static fair = 65c):
+        // -> fires BuyUp AND anchors exit target at 54 + 4.0 = 58.0c (NOT 65.0c!), so bid=57.6c at +600ms takes profit immediately!
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 2 * NS + 100_000_000, seq: 5, book: book(52.0, 54.0) });
+        assert!(matches!(
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 2 * NS + 110_000_000,
+                spine: spine(0.65, 160.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 4.0,
+            }),
+            CoreAction::PlaceTaker(t) if t.side == Side::BuyUp
+        ));
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 2 * NS + 120_000_000,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 54.0,
+            qty: 15.0,
+            fee_usd: 0.08,
+        });
+        assert!(matches!(
+            core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 2 * NS + 700_000_000, seq: 6, book: book(57.6, 59.6) }),
+            CoreAction::FlattenPmus(t) if t.side == Side::SellUp
+        ));
+    }
+
+    #[test]
+    fn endgame_hold_and_positive_settlement_inflow_ratchet_work_cleanly() {
+        let mut cfg = CoreConfig {
+            enable_taker: true,
+            taker_exit_after_ns: 2 * NS,
+            enable_edge_conv_exit: true,
+            enable_endgame_hold: true,
+            max_cash_drift_usd: 1.0,
+            allow_positive_cash_inflow: true,
+            ..CoreConfig::default()
+        };
+        cfg.taker.adverse_buffer_c = 3.0;
+        cfg.taker.min_unpriced_impulse_c = 3.0;
+        let mut core = ExecutionCore::new(cfg, T0);
+
+        // Initial cash $68.00; prior window settles +$12.00 -> cash jumps to $80.00 (ratchets floor up, no false kill!).
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 1, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 68.0 }),
+            CoreAction::None
+        );
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + NS, venue: Venue::Pmus, venue_pos: 0.0, venue_cash_usd: 80.0 }),
+            CoreAction::None
+        );
+
+        // Final-40s decisive snipe (tte=30s, fair_up=0.78 >= 0.72, unpriced_imp=6c) holds past +2s and +4.5s for $1 settlement!
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 2 * NS, seq: 1, book: book(68.0, 70.0) });
+        assert!(matches!(
+            core.on_event(MarketEvent::DirectedFairTick {
+                ts_ns: T0 + 2 * NS + 500_000_000,
+                spine: spine(0.78, 30.0, 0.0),
+                allowed_side: Side::BuyUp,
+                impulse_delta_c: 6.0,
+            }),
+            CoreAction::PlaceTaker(_)
+        ));
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 2 * NS + 520_000_000,
+            venue: Venue::Pmus,
+            side: Side::BuyUp,
+            price_up_c: 70.0,
+            qty: 12.0,
+            fee_usd: 0.11,
+        });
+        core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 7 * NS, seq: 2, book: book(78.0, 80.0) });
+        core.on_event(MarketEvent::SpotFairUpdate { ts_ns: T0 + 7 * NS, fair_up: 0.79 });
+        assert_eq!(core.on_event(MarketEvent::TimerTick { ts_ns: T0 + 7 * NS }), CoreAction::None);
+
+        // And because the high-water floor ratcheted up to $79.00, an unexpected -$3.00 drop below expected cash STILL kills!
+        assert!(matches!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 8 * NS, venue: Venue::Pmus, venue_pos: 12.0, venue_cash_usd: 67.0 }),
+            CoreAction::EmergencyKill { latch: RiskLatch::KilledCashDrift }
         ));
     }
 }

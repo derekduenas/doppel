@@ -170,6 +170,12 @@ async fn main() -> ExitCode {
     if args.iter().any(|a| a == "--enable-edge-conv-exit") {
         cfg.core.enable_edge_conv_exit = true;
     }
+    if args.iter().any(|a| a == "--enable-endgame-hold") {
+        cfg.core.enable_endgame_hold = true;
+    }
+    if args.iter().any(|a| a == "--allow-positive-cash-inflow") {
+        cfg.core.allow_positive_cash_inflow = true;
+    }
     match flag_i64(&args, "--taker-exit-after-ms") {
         Ok(Some(ms)) => cfg.core.taker_exit_after_ns = ms * 1_000_000,
         Ok(None) => {}
@@ -205,6 +211,9 @@ async fn main() -> ExitCode {
         ("--taker-min-entry-c", &mut cfg.core.taker.min_entry_c),
         ("--taker-max-entry-c", &mut cfg.core.taker.max_entry_c),
         ("--taker-slippage-c", &mut cfg.core.taker.slippage_c),
+        ("--taker-max-spread-c", &mut cfg.core.taker.max_spread_c),
+        ("--taker-min-unpriced-impulse-c", &mut cfg.core.taker.min_unpriced_impulse_c),
+        ("--max-cash-drift-usd", &mut cfg.core.max_cash_drift_usd),
     ] {
         match flag_f64(&args, name) {
             Ok(Some(v)) => *dst = v,
@@ -224,6 +233,7 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            cfg.core.spot_lookback_ns = lb_ms * 1_000_000;
             let thresh_usd = match flag_f64(&args, "--spot-thresh-usd") {
                 Ok(v) => v.unwrap_or(25.0),
                 Err(e) => {
@@ -284,6 +294,7 @@ async fn main() -> ExitCode {
                 min_thresh_bps,
                 sigma_mult,
                 emit_fair_updates: cfg.core.enable_edge_conv_exit,
+                require_trend_align: args.iter().any(|a| a == "--spot-trend-align"),
             })
         }
         (Ok(None), Ok(None)) => None,

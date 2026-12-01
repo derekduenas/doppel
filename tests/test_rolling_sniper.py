@@ -67,9 +67,36 @@ def test_slug_and_boundary_extraction():
         sigma_bps=sig,
     )
     assert "--enable-edge-conv-exit" in cmd
+    assert "--enable-endgame-hold" in cmd
+    assert "--allow-positive-cash-inflow" in cmd
     assert cmd[cmd.index("--spot-min-thresh-bps") + 1] == "2.4"
     assert cmd[cmd.index("--spot-sigma-mult") + 1] == "1.15"
+    assert cmd[cmd.index("--spot-cooldown-ms") + 1] == "20"
+    assert cmd[cmd.index("--taker-min-unpriced-impulse-c") + 1] == "2.5"
+    assert cmd[cmd.index("--taker-max-spread-c") + 1] == "4"
     assert cmd[cmd.index("--sigma-bps") + 1] == f"{sig:g}"
+
+    cmd15 = mod.build_exec_command(
+        binary=Path("/opt/doppel-bin/doppel-core-exec"),
+        mode="shadow",
+        slug="cpc-btc-updown-15m-2026-11-30-1800z",
+        preset=mod.PRESETS["btc-15m"],
+        open_usd=95_000.0,
+        end_s=1796062500,
+        qty=12.0,
+        max_run_ms=895_000,
+        kill_file=Path("/tmp/KILL"),
+        journal_path=Path("/tmp/j15.jsonl"),
+        arming_receipt=None,
+        pmus_signer_sock=None,
+        pmus_market_signer_sock=None,
+        sigma_bps=sig,
+        max_cash_drift_usd=12.0,
+    )
+    assert "--spot-trend-align" in cmd15
+    assert cmd15[cmd15.index("--spot-lb-ms") + 1] == "800"
+    assert cmd15[cmd15.index("--taker-min-unpriced-impulse-c") + 1] == "3"
+    assert cmd15[cmd15.index("--max-cash-drift-usd") + 1] == "12"
 
 
 def test_live_journal_pnl_and_telemetry_summary(tmp_path: Path):
@@ -187,10 +214,15 @@ def test_supervisor_rolls_shadow_window_and_enforces_daily_stop(tmp_path: Path):
     assert row["sigma_bps"] == 1.85
     assert row["orders"] == 1
 
-    # Now seed a breached daily ledger and confirm supervisor writes KILL and exits 10 before launching!
+    # Seed sibling stream losses so portfolio-wide UTC-day P&L (-25 + -40 = -65 <= -60) halts btc-5m too!
     utc_day = "20261130"
     (state_dir / "btc-5m" / f"ledger-{utc_day}.json").write_text(
-        json.dumps({"utc_day": utc_day, "windows": 3, "realized_pnl_usd": -62.50}),
+        json.dumps({"utc_day": utc_day, "windows": 3, "realized_pnl_usd": -25.00}),
+        encoding="utf-8",
+    )
+    (state_dir / "btc-15m").mkdir(parents=True, exist_ok=True)
+    (state_dir / "btc-15m" / f"ledger-{utc_day}.json").write_text(
+        json.dumps({"utc_day": utc_day, "windows": 2, "realized_pnl_usd": -40.00}),
         encoding="utf-8",
     )
     now_box[0] = 1796061902.0
