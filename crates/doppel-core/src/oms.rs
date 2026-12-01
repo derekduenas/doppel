@@ -174,6 +174,11 @@ impl ReconcileGuard {
     }
 
     #[inline]
+    pub fn has_baseline(&self) -> bool {
+        self.cash_offset_usd.is_some()
+    }
+
+    #[inline]
     pub fn check_heartbeat(&mut self, now_ns: i64) -> RiskLatch {
         if self.latch != RiskLatch::Armed {
             return self.latch;

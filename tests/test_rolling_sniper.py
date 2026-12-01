@@ -40,7 +40,21 @@ def test_slug_and_boundary_extraction():
     assert mod.extract_boundary_price(payload, 1796061599) == 95102.25
     assert mod.extract_boundary_price(payload, 1796061600) is None
 
-    # Trailing 1m candles: steady ~15.5 bps/min == ~2.0 bps/sqrt(s), ignoring the forming bar at t=1796061600.
+    # Trailing 1s PM US reference series (`ASSET_PRICE_BUCKET_1S`): +/- 2.5 bps/s -> ~2.5 bps/sqrt(s).
+    s1_candles = []
+    px1 = 95_000.0
+    for k in range(60):
+        ts = 1796061600 - (59 - k)
+        px1 = px1 * (1.00025 if k % 2 == 0 else 1.0 / 1.00025)
+        s1_candles.append({"timestamp": ts, "close": f"{px1:.4f}", "tickCount": 1})
+    sig_1s = mod.extract_realized_sigma_bps({"series": [{"candles": s1_candles}]}, fallback_bps=2.5, before_ts_s=1796061600)
+    assert 2.45 <= sig_1s <= 2.55
+
+    # Ultra-calm 1s series clamps cleanly to 0.72 * fallback = 1.80 bps (never dropping to the old 1.20 bps floor bug).
+    calm_candles = [{"timestamp": 1796061500 + k, "close": "95000.00", "tickCount": 1} for k in range(40)]
+    assert mod.extract_realized_sigma_bps({"series": [{"candles": calm_candles}]}, fallback_bps=2.5) == 1.8
+
+    # Trailing 1m candles fallback: steady ~15.5 bps/min == ~2.0 bps/sqrt(s), ignoring the forming bar at t=1796061600.
     candles = []
     px = 95_000.0
     for k in range(11):
@@ -67,9 +81,20 @@ def test_slug_and_boundary_extraction():
         sigma_bps=sig,
         shock_lock_dir=Path("/var/lib/doppel/sniper"),
     )
-    assert "--enable-edge-conv-exit" in cmd
+    assert "--enable-edge-conv-exit" not in cmd
+    assert "--taker-exit-after-ms" not in cmd
+    assert "--enable-binance-lead" in cmd
+    assert "--enable-theta-sweep" in cmd
+    assert "--spot-trend-align" in cmd
     assert "--enable-endgame-hold" in cmd
     assert "--allow-positive-cash-inflow" in cmd
+    assert cmd[cmd.index("--reconcile-timeout-ms") + 1] == "12000"
+    assert cmd[cmd.index("--taker-min-entry-c") + 1] == "52"
+    assert cmd[cmd.index("--taker-max-entry-c") + 1] == "94"
+    assert cmd[cmd.index("--theta-max-tte-s") + 1] == "65"
+    assert cmd[cmd.index("--theta-min-entry-c") + 1] == "65"
+    assert cmd[cmd.index("--theta-max-entry-c") + 1] == "95"
+    assert cmd[cmd.index("--theta-min-edge-c") + 1] == "4"
     assert cmd[cmd.index("--spot-min-thresh-bps") + 1] == "2.4"
     assert cmd[cmd.index("--spot-sigma-mult") + 1] == "1.15"
     assert cmd[cmd.index("--spot-cooldown-ms") + 1] == "20"
@@ -99,6 +124,10 @@ def test_slug_and_boundary_extraction():
         shock_lock_dir=Path("/var/lib/doppel/sniper"),
     )
     assert "--spot-trend-align" in cmd15
+    assert "--enable-binance-lead" in cmd15
+    assert "--enable-theta-sweep" in cmd15
+    assert "--taker-exit-after-ms" not in cmd15
+    assert cmd15[cmd15.index("--theta-max-tte-s") + 1] == "120"
     assert cmd15[cmd15.index("--spot-lb-ms") + 1] == "800"
     assert cmd15[cmd15.index("--taker-min-unpriced-impulse-c") + 1] == "3"
     assert cmd15[cmd15.index("--max-cash-drift-usd") + 1] == "12"

@@ -168,6 +168,9 @@ async fn main() -> ExitCode {
     if args.iter().any(|a| a == "--enable-taker") {
         cfg.core.enable_taker = true;
     }
+    if args.iter().any(|a| a == "--enable-theta-sweep") {
+        cfg.core.enable_theta_sweep = true;
+    }
     if args.iter().any(|a| a == "--enable-edge-conv-exit") {
         cfg.core.enable_edge_conv_exit = true;
     }
@@ -176,6 +179,14 @@ async fn main() -> ExitCode {
     }
     if args.iter().any(|a| a == "--allow-positive-cash-inflow") {
         cfg.core.allow_positive_cash_inflow = true;
+    }
+    match flag_i64(&args, "--reconcile-timeout-ms") {
+        Ok(Some(ms)) => cfg.core.reconcile_timeout_ns = ms * 1_000_000,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
     }
     match flag_i64(&args, "--taker-exit-after-ms") {
         Ok(Some(ms)) => cfg.core.taker_exit_after_ns = ms * 1_000_000,
@@ -222,6 +233,10 @@ async fn main() -> ExitCode {
         ("--taker-slippage-c", &mut cfg.core.taker.slippage_c),
         ("--taker-max-spread-c", &mut cfg.core.taker.max_spread_c),
         ("--taker-min-unpriced-impulse-c", &mut cfg.core.taker.min_unpriced_impulse_c),
+        ("--theta-min-entry-c", &mut cfg.core.theta_sweep.min_entry_c),
+        ("--theta-max-entry-c", &mut cfg.core.theta_sweep.max_entry_c),
+        ("--theta-min-edge-c", &mut cfg.core.theta_sweep.min_net_edge_post31_c),
+        ("--theta-max-spread-c", &mut cfg.core.theta_sweep.max_spread_c),
         ("--max-cash-drift-usd", &mut cfg.core.max_cash_drift_usd),
     ] {
         match flag_f64(&args, name) {
@@ -292,6 +307,20 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let theta_max_tte_s = match flag_f64(&args, "--theta-max-tte-s") {
+                Ok(v) => v.unwrap_or(0.0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let theta_min_dist_bps = match flag_f64(&args, "--theta-min-dist-bps") {
+                Ok(v) => v.unwrap_or(3.0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             if flag(&args, "--taker-min-entry-c").is_none() {
                 cfg.core.taker.min_entry_c = 20.0;
             }
@@ -312,6 +341,9 @@ async fn main() -> ExitCode {
                 emit_fair_updates: cfg.core.enable_edge_conv_exit,
                 require_trend_align: args.iter().any(|a| a == "--spot-trend-align"),
                 impulse_delay_ns: impulse_delay_ms * 1_000_000,
+                enable_binance_lead: args.iter().any(|a| a == "--enable-binance-lead"),
+                theta_max_tte_s,
+                theta_min_dist_bps,
             })
         }
         (Ok(None), Ok(None)) => None,

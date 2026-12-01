@@ -41,9 +41,39 @@ pub struct SpotImpulseConfig {
     pub emit_fair_updates: bool,
     /// When true, vetoes impulses that oppose the trailing 2.5s spot trend (`ret_2500ms * sign(dpx) < 0.5 * |ret|`).
     pub require_trend_align: bool,
-    /// Optional delay (ns) before forwarding a `DirectedFairTick` on live Coinbase WS so higher-gamma
+    /// Optional delay (ns) before forwarding a `DirectedFairTick` on live WS so higher-gamma
     /// `5m` streams claim any shared cross-stream shock lock before `15m` streams.
     pub impulse_delay_ns: i64,
+    /// When true, fuses Binance Vision `@bookTicker` (`USDT` basis-aligned to Coinbase `USD`) for
+    /// earlier global breakout detection AND vetoes single-venue Coinbase wicks unconfirmed on Binance.
+    pub enable_binance_lead: bool,
+    /// When > 0, emits `MarketEvent::ThetaLeaderTick` every `250ms` inside `[6s, theta_max_tte_s]`
+    /// whenever spot sits `>= theta_min_dist_bps` beyond `window_open_usd` without reversing.
+    pub theta_max_tte_s: f64,
+    pub theta_min_dist_bps: f64,
+}
+
+impl Default for SpotImpulseConfig {
+    fn default() -> Self {
+        Self {
+            product_id: "BTC-USD".into(),
+            lookback_ns: 500_000_000,
+            thresh_usd: 25.0,
+            cooldown_ns: 20_000_000,
+            window_open_usd: 60_000.0,
+            window_end_s: 0,
+            sigma_per_sqrt_s: 0.00025,
+            max_tte_s: 290.0,
+            min_thresh_bps: 0.0,
+            sigma_mult: 0.0,
+            emit_fair_updates: false,
+            require_trend_align: false,
+            impulse_delay_ns: 0,
+            enable_binance_lead: false,
+            theta_max_tte_s: 0.0,
+            theta_min_dist_bps: 3.0,
+        }
+    }
 }
 
 /// Instantaneous normal-CDF Up probability from live spot vs window opening price.
@@ -61,15 +91,24 @@ pub fn instant_fair_up(spot_px: f64, open_px: f64, sigma_per_sqrt_s: f64, tte_s:
     p.clamp(0.001, 0.999)
 }
 
-/// Rolling millisecond spot-impulse tracker that emits [`MarketEvent::DirectedFairTick`] on breakout
-/// and optional [`MarketEvent::SpotFairUpdate`] ticks for adaptive edge-convergence exits.
+/// Rolling millisecond spot-impulse tracker that fuses Coinbase `USD` matches with optional
+/// Binance Vision `@bookTicker` (`USDT` basis-aligned to `USD`), emitting [`MarketEvent::DirectedFairTick`]
+/// on confirmed breakouts and optional [`MarketEvent::ThetaLeaderTick`] in the final minute.
 #[derive(Clone, Debug)]
 pub struct SpotImpulseTracker {
     cfg: SpotImpulseConfig,
     ticks: VecDeque<(i64, f64)>,
     ticks_2500: VecDeque<(i64, f64)>,
+    bin_ticks: VecDeque<(i64, f64)>,
+    bin_ticks_2500: VecDeque<(i64, f64)>,
+    last_cb_usd: Option<(i64, f64)>,
+    last_bin_usdt: Option<(i64, f64)>,
+    usdt_usd_basis_ema: Option<f64>,
+    last_basis_ts_ns: i64,
+    last_bin_push_ns: i64,
     last_trigger_ns: i64,
     last_fair_emit_ns: i64,
+    last_theta_emit_ns: i64,
     prev_closed_sec: Option<(i64, f64)>,
     cur_sec: Option<(i64, f64)>,
     live_var_sum: f64,
@@ -82,8 +121,16 @@ impl SpotImpulseTracker {
             cfg,
             ticks: VecDeque::with_capacity(256),
             ticks_2500: VecDeque::with_capacity(512),
+            bin_ticks: VecDeque::with_capacity(256),
+            bin_ticks_2500: VecDeque::with_capacity(512),
+            last_cb_usd: None,
+            last_bin_usdt: None,
+            usdt_usd_basis_ema: None,
+            last_basis_ts_ns: i64::MIN / 2,
+            last_bin_push_ns: i64::MIN / 2,
             last_trigger_ns: i64::MIN / 2,
             last_fair_emit_ns: i64::MIN / 2,
+            last_theta_emit_ns: i64::MIN / 2,
             prev_closed_sec: None,
             cur_sec: None,
             live_var_sum: 0.0,
@@ -105,7 +152,7 @@ impl SpotImpulseTracker {
         let blended_var = (60.0 * prior_var + self.live_var_sum) / (60.0 + f64::from(self.live_var_n));
         let sig = libm::sqrt(blended_var.max(1e-12));
         let (min_sig, max_sig) =
-            if self.cfg.product_id == "BTC-USD" { (0.00012, 0.00060) } else { ((0.48 * base).max(0.00010), (2.4 * base).max(0.00060)) };
+            if self.cfg.product_id == "BTC-USD" { (0.00015, 0.00060) } else { ((0.55 * base).max(0.00015), (2.4 * base).max(0.00060)) };
         sig.clamp(min_sig, max_sig)
     }
 
@@ -130,7 +177,54 @@ impl SpotImpulseTracker {
         }
     }
 
-    fn maybe_passive_fair(&mut self, ts_ns: i64, price: f64, sigma: f64, tte_s: f64) -> Option<MarketEvent> {
+    fn refresh_basis_ema(&mut self, ts_ns: i64) {
+        let (Some((t_cb, p_cb)), Some((t_bn, p_bn))) = (self.last_cb_usd, self.last_bin_usdt) else {
+            return;
+        };
+        if ts_ns.saturating_sub(t_cb) > 3 * NS || ts_ns.saturating_sub(t_bn) > 3 * NS || (t_cb - t_bn).abs() > 2 * NS {
+            return;
+        }
+        let raw_basis = p_bn - p_cb;
+        if raw_basis.abs() > 0.02 * p_cb {
+            return;
+        }
+        match self.usdt_usd_basis_ema {
+            None => {
+                self.usdt_usd_basis_ema = Some(raw_basis);
+                self.last_basis_ts_ns = ts_ns;
+            }
+            Some(prev) => {
+                let dt_s = ((ts_ns.saturating_sub(self.last_basis_ts_ns)) as f64 / NS as f64).clamp(0.0, 3.0);
+                let alpha = (dt_s / 15.0).clamp(0.0, 0.20);
+                self.usdt_usd_basis_ema = Some(prev + alpha * (raw_basis - prev));
+                self.last_basis_ts_ns = ts_ns;
+            }
+        }
+    }
+
+    fn maybe_theta_or_passive_fair(&mut self, ts_ns: i64, price: f64, sigma: f64, tte_s: f64) -> Option<MarketEvent> {
+        if self.cfg.theta_max_tte_s > 0.0
+            && (6.0..=self.cfg.theta_max_tte_s).contains(&tte_s)
+            && ts_ns.saturating_sub(self.last_theta_emit_ns) >= 250_000_000
+        {
+            let open_px = self.cfg.window_open_usd;
+            if open_px > 0.0 {
+                let dist_bps = 10_000.0 * (price - open_px).abs() / open_px;
+                if dist_bps >= self.cfg.theta_min_dist_bps.max(0.0) {
+                    let allowed_side = if price > open_px { Side::BuyUp } else { Side::SellUp };
+                    let dir = if allowed_side == Side::BuyUp { 1.0 } else { -1.0 };
+                    let non_reversing = match self.ticks_2500.front() {
+                        Some(&(_, b25)) if b25 > 0.0 => ((price - b25) / b25) * dir >= -0.0001,
+                        _ => true,
+                    };
+                    if non_reversing {
+                        self.last_theta_emit_ns = ts_ns;
+                        let fair_up = instant_fair_up(price, open_px, sigma, tte_s);
+                        return Some(MarketEvent::ThetaLeaderTick { ts_ns, fair_up, tte_s, allowed_side });
+                    }
+                }
+            }
+        }
         if !self.cfg.emit_fair_updates || ts_ns.saturating_sub(self.last_fair_emit_ns) < 50_000_000 {
             return None;
         }
@@ -139,10 +233,120 @@ impl SpotImpulseTracker {
         Some(MarketEvent::SpotFairUpdate { ts_ns, fair_up })
     }
 
+    fn build_directed_tick(&mut self, ts_ns: i64, price_usd: f64, base_px_usd: f64, sigma: f64, tte_s: f64) -> MarketEvent {
+        self.last_trigger_ns = ts_ns;
+        self.last_fair_emit_ns = ts_ns;
+        let brti_fair_up = instant_fair_up(price_usd, self.cfg.window_open_usd, sigma, tte_s);
+        let base_tte_s = tte_s + (self.cfg.lookback_ns.max(0) as f64 / NS as f64);
+        let base_fair_up = instant_fair_up(base_px_usd, self.cfg.window_open_usd, sigma, base_tte_s);
+        let allowed_side = if price_usd >= base_px_usd { Side::BuyUp } else { Side::SellUp };
+        let impulse_delta_c = 100.0
+            * if allowed_side == Side::BuyUp { (brti_fair_up - base_fair_up).max(0.0) } else { (base_fair_up - brti_fair_up).max(0.0) };
+        MarketEvent::DirectedFairTick {
+            ts_ns,
+            spine: SpineInput {
+                brti_fair_up,
+                delta_meta_logit: 0.0,
+                delta_kalshi_logit: 0.0,
+                delta_perp_logit: 0.0,
+                tte_s,
+                oracle_basis_abs_c: 0.0,
+            },
+            allowed_side,
+            impulse_delta_c,
+        }
+    }
+
+    /// Process a real-time Binance Vision `@bookTicker` update (`USDT` bid/ask), firing a basis-aligned
+    /// `DirectedFairTick` when global Binance leads Coinbase on a breakout.
+    pub fn on_binance_bbo(&mut self, ts_ns: i64, bid_usdt: f64, ask_usdt: f64) -> Option<MarketEvent> {
+        if !self.cfg.enable_binance_lead
+            || !bid_usdt.is_finite()
+            || !ask_usdt.is_finite()
+            || bid_usdt <= 0.0
+            || ask_usdt <= bid_usdt
+            || (ask_usdt - bid_usdt) / bid_usdt > 0.0015
+        {
+            return None;
+        }
+        let mid_usdt = 0.5 * (bid_usdt + ask_usdt);
+        // Capture current basis BEFORE updating EMA so a fresh Binance breakout is 100% preserved.
+        let prior_basis = self.usdt_usd_basis_ema;
+        self.last_bin_usdt = Some((ts_ns, mid_usdt));
+        if prior_basis.is_none() {
+            self.refresh_basis_ema(ts_ns);
+        }
+        if ts_ns.saturating_sub(self.last_bin_push_ns) >= 10_000_000 {
+            self.last_bin_push_ns = ts_ns;
+            self.bin_ticks.push_back((ts_ns, mid_usdt));
+            let c1 = ts_ns.saturating_sub(self.cfg.lookback_ns);
+            while let Some(&(t, _)) = self.bin_ticks.front() {
+                if t < c1 {
+                    self.bin_ticks.pop_front();
+                } else {
+                    break;
+                }
+            }
+            self.bin_ticks_2500.push_back((ts_ns, mid_usdt));
+            let c25 = ts_ns.saturating_sub(2_500_000_000);
+            while let Some(&(t, _)) = self.bin_ticks_2500.front() {
+                if t < c25 {
+                    self.bin_ticks_2500.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+        let basis = prior_basis.or(self.usdt_usd_basis_ema)?;
+        let synth_usd = mid_usdt - basis;
+        if synth_usd <= 0.0 {
+            return None;
+        }
+        let sigma = self.current_sigma();
+        let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
+        if self.bin_ticks.len() < 2 {
+            return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
+        }
+        let base_mid = self.bin_ticks.front()?.1;
+        let base_synth_usd = (base_mid - basis).max(1e-6);
+        let dpx = synth_usd - base_synth_usd;
+        let eff_thresh_usd = if self.cfg.min_thresh_bps > 0.0 && self.cfg.sigma_mult > 0.0 {
+            base_synth_usd * (self.cfg.min_thresh_bps / 10_000.0).max(self.cfg.sigma_mult * sigma)
+        } else {
+            self.cfg.thresh_usd
+        };
+        if dpx.abs() < eff_thresh_usd
+            || !(8.0..=self.cfg.max_tte_s).contains(&tte_s)
+            || ts_ns.saturating_sub(self.last_trigger_ns) < self.cfg.cooldown_ns
+        {
+            return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
+        }
+        let side_sign = if dpx > 0.0 { 1.0 } else { -1.0 };
+        if self.cfg.require_trend_align && self.bin_ticks_2500.len() >= 2 {
+            let b25 = self.bin_ticks_2500.front()?.1;
+            let ret = dpx / base_mid;
+            let ret25 = (mid_usdt - b25) / b25;
+            if ret25 * side_sign < 0.5 * ret.abs() {
+                return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
+            }
+        }
+        // Veto if fresh Coinbase USD is actively moving in the opposite direction (> -1.0 bps opposing).
+        if let (Some((t_cb, cur_cb)), Some(&(_, base_cb))) = (self.last_cb_usd, self.ticks.front()) {
+            if ts_ns.saturating_sub(t_cb) <= NS && base_cb > 0.0 {
+                let ret_cb = (cur_cb - base_cb) / base_cb;
+                if ret_cb * side_sign < -0.0001 {
+                    return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
+                }
+            }
+        }
+        Some(self.build_directed_tick(ts_ns, synth_usd, base_synth_usd, sigma, tte_s))
+    }
+
     pub fn on_spot_match(&mut self, ts_ns: i64, price: f64) -> Option<MarketEvent> {
         if !price.is_finite() || price <= 0.0 {
             return None;
         }
+        self.last_cb_usd = Some((ts_ns, price));
         self.update_sec_close(ts_ns, price);
         self.ticks.push_back((ts_ns, price));
         let cutoff = ts_ns.saturating_sub(self.cfg.lookback_ns);
@@ -153,7 +357,7 @@ impl SpotImpulseTracker {
                 break;
             }
         }
-        if self.cfg.require_trend_align {
+        if self.cfg.require_trend_align || self.cfg.theta_max_tte_s > 0.0 {
             self.ticks_2500.push_back((ts_ns, price));
             let c25 = ts_ns.saturating_sub(2_500_000_000);
             while let Some(&(t, _)) = self.ticks_2500.front() {
@@ -167,7 +371,8 @@ impl SpotImpulseTracker {
         let sigma = self.current_sigma();
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
         if self.ticks.len() < 2 {
-            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
+            self.refresh_basis_ema(ts_ns);
+            return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
         }
         let base_px = self.ticks.front()?.1;
         let dpx = price - base_px;
@@ -177,44 +382,35 @@ impl SpotImpulseTracker {
             self.cfg.thresh_usd
         };
         if dpx.abs() < eff_thresh_usd {
-            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
+            self.refresh_basis_ema(ts_ns);
+            return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
         }
-        if !(15.0..=self.cfg.max_tte_s).contains(&tte_s) {
-            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
+        if !(8.0..=self.cfg.max_tte_s).contains(&tte_s) || ts_ns.saturating_sub(self.last_trigger_ns) < self.cfg.cooldown_ns {
+            return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
         }
-        if ts_ns.saturating_sub(self.last_trigger_ns) < self.cfg.cooldown_ns {
-            return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
-        }
-        self.last_trigger_ns = ts_ns;
+        let ret = dpx / base_px;
+        let side_sign = if dpx > 0.0 { 1.0 } else { -1.0 };
         if self.cfg.require_trend_align && self.ticks_2500.len() >= 2 {
             let b25 = self.ticks_2500.front()?.1;
-            let ret = dpx / base_px;
             let ret25 = (price - b25) / b25;
-            let side_sign = if dpx > 0.0 { 1.0 } else { -1.0 };
             if ret25 * side_sign < 0.5 * ret.abs() {
-                return self.maybe_passive_fair(ts_ns, price, sigma, tte_s);
+                return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
             }
         }
-        self.last_fair_emit_ns = ts_ns;
-        let brti_fair_up = instant_fair_up(price, self.cfg.window_open_usd, sigma, tte_s);
-        let base_tte_s = tte_s + (self.cfg.lookback_ns.max(0) as f64 / NS as f64);
-        let base_fair_up = instant_fair_up(base_px, self.cfg.window_open_usd, sigma, base_tte_s);
-        let allowed_side = if dpx > 0.0 { Side::BuyUp } else { Side::SellUp };
-        let impulse_delta_c = 100.0
-            * if allowed_side == Side::BuyUp { (brti_fair_up - base_fair_up).max(0.0) } else { (base_fair_up - brti_fair_up).max(0.0) };
-        Some(MarketEvent::DirectedFairTick {
-            ts_ns,
-            spine: SpineInput {
-                brti_fair_up,
-                delta_meta_logit: 0.0,
-                delta_kalshi_logit: 0.0,
-                delta_perp_logit: 0.0,
-                tte_s,
-                oracle_basis_abs_c: 0.0,
-            },
-            allowed_side,
-            impulse_delta_c,
-        })
+        // Single-venue fakeout veto: when live Binance Vision BBO is fresh (<= 1.5s), require global
+        // Binance BTCUSDT/ETHUSDT to confirm >= 35% of the Coinbase move!
+        if self.cfg.enable_binance_lead {
+            if let (Some((t_bn, cur_bn)), Some(&(_, base_bn))) = (self.last_bin_usdt, self.bin_ticks.front()) {
+                if ts_ns.saturating_sub(t_bn) <= 1_500_000_000 && base_bn > 0.0 {
+                    let ret_bn = (cur_bn - base_bn) / base_bn;
+                    if ret_bn * side_sign < 0.35 * ret.abs() {
+                        return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
+                    }
+                }
+            }
+        }
+        self.refresh_basis_ema(ts_ns);
+        Some(self.build_directed_tick(ts_ns, price, base_px, sigma, tte_s))
     }
 }
 
@@ -399,64 +595,139 @@ pub mod live_ws {
     use tokio_tungstenite::tungstenite::Message;
 
     pub const COINBASE_WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
+    pub const BINANCE_VISION_WS_BASE: &str = "wss://data-stream.binance.vision/ws";
     pub const PMUS_WS_URL: &str = "wss://api.polymarket.us/v1/ws/markets";
     pub const DEFAULT_MARKET_SIGNER_SOCK: &str = "/run/pmus-riskd-market-signer/markets.sock";
 
-    /// Connects directly to Coinbase Exchange WS (`matches`), feeding ticks into `SpotImpulseTracker`.
+    pub fn binance_symbol_for_product(product_id: &str) -> Option<&'static str> {
+        match product_id {
+            "BTC-USD" => Some("btcusdt"),
+            "ETH-USD" => Some("ethusdt"),
+            "SOL-USD" => Some("solusdt"),
+            "XRP-USD" => Some("xrpusdt"),
+            _ => None,
+        }
+    }
+
+    enum RawSpotTick {
+        Coinbase { ts_ns: i64, px_usd: f64 },
+        BinanceBbo { ts_ns: i64, bid_usdt: f64, ask_usdt: f64 },
+    }
+
+    async fn forward_spot_event(mut ev: MarketEvent, impulse_delay_ns: i64, tx: &mpsc::Sender<MarketEvent>) -> bool {
+        if impulse_delay_ns > 0 {
+            if let MarketEvent::DirectedFairTick { ref mut ts_ns, ref mut spine, .. } = ev {
+                tokio::time::sleep(Duration::from_nanos(impulse_delay_ns as u64)).await;
+                let now = wall_ns();
+                let dt_s = (now.saturating_sub(*ts_ns)) as f64 / 1_000_000_000.0;
+                *ts_ns = now;
+                spine.tte_s = (spine.tte_s - dt_s).max(0.0);
+            }
+        }
+        tx.send(ev).await.is_ok()
+    }
+
+    /// Connects directly to Coinbase Exchange WS (`matches`) and, when `spot_cfg.enable_binance_lead`
+    /// is set, simultaneously streams global Binance Vision `@bookTicker` into one lock-free
+    /// `SpotImpulseTracker` task.
     pub fn spawn_coinbase_ws_producer(spot_cfg: SpotImpulseConfig, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut tracker = SpotImpulseTracker::new(spot_cfg.clone());
-            let mut backoff = Duration::from_millis(250);
-            loop {
-                match tokio_tungstenite::connect_async_with_config(COINBASE_WS_URL, None, true).await {
-                    Ok((mut ws, _)) => {
-                        backoff = Duration::from_millis(250);
-                        let sub = json!({
-                            "type": "subscribe",
-                            "product_ids": [spot_cfg.product_id],
-                            "channels": ["matches"]
-                        })
-                        .to_string();
-                        if ws.send(Message::Text(sub.into())).await.is_err() {
-                            tokio::time::sleep(backoff).await;
-                            continue;
-                        }
-                        while let Some(msg) = ws.next().await {
-                            let Ok(Message::Text(txt)) = msg else { continue };
-                            let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
-                            if v.get("type").and_then(|t| t.as_str()) != Some("match") {
+            let (raw_tx, mut raw_rx) = mpsc::channel::<RawSpotTick>(512);
+            let cb_product = spot_cfg.product_id.clone();
+            let cb_tx = raw_tx.clone();
+            let cb_handle = tokio::spawn(async move {
+                let mut backoff = Duration::from_millis(250);
+                loop {
+                    match tokio_tungstenite::connect_async_with_config(COINBASE_WS_URL, None, true).await {
+                        Ok((mut ws, _)) => {
+                            backoff = Duration::from_millis(250);
+                            let sub = json!({
+                                "type": "subscribe",
+                                "product_ids": [cb_product],
+                                "channels": ["matches"]
+                            })
+                            .to_string();
+                            if ws.send(Message::Text(sub.into())).await.is_err() {
+                                tokio::time::sleep(backoff).await;
                                 continue;
                             }
-                            if v.get("product_id").and_then(|p| p.as_str()) != Some(tracker.product_id()) {
-                                continue;
-                            }
-                            if let Some(px) = json_f64(v.get("price")) {
-                                if let Some(mut ev) = tracker.on_spot_match(wall_ns(), px) {
-                                    if spot_cfg.impulse_delay_ns > 0 {
-                                        if let MarketEvent::DirectedFairTick { ref mut ts_ns, ref mut spine, .. } = ev {
-                                            tokio::time::sleep(Duration::from_nanos(spot_cfg.impulse_delay_ns as u64)).await;
-                                            let now = wall_ns();
-                                            let dt_s = (now.saturating_sub(*ts_ns)) as f64 / 1_000_000_000.0;
-                                            *ts_ns = now;
-                                            spine.tte_s = (spine.tte_s - dt_s).max(0.0);
-                                        }
-                                    }
-                                    if tx.send(ev).await.is_err() {
+                            while let Some(msg) = ws.next().await {
+                                let Ok(Message::Text(txt)) = msg else { continue };
+                                let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                                if v.get("type").and_then(|t| t.as_str()) != Some("match") {
+                                    continue;
+                                }
+                                if v.get("product_id").and_then(|p| p.as_str()) != Some(cb_product.as_str()) {
+                                    continue;
+                                }
+                                if let Some(px_usd) = json_f64(v.get("price")) {
+                                    if cb_tx.send(RawSpotTick::Coinbase { ts_ns: wall_ns(), px_usd }).await.is_err() {
                                         return;
                                     }
                                 }
                             }
                         }
+                        Err(e) => eprintln!("coinbase ws connect error: {e}"),
                     }
-                    Err(e) => {
-                        eprintln!("coinbase ws connect error: {e}");
+                    if cb_tx.is_closed() {
+                        return;
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+            });
+
+            let bn_handle = if spot_cfg.enable_binance_lead {
+                binance_symbol_for_product(&spot_cfg.product_id).map(|sym| {
+                    let bn_tx = raw_tx.clone();
+                    let url = format!("{BINANCE_VISION_WS_BASE}/{sym}@bookTicker");
+                    tokio::spawn(async move {
+                        let mut backoff = Duration::from_millis(250);
+                        loop {
+                            match tokio_tungstenite::connect_async_with_config(&url, None, true).await {
+                                Ok((mut ws, _)) => {
+                                    backoff = Duration::from_millis(250);
+                                    while let Some(msg) = ws.next().await {
+                                        let Ok(Message::Text(txt)) = msg else { continue };
+                                        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                                        if let (Some(bid_usdt), Some(ask_usdt)) = (json_f64(v.get("b")), json_f64(v.get("a"))) {
+                                            if bn_tx.send(RawSpotTick::BinanceBbo { ts_ns: wall_ns(), bid_usdt, ask_usdt }).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => eprintln!("binance vision ws connect error: {e}"),
+                            }
+                            if bn_tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
+                    })
+                })
+            } else {
+                None
+            };
+            drop(raw_tx);
+
+            let delay_ns = spot_cfg.impulse_delay_ns;
+            let mut tracker = SpotImpulseTracker::new(spot_cfg);
+            while let Some(tick) = raw_rx.recv().await {
+                let maybe_ev = match tick {
+                    RawSpotTick::Coinbase { ts_ns, px_usd } => tracker.on_spot_match(ts_ns, px_usd),
+                    RawSpotTick::BinanceBbo { ts_ns, bid_usdt, ask_usdt } => tracker.on_binance_bbo(ts_ns, bid_usdt, ask_usdt),
+                };
+                if let Some(ev) = maybe_ev {
+                    if !forward_spot_event(ev, delay_ns, &tx).await {
+                        break;
                     }
                 }
-                if tx.is_closed() {
-                    return;
-                }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+            cb_handle.abort();
+            if let Some(h) = bn_handle {
+                h.abort();
             }
         })
     }
@@ -586,11 +857,7 @@ mod tests {
             window_end_s: end_s,
             sigma_per_sqrt_s: 0.00025,
             max_tte_s: 290.0,
-            min_thresh_bps: 0.0,
-            sigma_mult: 0.0,
-            emit_fair_updates: false,
-            require_trend_align: false,
-            impulse_delay_ns: 0,
+            ..SpotImpulseConfig::default()
         });
         let mut seq = 0;
 
@@ -635,6 +902,7 @@ mod tests {
             emit_fair_updates: true,
             require_trend_align: true,
             impulse_delay_ns: 0,
+            ..SpotImpulseConfig::default()
         });
 
         // First tick emits passive SpotFairUpdate (~0.50).
@@ -670,6 +938,60 @@ mod tests {
         match tracker.on_spot_match(ts_late + 200_000_000, 90_026.0) {
             Some(MarketEvent::SpotFairUpdate { .. }) => {}
             other => panic!("expected passive SpotFairUpdate under high realized vol, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn binance_lead_fires_early_and_vetoes_single_venue_coinbase_wick() {
+        let end_s = 1_796_000_300i64;
+        let t0 = (end_s - 180) * NS;
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            product_id: "BTC-USD".into(),
+            lookback_ns: 500_000_000,
+            thresh_usd: 22.0,
+            cooldown_ns: NS,
+            window_open_usd: 60_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00022,
+            max_tte_s: 290.0,
+            require_trend_align: true,
+            enable_binance_lead: true,
+            theta_max_tte_s: 65.0,
+            theta_min_dist_bps: 3.0,
+            ..SpotImpulseConfig::default()
+        });
+
+        // Seed Coinbase at $60,010 and Binance at 60,040 USDT (+30 USDT/USD basis).
+        assert!(tracker.on_spot_match(t0, 60_010.0).is_none());
+        assert!(tracker.on_binance_bbo(t0 + 10_000_000, 60_039.99, 60_040.01).is_none());
+
+        // 1) Single-venue Coinbase air-pocket wick (+$28 on Coinbase while Binance stays flat at 60,040) -> VETOED!
+        assert!(tracker.on_binance_bbo(t0 + 100_000_000, 60_039.99, 60_040.01).is_none());
+        assert!(tracker.on_spot_match(t0 + 120_000_000, 60_038.0).is_none(), "Coinbase-only wick unconfirmed on Binance must be vetoed");
+
+        // Reset calm baseline 2s later, then fire a global Binance breakout (+30 USDT -> +$30 synth USD BEFORE Coinbase prints!).
+        let t1 = t0 + 2 * NS;
+        let _ = tracker.on_spot_match(t1, 60_010.0);
+        let _ = tracker.on_binance_bbo(t1 + 10_000_000, 60_039.99, 60_040.01);
+        match tracker.on_binance_bbo(t1 + 150_000_000, 60_069.99, 60_070.01) {
+            Some(MarketEvent::DirectedFairTick { allowed_side: Side::BuyUp, spine, impulse_delta_c, .. }) => {
+                // synth_usd = 60,070 - 30 = 60,040 (+$40 above open 60,000, NOT +$70 unadjusted!).
+                let expected = instant_fair_up(60_040.0, 60_000.0, 0.00022, 177.85);
+                assert!((spine.brti_fair_up - expected).abs() < 1e-3, "got {} vs {expected}", spine.brti_fair_up);
+                assert!(impulse_delta_c > 3.0);
+            }
+            other => panic!("expected early Binance BuyUp DirectedFairTick, got {other:?}"),
+        }
+
+        // 2) Final-minute quiet ITM Theta Leader probe (`tte = 45s`, `spot = 60,025` = +4.17 bps > 3.0 bps, no 500ms jump!).
+        let t_fin = (end_s - 45) * NS;
+        let _ = tracker.on_spot_match(t_fin - NS, 60_024.0);
+        match tracker.on_spot_match(t_fin, 60_025.0) {
+            Some(MarketEvent::ThetaLeaderTick { allowed_side: Side::BuyUp, fair_up, tte_s, .. }) => {
+                assert!(fair_up > 0.60);
+                assert!((tte_s - 45.0).abs() < 1e-3);
+            }
+            other => panic!("expected ThetaLeaderTick in final 65s, got {other:?}"),
         }
     }
 }

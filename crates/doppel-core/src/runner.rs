@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::engines::{
-    eval_maker_quote, eval_s6_arb, eval_taker_snipe_impulse, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent, Side, TakerConfig,
-    TakerOrderIntent,
+    eval_maker_quote, eval_s6_arb, eval_taker_snipe_impulse, eval_theta_leader_sweep, BookTop, MakerConfig, MakerQuoteIntent, S6ArbIntent,
+    Side, TakerConfig, TakerOrderIntent, ThetaSweepConfig,
 };
 use crate::fair_spine::{evaluate_spine, kalshi_taker_fee_usd, FairSpineConfig, SpineInput};
 use crate::oms::{ReconcileGuard, RiskLatch, SeqAction, SeqGuard, TokenBucket};
@@ -39,10 +39,12 @@ pub struct CoreConfig {
     pub spine: FairSpineConfig,
     pub toxicity: ToxicityConfig,
     pub taker: TakerConfig,
+    pub theta_sweep: ThetaSweepConfig,
     pub maker: MakerConfig,
     pub tactics: TacticsConfig,
     pub enable_tactics: bool,
     pub enable_taker: bool,
+    pub enable_theta_sweep: bool,
     pub enable_maker: bool,
     pub enable_pair: bool,
     pub pair_qty: f64,
@@ -76,6 +78,8 @@ pub struct CoreConfig {
     pub allow_positive_cash_inflow: bool,
     /// Cross-stream shock de-duplication cooldown (ns) sharing `shock_lock_file` across sibling maturities.
     pub shock_lock_cooldown_ns: i64,
+    /// Maximum interval (ns) allowed between successful venue reconciliations before `KilledReconcileTimeout`.
+    pub reconcile_timeout_ns: i64,
 }
 
 impl Default for CoreConfig {
@@ -84,10 +88,12 @@ impl Default for CoreConfig {
             spine: FairSpineConfig::default(),
             toxicity: ToxicityConfig::default(),
             taker: TakerConfig::default(),
+            theta_sweep: ThetaSweepConfig::default(),
             maker: MakerConfig::default(),
             tactics: TacticsConfig::default(),
             enable_tactics: false,
             enable_taker: false,
+            enable_theta_sweep: false,
             enable_maker: false,
             enable_pair: false,
             pair_qty: 25.0,
@@ -108,6 +114,7 @@ impl Default for CoreConfig {
             max_cash_drift_usd: 1.0,
             allow_positive_cash_inflow: false,
             shock_lock_cooldown_ns: 10 * NS,
+            reconcile_timeout_ns: 5 * NS,
         }
     }
 }
@@ -174,6 +181,13 @@ pub enum MarketEvent {
     SpotFairUpdate {
         ts_ns: i64,
         fair_up: f64,
+    },
+    /// Late-window Playbook #2 Theta Leader probe (no 500ms jump needed when spot sits solidly ITM).
+    ThetaLeaderTick {
+        ts_ns: i64,
+        fair_up: f64,
+        tte_s: f64,
+        allowed_side: Side,
     },
 }
 
@@ -317,12 +331,15 @@ impl ExecutionCore {
         let mut reconcile = ReconcileGuard::new(start_ns);
         reconcile.max_cash_drift_usd = cfg.max_cash_drift_usd.max(0.01);
         reconcile.allow_positive_cash_inflow = cfg.allow_positive_cash_inflow;
+        reconcile.max_interval_ns = cfg.reconcile_timeout_ns.max(NS);
+        let mut kalshi_reconcile = ReconcileGuard::new(start_ns);
+        kalshi_reconcile.max_interval_ns = cfg.reconcile_timeout_ns.max(NS);
         Self {
             shield: ToxicityShield::new(cfg.toxicity),
             tb: TokenBucket::new(cfg.rate_per_sec, cfg.burst, cfg.cancel_reserve, start_ns),
             seq: SeqGuard::default(),
             reconcile,
-            kalshi_reconcile: ReconcileGuard::new(start_ns),
+            kalshi_reconcile,
             ratchet: AverageCostRatchet::default(),
             pmus_book: None,
             pmus_book_ns: 0,
@@ -455,6 +472,10 @@ impl ExecutionCore {
 
     pub fn has_resting(&self) -> bool {
         self.working.is_some() || self.pair_leg.is_some()
+    }
+
+    pub fn has_reconcile_baseline(&self) -> bool {
+        self.reconcile.has_baseline() && (!self.cfg.enable_pair || self.kalshi_reconcile.has_baseline())
     }
 
     /// Latch a kill decided outside the core (operator, transport). Permanent.
@@ -677,7 +698,57 @@ impl ExecutionCore {
                 }
                 CoreAction::None
             }
+            MarketEvent::ThetaLeaderTick { ts_ns, fair_up, tte_s, allowed_side } => {
+                if fair_up.is_finite() {
+                    self.last_spot_fair_up = Some((ts_ns, fair_up.clamp(0.001, 0.999)));
+                }
+                self.on_theta_leader(ts_ns, fair_up, tte_s, allowed_side)
+            }
         }
+    }
+
+    fn on_theta_leader(&mut self, ts_ns: i64, fair_up: f64, tte_s: f64, allowed_side: Side) -> CoreAction {
+        if !self.cfg.enable_theta_sweep {
+            return CoreAction::None;
+        }
+        let hb = self.check_reconcile_heartbeat(ts_ns);
+        if hb != CoreAction::None {
+            return hb;
+        }
+        let Some(book) = self.pmus_book else {
+            return CoreAction::None;
+        };
+        if self.needs_book_resync || ts_ns - self.pmus_book_ns > self.cfg.max_book_age_ns {
+            return CoreAction::None;
+        }
+        let (ioc_buy, ioc_sell) = self.inflight_qty(ts_ns);
+        let eff_long = self.internal_pos + self.reserved_buy_qty + ioc_buy;
+        let eff_short = self.internal_pos - self.reserved_sell_qty - ioc_sell;
+        let worst_pos = if eff_long.abs() >= eff_short.abs() { eff_long } else { eff_short };
+        if worst_pos.abs() >= 1.0 {
+            return CoreAction::None;
+        }
+        let miss_retry_ns = (5 * NS).min(self.cfg.taker_cooldown_ns.max(0));
+        if self.cfg.taker_cooldown_ns > 0
+            && (ts_ns.saturating_sub(self.last_taker_fill_ns) < self.cfg.taker_cooldown_ns
+                || ts_ns.saturating_sub(self.last_taker_sent_ns) < miss_retry_ns)
+        {
+            return CoreAction::None;
+        }
+        if let Some(intent) = eval_theta_leader_sweep(&self.cfg.theta_sweep, &self.cfg.taker, fair_up, &book, worst_pos, allowed_side) {
+            if !self.try_claim_shock_lock(ts_ns) {
+                return CoreAction::None;
+            }
+            if let Some(a) = self.spend(ts_ns, CoreAction::PlaceTaker(intent)) {
+                let fair_side_c = if intent.side == Side::BuyUp { 100.0 * fair_up } else { 100.0 * (1.0 - fair_up) };
+                self.pending_taker_ctx = Some(PendingTakerCtx { fair_side_c, unpriced_imp_c: intent.net_edge_c, tte_s });
+                self.last_taker_sent_ns = ts_ns;
+                self.track_ioc(ts_ns, intent.side, intent.qty);
+                return a;
+            }
+            self.on_taker_ioc_unfilled();
+        }
+        CoreAction::None
     }
 
     fn on_timer(&mut self, ts_ns: i64) -> CoreAction {

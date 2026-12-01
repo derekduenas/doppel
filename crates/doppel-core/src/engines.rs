@@ -207,6 +207,80 @@ pub fn eval_taker_snipe_impulse(
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct ThetaSweepConfig {
+    /// Minimum leader contract price in cents (e.g. 65.0c).
+    pub min_entry_c: f64,
+    /// Maximum leader contract price in cents (e.g. 95.0c).
+    pub max_entry_c: f64,
+    /// Minimum net edge (cents) AFTER full post-Dec-31 base fee (`0.0695 * p * (1 - p)`).
+    pub min_net_edge_post31_c: f64,
+    /// Maximum bid-ask spread (cents) allowed on PM US (e.g. 5.0c).
+    pub max_spread_c: f64,
+    /// Maximum IOC cross tolerance (cents) above touch (e.g. 1.0c).
+    pub max_slip_c: f64,
+}
+
+impl Default for ThetaSweepConfig {
+    fn default() -> Self {
+        Self { min_entry_c: 65.0, max_entry_c: 95.0, min_net_edge_post31_c: 4.0, max_spread_c: 5.0, max_slip_c: 1.0 }
+    }
+}
+
+/// Playbook #2 Endgame Theta Leader Sweeper: sweeps stale ITM asks (`[65c, 95c]`) near expiration
+/// when spot sits solidly beyond strike and fair value clears `min_net_edge_post31_c` after full
+/// un-rebated PM US fees (`0.0695 * p * (1 - p)`), holding 100% to binary settlement.
+#[inline]
+pub fn eval_theta_leader_sweep(
+    tcfg: &ThetaSweepConfig,
+    taker_cfg: &TakerConfig,
+    p_star_up: f64,
+    book: &BookTop,
+    inv_up: f64,
+    allowed_side: Side,
+) -> Option<TakerOrderIntent> {
+    if !p_star_up.is_finite()
+        || !book.best_bid_c.is_finite()
+        || !book.best_ask_c.is_finite()
+        || book.best_bid_c <= 0.0
+        || book.best_ask_c >= 100.0
+        || book.best_ask_c <= book.best_bid_c
+        || book.best_ask_c - book.best_bid_c > tcfg.max_spread_c + 1e-6
+    {
+        return None;
+    }
+    let fair_c = 100.0 * p_star_up;
+    let (entry_c, yes_touch_c, touch_size, room, raw_gross_c) = match allowed_side {
+        Side::BuyUp => (book.best_ask_c, book.best_ask_c, book.ask_size, taker_cfg.max_inventory - inv_up, fair_c - book.best_ask_c),
+        Side::SellUp => {
+            (100.0 - book.best_bid_c, book.best_bid_c, book.bid_size, taker_cfg.max_inventory + inv_up, book.best_bid_c - fair_c)
+        }
+    };
+    if !(tcfg.min_entry_c..=tcfg.max_entry_c).contains(&entry_c) || touch_size <= 0.0 {
+        return None;
+    }
+    let ref_qty = taker_cfg.max_qty.min(room.max(0.0));
+    if ref_qty < 1.0 {
+        return None;
+    }
+    // Always evaluate against the full un-rebated PM US fee (`REBATE_CUTOFF_NS + 1`) so edge survives post-Dec-31.
+    let slip = tcfg.max_slip_c.max(0.0);
+    let qty = if slip >= 1.0 { ref_qty } else { ref_qty.min(touch_size) };
+    if qty < 1.0 {
+        return None;
+    }
+    let full_fee_c = pmus_taker_fee_cents(entry_c / 100.0, qty, crate::fair_spine::REBATE_CUTOFF_NS + 1);
+    let net_edge_c = raw_gross_c - full_fee_c;
+    if net_edge_c < tcfg.min_net_edge_post31_c {
+        return None;
+    }
+    let limit_c = match allowed_side {
+        Side::BuyUp => (yes_touch_c + slip).min(tcfg.max_entry_c).min(99.0),
+        Side::SellUp => (yes_touch_c - slip).max(100.0 - tcfg.max_entry_c).max(1.0),
+    };
+    Some(TakerOrderIntent { side: allowed_side, limit_c, qty, net_edge_c })
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct MakerConfig {
     /// Minimum fair-value edge in cents required to post passive quotes (E24 >= 2.0c sweet spot).
     pub min_edge_c: f64,
@@ -419,5 +493,25 @@ mod tests {
             .expect("BuyUp should trigger at L1 size");
         assert!((touch_only.qty - 2.0).abs() < 1e-9, "expected L1 cap 2.0 without slippage, got {}", touch_only.qty);
         assert!((touch_only.limit_c - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn theta_leader_sweep_enforces_band_and_full_post31_fee_hurdle() {
+        let tcfg = ThetaSweepConfig::default(); // [65c, 95c], >= 4.0c post-Dec-31 net edge, +1c slip
+        let taker_cfg = TakerConfig { max_qty: 15.0, max_inventory: 15.0, ..TakerConfig::default() };
+        let book_hi = BookTop { best_bid_c: 76.0, best_ask_c: 78.0, bid_size: 20.0, ask_size: 3.0 };
+
+        // At 78c, full post-Dec-31 fee on 15 shares ~ 1.20c/sh; fair=84c -> gross=6.0c -> net=4.8c >= 4.0c!
+        let hit = eval_theta_leader_sweep(&tcfg, &taker_cfg, 0.84, &book_hi, 0.0, Side::BuyUp).expect("should sweep stale 78c ask");
+        assert_eq!(hit.side, Side::BuyUp);
+        assert!((hit.qty - 15.0).abs() < 1e-9);
+        assert!((hit.limit_c - 79.0).abs() < 1e-9);
+
+        // Fair=81.5c -> gross=3.5c -> net < 4.0c -> rejected.
+        assert!(eval_theta_leader_sweep(&tcfg, &taker_cfg, 0.815, &book_hi, 0.0, Side::BuyUp).is_none());
+
+        // Below 65c leader floor (58c ask) -> rejected even with large edge.
+        let book_mid = BookTop { best_bid_c: 56.0, best_ask_c: 58.0, bid_size: 20.0, ask_size: 20.0 };
+        assert!(eval_theta_leader_sweep(&tcfg, &taker_cfg, 0.70, &book_mid, 0.0, Side::BuyUp).is_none());
     }
 }
