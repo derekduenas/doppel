@@ -530,6 +530,18 @@ impl SpotImpulseTracker {
                     }
                     return None;
                 }
+                if self.cfg.kalshi_twap_mode {
+                    let (live_px, _) = self.preferred_brti_spot(ts_ns, price);
+                    let (fair_up, _, _) = self.kalshi_fair_up(ts_ns, live_px, theta_sigma);
+                    let dist_bps = 10_000.0 * (live_px - open_px).abs() / open_px;
+                    if dist_bps >= self.cfg.theta_min_dist_bps.max(0.0) {
+                        let allowed_side = if fair_up >= 0.5 { Side::BuyUp } else { Side::SellUp };
+                        if let Some(ev) = self.emit_theta_tick(ts_ns, fair_up, tte_s, allowed_side) {
+                            return Some(ev);
+                        }
+                    }
+                    return None;
+                }
                 let dist_bps = 10_000.0 * (price - open_px).abs() / open_px;
                 if dist_bps >= self.cfg.theta_min_dist_bps.max(0.0) {
                     let allowed_side = if price > open_px { Side::BuyUp } else { Side::SellUp };
@@ -2560,6 +2572,32 @@ mod tests {
                 assert!(fair_up > 0.78, "authoritative avg60s + Layer 2 L2 BRTI keeps fair high: {fair_up}");
             }
             other => panic!("expected K1d ThetaLeaderTick from Layer 2 synthetic L2 BRTI, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kalshi_full_minute_twap_mode_emits_without_dip_pullback_gate() {
+        let end_s = 1_796_200_900i64;
+        let t_late = (end_s - 50) * NS;
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            window_open_usd: 60_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00022,
+            theta_max_tte_s: 58.0,
+            theta_min_dist_bps: 0.0,
+            theta_sigma_scale: 1.0,
+            kalshi_twap_mode: true,
+            dip_hunter_only: false,
+            brti_bias_bps: 0.0,
+            ..SpotImpulseConfig::default()
+        });
+        tracker.on_official_avg_60s(t_late - 200_000_000, 10, 60_030.0);
+        // Official 5Hz sits ABOVE avg_done ($60,035 > $60,030) -> full-minute TWAP mode still emits immediately!
+        match tracker.on_official_brti_5hz(t_late, 60_035.0) {
+            Some(MarketEvent::ThetaLeaderTick { allowed_side: Side::BuyUp, fair_up, .. }) => {
+                assert!(fair_up > 0.70 && fair_up < 0.85, "expected locked TWAP fair_up ~0.77, got {fair_up}");
+            }
+            other => panic!("expected full-minute TWAP ThetaLeaderTick without dip gate, got {other:?}"),
         }
     }
 }

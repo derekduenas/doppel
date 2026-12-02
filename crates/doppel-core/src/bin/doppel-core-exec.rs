@@ -270,6 +270,7 @@ async fn main() -> ExitCode {
         ("--theta-max-entry-c", &mut cfg.core.theta_sweep.max_entry_c),
         ("--theta-min-edge-c", &mut cfg.core.theta_sweep.min_net_edge_post31_c),
         ("--theta-max-spread-c", &mut cfg.core.theta_sweep.max_spread_c),
+        ("--theta-max-slip-c", &mut cfg.core.theta_sweep.max_slip_c),
         ("--max-cash-drift-usd", &mut cfg.core.max_cash_drift_usd),
     ] {
         match flag_f64(&args, name) {
