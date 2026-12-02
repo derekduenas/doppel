@@ -85,6 +85,8 @@ def test_kalshi_signer_ed25519_rsa_and_allowlist(tmp_path: Path) -> None:
         padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256().digest_size),
         hashes.SHA256(),
     )
+    assert signer.sign_request_line(b"sign-rest\tGET\t/trade-api/v2/portfolio/orders?status=resting\n", r_kid, r_key, now_ms=1700000001001) is not None
+    assert signer.sign_request_line(b"sign-rest\tGET\t/trade-api/v2/portfolio/events/orders?status=resting\n", r_kid, r_key, now_ms=1700000001002) is not None
 
 
 def test_select_active_market_picks_earliest_causal_window() -> None:
@@ -136,6 +138,8 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
     assert shadow_cmd[shadow_cmd.index("--brti-bias-bps") + 1] == "0"
     assert "--enable-synthetic-l2-brti" in shadow_cmd
     assert "--live-ws" in shadow_cmd
+    assert shadow_cmd[shadow_cmd.index("--reconcile-interval-ms") + 1] == "11300"
+    assert shadow_cmd[shadow_cmd.index("--reconcile-timeout-ms") + 1] == "45000"
 
     sol_preset = sniper.KALSHI_PRESETS["kxsol15m"]
     sol_win = sniper.KalshiMarketWindow(ticker="KXSOL15M-26DEC02-B72", floor_strike=72.5, open_s=1000, close_s=1900)
@@ -152,6 +156,8 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
         shock_lock_cooldown_ms=15000,
     )
     assert sol_cmd[sol_cmd.index("--spot-product") + 1] == "SOL-USD"
+    assert sol_cmd[sol_cmd.index("--reconcile-interval-ms") + 1] == "13700"
+    assert sol_cmd[sol_cmd.index("--reconcile-timeout-ms") + 1] == "45000"
     assert "--enable-synthetic-l2-brti" not in sol_cmd
     assert sol_cmd[sol_cmd.index("--spot-impulse-delay-ms") + 1] == "25"
     assert sol_cmd[sol_cmd.index("--shock-lock-file") + 1] == str(tmp_path / "shock.lock")
@@ -290,3 +296,113 @@ def test_run_supervisor_lifecycle_and_daily_loss_kill_latch(tmp_path: Path, monk
     args.mode = "live"
     rc_live = sniper.run_supervisor(args, clock=lambda: now_s, sleeper=lambda _sec: None)
     assert rc_live == 2
+
+
+def test_unsettled_window_not_booked_as_loss_and_backfills_across_modes(tmp_path: Path) -> None:
+    utc_day = "20261202"
+    state_root = tmp_path / "state"
+    btc_dir = state_root / "kxbtc15m"
+    sol_dir = state_root / "kxsol15m"
+    (btc_dir / "journals").mkdir(parents=True)
+    (sol_dir / "journals").mkdir(parents=True)
+
+    # Filled live YES buy @ 75c (cost $7.64): when settlement result is still None,
+    # realized_pnl_usd MUST remain 0.0 (never -7.64!).
+    ticker = "KXBTC15M-26DEC021315-15"
+    jpath = btc_dir / "journals" / f"{ticker}.jsonl"
+    jpath.write_text(
+        json.dumps({
+            "mode": "live",
+            "http_ms": 11.4,
+            "method": "POST",
+            "path": "/trade-api/v2/portfolio/events/orders",
+            "body": {"side": "bid", "count": "10.00", "price": "0.7500"},
+            "response": {"order": {"fill_count": "10.00", "avg_fill_price": "0.7500", "taker_fees_dollars": "0.1400"}},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    unsettled = sniper.summarize_kalshi_journal(jpath, result=None)
+    assert unsettled["fills"] == 1
+    assert unsettled["settled"] is False
+    assert unsettled["realized_pnl_usd"] == 0.0
+    assert unsettled["cash_delta_usd"] == -7.64
+
+    # Historical shadow loss on the same UTC day must NOT pollute live account PnL.
+    sniper.record_window_summary(btc_dir, utc_day, {
+        "preset": "kxbtc15m",
+        "ticker": "KXBTC15M-SHADOW",
+        "mode": "shadow",
+        "fills": 1,
+        "result": "no",
+        "realized_pnl_usd": -19.50,
+    })
+    unsettled.update({"preset": "kxbtc15m", "ticker": ticker, "mode": "live", "result": None, "expiration_value": None})
+    sniper.record_window_summary(btc_dir, utc_day, unsettled)
+
+    assert sniper.load_daily_pnl(btc_dir, utc_day, mode="live") == 0.0
+    assert sniper.load_daily_pnl(btc_dir, utc_day, mode="shadow") == -19.50
+    assert sniper.load_account_daily_pnl(state_root, utc_day, mode="live") == 0.0
+
+    # Once Kalshi posts official settlement ("yes"), deferred backfill updates live PnL to +2.36.
+    updated = sniper.reconcile_unsettled_windows(btc_dir, utc_day, lambda tk: ("yes", 60120.0) if tk == ticker else (None, None))
+    assert updated == 1
+    assert sniper.load_daily_pnl(btc_dir, utc_day, mode="live") == 2.36
+
+    # Combined live loss across kxbtc15m + kxsol15m aggregates in load_account_daily_pnl.
+    sniper.record_window_summary(sol_dir, utc_day, {
+        "preset": "kxsol15m",
+        "ticker": "KXSOL15M-LOSS",
+        "mode": "live",
+        "fills": 1,
+        "result": "yes",
+        "realized_pnl_usd": -23.0,
+    })
+    assert sniper.load_account_daily_pnl(state_root, utc_day, mode="live") == -20.64
+
+
+def test_supervisor_sigterm_exits_cleanly_without_kill_latch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+    import signal
+
+    now_s = 1_700_000_000.0
+    win = sniper.KalshiMarketWindow(ticker="KXBTC15M-SIG-1", floor_strike=64000.0, open_s=int(now_s) - 60, close_s=int(now_s) + 300)
+
+    def _fake_sigterm_run(cmd, check=False):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_sigterm_run)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    kill_file = tmp_path / "KILL"
+    args = argparse.Namespace(
+        preset="kxbtc15m",
+        mode="shadow",
+        qty=10.0,
+        daily_loss_stop_usd=20.0,
+        max_cash_drift_usd=35.0,
+        binary=str(tmp_path / "doppel-core-exec"),
+        state_dir=str(tmp_path / "state"),
+        kill_file=str(kill_file),
+        arming=None,
+        kalshi_signer_sock=None,
+        kalshi_cred_file=None,
+        stop_before_end_s=3.0,
+        settle_timeout_s=10.0,
+        max_windows=0,
+    )
+    try:
+        rc = sniper.run_supervisor(
+            args,
+            market_fetcher=lambda _s, _n, _r: win,
+            result_fetcher=lambda _t: (None, None),
+            sigma_fetcher=lambda _p, _f, _fl, _ce, _b: 2.2,
+            clock=lambda: now_s,
+            sleeper=lambda _sec: None,
+        )
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+    assert rc == 0
+    assert not kill_file.exists()

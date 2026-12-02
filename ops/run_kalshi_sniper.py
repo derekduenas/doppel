@@ -60,8 +60,8 @@ class KalshiPreset:
     theta_max_spread_c: float = 5.0
     theta_sigma_scale: float = 1.0
     brti_bias_bps: float = 0.0
-    reconcile_interval_ms: int = 10_000
-    reconcile_timeout_ms: int = 35_000
+    reconcile_interval_ms: int = 11_300
+    reconcile_timeout_ms: int = 45_000
     impulse_delay_ms: int = 0
     enable_synthetic_l2_brti: bool = False
     default_qty: float = 10.0
@@ -75,6 +75,7 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         sigma_bps=2.2,
         sigma_floor_bps=1.80,
         sigma_ceil_bps=6.00,
+        reconcile_interval_ms=11_300,
         impulse_delay_ms=0,
         enable_synthetic_l2_brti=True,
     ),
@@ -88,6 +89,7 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_min_thresh_bps=4.5,
         spot_sigma_mult=1.25,
         taker_adverse_buffer_c=4.0,
+        reconcile_interval_ms=13_700,
         impulse_delay_ms=25,
     ),
     "kxeth15m": KalshiPreset(
@@ -101,6 +103,7 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_sigma_mult=1.25,
         taker_adverse_buffer_c=4.0,
         theta_min_edge_c=5.5,
+        reconcile_interval_ms=12_700,
         impulse_delay_ms=35,
     ),
     "kxxrp15m": KalshiPreset(
@@ -114,6 +117,7 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_sigma_mult=1.30,
         taker_adverse_buffer_c=4.5,
         theta_min_edge_c=4.5,
+        reconcile_interval_ms=14_900,
         impulse_delay_ms=45,
     ),
 }
@@ -229,20 +233,73 @@ def _ledger_path(state_dir: Path, utc_day: str) -> Path:
     return state_dir / f"ledger-{utc_day}.json"
 
 
-def load_daily_pnl(state_dir: Path, utc_day: str) -> float:
+def _compute_ledger_totals(windows: list[dict]) -> dict[str, float]:
+    total = 0.0
+    live = 0.0
+    shadow = 0.0
+    for w in windows:
+        pnl = float(w.get("realized_pnl_usd", 0.0))
+        total += pnl
+        if w.get("mode") == "live":
+            live += pnl
+        else:
+            shadow += pnl
+    return {
+        "daily_pnl_usd": round(total, 4),
+        "live_daily_pnl_usd": round(live, 4),
+        "shadow_daily_pnl_usd": round(shadow, 4),
+    }
+
+
+def _write_ledger_atomic(p: Path, data: dict) -> None:
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _settle_pnl(yes_qty: float, cash_delta_usd: float, result: str | None) -> float:
+    if result in ("yes", "no") and abs(yes_qty) > 1e-9:
+        settle_usd = (
+            yes_qty * (1.0 if result == "yes" else 0.0)
+            if yes_qty > 0.0
+            else (-yes_qty) * (1.0 if result == "no" else 0.0)
+        )
+        return cash_delta_usd + settle_usd
+    return 0.0
+
+
+def load_daily_pnl(state_dir: Path, utc_day: str, *, mode: str | None = None) -> float:
     p = _ledger_path(state_dir, utc_day)
     if not p.exists():
         return 0.0
     try:
-        return float(json.loads(p.read_text(encoding="utf-8")).get("daily_pnl_usd", 0.0))
+        doc = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return 0.0
+    if mode is None:
+        return float(doc.get("daily_pnl_usd", 0.0))
+    windows = doc.get("windows")
+    if isinstance(windows, list):
+        totals = _compute_ledger_totals(windows)
+        return totals["live_daily_pnl_usd"] if mode == "live" else totals["shadow_daily_pnl_usd"]
+    key = "live_daily_pnl_usd" if mode == "live" else "shadow_daily_pnl_usd"
+    return float(doc.get(key, 0.0))
+
+
+def load_account_daily_pnl(state_root: Path, utc_day: str, *, mode: str) -> float:
+    if not state_root.exists():
+        return 0.0
+    total = load_daily_pnl(state_root, utc_day, mode=mode)
+    for sub in sorted(state_root.iterdir()):
+        if sub.is_dir():
+            total += load_daily_pnl(sub, utc_day, mode=mode)
+    return round(total, 4)
 
 
 def record_window_summary(state_dir: Path, utc_day: str, summary: dict) -> float:
     state_dir.mkdir(parents=True, exist_ok=True)
     p = _ledger_path(state_dir, utc_day)
-    data = {"utc_day": utc_day, "daily_pnl_usd": 0.0, "windows": []}
+    data: dict = {"utc_day": utc_day, "daily_pnl_usd": 0.0, "live_daily_pnl_usd": 0.0, "shadow_daily_pnl_usd": 0.0, "windows": []}
     if p.exists():
         try:
             loaded = json.loads(p.read_text(encoding="utf-8"))
@@ -251,14 +308,78 @@ def record_window_summary(state_dir: Path, utc_day: str, summary: dict) -> float
         except Exception:
             pass
     windows = list(data.get("windows") or [])
-    windows.append(summary)
-    cum = round(sum(float(w.get("realized_pnl_usd", 0.0)) for w in windows), 4)
+    ticker = summary.get("ticker")
+    mode = summary.get("mode", "shadow")
+    if ticker:
+        replaced = False
+        for i, w in enumerate(windows):
+            if w.get("ticker") == ticker and w.get("mode", "shadow") == mode:
+                windows[i] = summary
+                replaced = True
+                break
+        if not replaced:
+            windows.append(summary)
+    else:
+        windows.append(summary)
+    totals = _compute_ledger_totals(windows)
+    data["utc_day"] = utc_day
     data["windows"] = windows
-    data["daily_pnl_usd"] = cum
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
-    return cum
+    data.update(totals)
+    _write_ledger_atomic(p, data)
+    if "mode" not in summary:
+        return totals["daily_pnl_usd"]
+    return totals["live_daily_pnl_usd"] if mode == "live" else totals["shadow_daily_pnl_usd"]
+
+
+def reconcile_unsettled_windows(
+    state_dir: Path,
+    utc_day: str,
+    result_fetcher: Callable[[str], tuple[str | None, float | None]],
+) -> int:
+    """Backfill official settlement results for prior filled windows whose outcome was not yet posted."""
+    day_dt = datetime.datetime.strptime(utc_day, "%Y%m%d").replace(tzinfo=datetime.timezone.utc)
+    prev_day = (day_dt - datetime.timedelta(days=1)).strftime("%Y%m%d")
+    updated = 0
+    for day in (prev_day, utc_day):
+        p = _ledger_path(state_dir, day)
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        windows = list(data.get("windows") or [])
+        changed = False
+        for w in windows:
+            if int(w.get("fills", 0)) <= 0 or w.get("result") in ("yes", "no"):
+                continue
+            ticker = w.get("ticker")
+            if not ticker:
+                continue
+            try:
+                res, exp_val = result_fetcher(str(ticker))
+            except Exception:
+                continue
+            if res not in ("yes", "no"):
+                continue
+            jpath = state_dir / "journals" / f"{ticker}.jsonl"
+            if jpath.is_file():
+                rescored = summarize_kalshi_journal(jpath, result=res)
+                w.update(rescored)
+            else:
+                w["realized_pnl_usd"] = round(
+                    _settle_pnl(float(w.get("net_pos_yes", 0.0)), float(w.get("cash_delta_usd", 0.0)), res), 4
+                )
+                w["settled"] = True
+            w["result"] = res
+            w["expiration_value"] = exp_val
+            changed = True
+            updated += 1
+        if changed:
+            data["windows"] = windows
+            data.update(_compute_ledger_totals(windows))
+            _write_ledger_atomic(p, data)
+    return updated
 
 
 def summarize_kalshi_journal(journal_path: Path, *, result: str | None) -> dict:
@@ -270,7 +391,16 @@ def summarize_kalshi_journal(journal_path: Path, *, result: str | None) -> dict:
     total_fees_usd = 0.0
     http_lat: list[float] = []
     if not journal_path.exists():
-        return {"orders": 0, "fills": 0, "net_pos_yes": 0.0, "fees_usd": 0.0, "realized_pnl_usd": 0.0, "http_ms_p50": None}
+        return {
+            "orders": 0,
+            "fills": 0,
+            "net_pos_yes": 0.0,
+            "cash_delta_usd": 0.0,
+            "fees_usd": 0.0,
+            "realized_pnl_usd": 0.0,
+            "settled": True,
+            "http_ms_p50": None,
+        }
 
     for raw in journal_path.read_text(encoding="utf-8", errors="replace").splitlines():
         raw = raw.strip()
@@ -305,11 +435,19 @@ def summarize_kalshi_journal(journal_path: Path, *, result: str | None) -> dict:
             q = float(root.get("fill_count") or root.get("fill_count_fp") or 0.0)
             if q <= 0.0:
                 continue
-            avg_raw = root.get("average_fill_price")
+            avg_raw = root.get("average_fill_price") if root.get("average_fill_price") not in (None, "") else root.get("avg_fill_price")
             px_up = float(avg_raw) if avg_raw not in (None, "") else limit_up
+            if px_up > 1.0:
+                px_up /= 100.0
             contract_px = px_up if side == "bid" else (1.0 - px_up)
             avg_fee = root.get("average_fee_paid")
-            fee = (float(avg_fee) * q) if avg_fee not in (None, "") else kalshi_fee_usd(contract_px, q)
+            taker_fees = root.get("taker_fees_dollars")
+            if avg_fee not in (None, ""):
+                fee = max(0.0, float(avg_fee) * q)
+            elif taker_fees not in (None, ""):
+                fee = max(0.0, float(taker_fees))
+            else:
+                fee = kalshi_fee_usd(contract_px, q)
 
         fills += 1
         total_fees_usd += fee
@@ -320,15 +458,8 @@ def summarize_kalshi_journal(journal_path: Path, *, result: str | None) -> dict:
             yes_qty -= q
             cash_delta_usd -= q * (1.0 - px_up) + fee
 
-    settle_pnl = 0.0
-    if result in ("yes", "no") and abs(yes_qty) > 1e-9:
-        if yes_qty > 0.0:
-            settle_usd = yes_qty * (1.0 if result == "yes" else 0.0)
-        else:
-            settle_usd = (-yes_qty) * (1.0 if result == "no" else 0.0)
-        settle_pnl = cash_delta_usd + settle_usd
-    elif fills > 0 and result is None:
-        settle_pnl = cash_delta_usd
+    settled = (fills == 0) or (result in ("yes", "no"))
+    settle_pnl = _settle_pnl(yes_qty, cash_delta_usd, result)
 
     http_lat.sort()
     p50 = round(http_lat[len(http_lat) // 2], 2) if http_lat else None
@@ -336,8 +467,10 @@ def summarize_kalshi_journal(journal_path: Path, *, result: str | None) -> dict:
         "orders": orders,
         "fills": fills,
         "net_pos_yes": round(yes_qty, 4),
+        "cash_delta_usd": round(cash_delta_usd, 4),
         "fees_usd": round(total_fees_usd, 4),
         "realized_pnl_usd": round(settle_pnl, 4),
+        "settled": settled,
         "http_ms_p50": p50,
     }
 
@@ -500,13 +633,13 @@ def run_supervisor(
     def _on_signal(signum: int, _frame: object) -> None:
         nonlocal stop_requested
         stop_requested = True
-        write_kill_latch(kill_file, f"kalshi_supervisor_signal_{signum}")
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
     windows_done = 0
     seen_tickers: set[str] = set()
+    state_root = Path(args.state_dir)
 
     while not stop_requested:
         if kill_file.exists():
@@ -515,10 +648,14 @@ def run_supervisor(
 
         now = clock()
         utc_day = datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc).strftime("%Y%m%d")
-        daily_pnl = load_daily_pnl(state_dir, utc_day)
-        if daily_pnl <= -abs(args.daily_loss_stop_usd):
-            write_kill_latch(kill_file, f"daily_loss_stop_hit:{daily_pnl:.2f}")
-            print(f"halted: Kalshi daily P&L {daily_pnl:+.2f} breached -{abs(args.daily_loss_stop_usd):.2f}", file=sys.stderr)
+        reconcile_unsettled_windows(state_dir, utc_day, result_fetcher)
+        acct_pnl = load_account_daily_pnl(state_root, utc_day, mode=args.mode)
+        if acct_pnl <= -abs(args.daily_loss_stop_usd):
+            write_kill_latch(kill_file, f"daily_loss_stop_hit:{acct_pnl:.2f}")
+            print(
+                f"halted: Kalshi account {args.mode} daily P&L {acct_pnl:+.2f} breached -{abs(args.daily_loss_stop_usd):.2f}",
+                file=sys.stderr,
+            )
             return 10
 
         try:
@@ -529,7 +666,8 @@ def run_supervisor(
             continue
 
         if win is None or win.ticker in seen_tickers:
-            sleeper(3.0)
+            mod_q = now % 900.0
+            sleeper(1.0 if (mod_q < 60.0 or mod_q > 895.0) else 3.0)
             continue
 
         seen_tickers.add(win.ticker)
@@ -569,11 +707,12 @@ def run_supervisor(
         prelim = summarize_kalshi_journal(journal_path, result=None)
         result: str | None = None
         exp_val: float | None = None
-        if prelim["fills"] > 0:
+        if prelim["fills"] > 0 and not stop_requested:
             wait_close = win.close_s + 2.0 - clock()
-            if wait_close > 0:
+            poll_cap = min(float(args.settle_timeout_s), 12.0)
+            if 0 < wait_close <= poll_cap:
                 sleeper(wait_close)
-            deadline = clock() + args.settle_timeout_s
+            deadline = clock() + poll_cap
             while clock() <= deadline and not stop_requested:
                 try:
                     result, exp_val = result_fetcher(win.ticker)
@@ -599,9 +738,10 @@ def run_supervisor(
             }
         )
         cum_pnl = record_window_summary(state_dir, utc_day, summary)
+        acct_pnl = load_account_daily_pnl(state_root, utc_day, mode=args.mode)
         print(
             f"[{preset.name}] {win.ticker} done rc={proc.returncode} orders={summary['orders']} fills={summary['fills']} "
-            f"res={result} win_pnl={summary['realized_pnl_usd']:+.2f} day_pnl={cum_pnl:+.2f} http_p50={summary['http_ms_p50']}",
+            f"res={result} win_pnl={summary['realized_pnl_usd']:+.2f} day_pnl={cum_pnl:+.2f} acct_pnl={acct_pnl:+.2f} http_p50={summary['http_ms_p50']}",
             file=sys.stderr,
             flush=True,
         )
@@ -610,8 +750,8 @@ def run_supervisor(
             print(f"halted: doppel-core-exec exited with rc={proc.returncode}", file=sys.stderr)
             return proc.returncode if proc.returncode != 0 else 10
 
-        if cum_pnl <= -abs(args.daily_loss_stop_usd):
-            write_kill_latch(kill_file, f"daily_loss_stop_hit:{cum_pnl:.2f}")
+        if acct_pnl <= -abs(args.daily_loss_stop_usd):
+            write_kill_latch(kill_file, f"daily_loss_stop_hit:{acct_pnl:.2f}")
             return 10
 
         windows_done += 1

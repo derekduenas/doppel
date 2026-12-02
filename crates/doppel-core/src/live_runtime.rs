@@ -5,11 +5,14 @@
 //! a JSONL journal and sends nothing. The HTTP transport exists only with `--features live`, and the
 //! binary additionally refuses live mode without an owner-signed riskd arming receipt (`bin/`).
 //!
-//! Kill path (audit C4). Triggers: the kill file, SIGTERM / SIGINT / SIGHUP, a risk latch in the core,
-//! a reconciliation timeout, or `max_send_failures` consecutive failed requests.
-//! 1. The kill file is written FIRST (if absent), so a restart refuses to trade until an operator removes it.
-//! 2. Cancel-all is sent to every venue, retried with backoff on failure.
-//! 3. Each venue is then asked what still rests; the halt is CONFIRMED only when every venue reports zero.
+//! Kill path (audit C4). Triggers: the kill file, a risk latch in the core, a reconciliation
+//! timeout, `max_send_failures` consecutive failed requests, or an unconfirmed cancel on shutdown.
+//! 1. On hard halt triggers, the kill file is written FIRST (if absent), so a restart refuses to
+//!    trade until an operator removes it.
+//! 2. On SIGTERM / SIGINT / SIGHUP (clean restart/stop) or scheduled `max_run`, any resting orders are
+//!    cancelled and confirmed cleanly without writing the kill file unless cancel confirmation fails.
+//! 3. Cancel-all is sent to every venue, retried with backoff on failure.
+//! 4. Each venue is then asked what still rests; the halt is CONFIRMED only when every venue reports zero.
 //!    An unconfirmed halt is returned as such and the binary exits non-zero, so nothing reports success.
 
 use std::fs::OpenOptions;
@@ -45,6 +48,7 @@ pub struct RuntimeConfig {
     pub journal_path: Option<PathBuf>,
     pub shock_lock_file: Option<PathBuf>,
     pub reconcile_interval: Duration,
+    pub gw_warm_interval: Duration,
     pub kill_poll_interval: Duration,
     pub max_run: Option<Duration>,
     pub max_send_failures: u32,
@@ -62,6 +66,7 @@ impl RuntimeConfig {
             journal_path: None,
             shock_lock_file: None,
             reconcile_interval: Duration::from_secs(2),
+            gw_warm_interval: Duration::from_secs(20),
             kill_poll_interval: Duration::from_millis(250),
             max_run: None,
             max_send_failures: 3,
@@ -549,7 +554,14 @@ fn fetch_reconcile_events_after<'a, T: WireTransport>(
         let mut rate_limited = false;
         for (venue, market) in targets {
             let (pos_req, bal_req) = reconcile_requests(venue);
-            let (pos_res, bal_res) = tokio::join!(transport.send_request(&pos_req), transport.send_request(&bal_req));
+            let (pos_res, bal_res) = if venue == Venue::Kalshi {
+                match transport.send_request(&pos_req).await {
+                    Ok(p) => (Ok(p), transport.send_request(&bal_req).await),
+                    Err(ep) => (Err(ep), Ok(Value::Null)),
+                }
+            } else {
+                tokio::join!(transport.send_request(&pos_req), transport.send_request(&bal_req))
+            };
             let snap = match (pos_res, bal_res) {
                 (Ok(p), Ok(b)) => match parse_reconcile_snapshot(venue, &market, wall_ns(), &p, &b) {
                     Ok(ev) => Some(ev),
@@ -610,6 +622,22 @@ async fn halt<T: WireTransport>(cfg: &RuntimeConfig, transport: &T, latch: RiskL
     HaltReason::Killed { latch, why, outcome }
 }
 
+async fn graceful_shutdown<T: WireTransport>(
+    cfg: &RuntimeConfig,
+    transport: &T,
+    has_resting: bool,
+    unconfirmed_why: &'static str,
+) -> HaltReason {
+    if has_resting {
+        let outcome = cancel_and_confirm(cfg, transport).await;
+        if !outcome.confirmed {
+            write_latch(&cfg.kill_file, unconfirmed_why);
+            return HaltReason::Killed { latch: RiskLatch::KilledOperator, why: unconfirmed_why, outcome };
+        }
+    }
+    HaltReason::ChannelClosed
+}
+
 #[cfg(unix)]
 async fn termination() {
     use tokio::signal::unix::{signal, SignalKind};
@@ -644,7 +672,8 @@ pub async fn run_event_loop<T: WireTransport>(
     if cfg.kill_file.exists() {
         return halt(&cfg, transport, RiskLatch::KilledOperator, "kill_file_present_at_start").await;
     }
-    let keep_orders_gw_hot = cfg.mode == RunMode::Live && !cfg.core.enable_maker && !cfg.core.enable_pair;
+    let keep_orders_gw_hot =
+        cfg.mode == RunMode::Live && cfg.ctx.primary_venue == Venue::Pmus && !cfg.core.enable_maker && !cfg.core.enable_pair;
     if cfg.mode == RunMode::Live {
         // Seed initial venue cash offset and warm TLS 1.3 + HTTP/2 stream.
         // Retry up to 3 times on transient HTTP hiccups (backing off longer on HTTP 429 / Cloudflare 1015)
@@ -679,7 +708,7 @@ pub async fn run_event_loop<T: WireTransport>(
     rec_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut exit_tick = tokio::time::interval(Duration::from_millis(25));
     exit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut gw_warm_tick = tokio::time::interval(Duration::from_secs(20));
+    let mut gw_warm_tick = tokio::time::interval(cfg.gw_warm_interval);
     gw_warm_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     kill_tick.tick().await;
     rec_tick.tick().await;
@@ -696,19 +725,12 @@ pub async fn run_event_loop<T: WireTransport>(
             _ = &mut term => {
                 drop(rec_fut);
                 drop(gw_warm_fut);
-                return halt(&cfg, transport, RiskLatch::KilledOperator, "signal").await;
+                return graceful_shutdown(&cfg, transport, core.has_resting(), "signal_unconfirmed_cancel").await;
             }
             _ = &mut max_run_sleep, if has_max_run => {
                 drop(rec_fut);
                 drop(gw_warm_fut);
-                if core.has_resting() {
-                    let outcome = cancel_and_confirm(&cfg, transport).await;
-                    if !outcome.confirmed {
-                        write_latch(&cfg.kill_file, "max_run_unconfirmed_cancel");
-                        return HaltReason::Killed { latch: RiskLatch::KilledOperator, why: "max_run_unconfirmed_cancel", outcome };
-                    }
-                }
-                return HaltReason::ChannelClosed;
+                return graceful_shutdown(&cfg, transport, core.has_resting(), "max_run_unconfirmed_cancel").await;
             }
             _ = kill_tick.tick() => {
                 if cfg.kill_file.exists() {
@@ -1344,6 +1366,90 @@ mod tests {
         assert_eq!(res, HaltReason::ChannelClosed);
         assert_eq!(t.orders.lock().unwrap().len(), 1);
         assert!(!c.kill_file.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct KalshiRateLimitShortCircuitMock {
+        pos_calls: AtomicUsize,
+        bal_calls: AtomicUsize,
+        orders_calls: AtomicUsize,
+        paths: Mutex<Vec<String>>,
+    }
+
+    impl WireTransport for KalshiRateLimitShortCircuitMock {
+        fn send_request<'a>(&'a self, r: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
+            let path = r.path.clone();
+            Box::pin(async move {
+                self.paths.lock().unwrap().push(path.clone());
+                if path.starts_with("/trade-api/v2/portfolio/orders") {
+                    self.orders_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(json!({"orders": []}));
+                }
+                if path.starts_with("/trade-api/v2/portfolio/positions") {
+                    let n = self.pos_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 {
+                        return Err("http 429 Too Many Requests".into());
+                    }
+                    return Ok(json!({"market_positions": []}));
+                }
+                if path.starts_with("/trade-api/v2/portfolio/balance") {
+                    self.bal_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(json!({"balance": 5902}));
+                }
+                Ok(json!({}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn kalshi_reconcile_short_circuits_on_429_and_skips_gw_warm() {
+        let d = tmp("kalshi-rl-short");
+        let mut c = cfg(&d);
+        c.mode = RunMode::Live;
+        c.ctx.primary_venue = Venue::Kalshi;
+        c.ctx.kalshi_ticker = Some("KXBTC15M-MOCK".into());
+        c.core.primary_venue = Venue::Kalshi;
+        c.reconcile_interval = Duration::from_millis(45);
+        c.gw_warm_interval = Duration::from_millis(20);
+        c.core.reconcile_timeout_ns = 1_000_000_000;
+        c.max_run = Some(Duration::from_millis(140));
+        let t = KalshiRateLimitShortCircuitMock {
+            pos_calls: AtomicUsize::new(0),
+            bal_calls: AtomicUsize::new(0),
+            orders_calls: AtomicUsize::new(0),
+            paths: Mutex::new(Vec::new()),
+        };
+        let (_tx, rx) = mpsc::channel::<MarketEvent>(4);
+        let res = run_event_loop(c.clone(), &t, rx, wall_ns()).await;
+        assert_eq!(res, HaltReason::ChannelClosed);
+        assert!(!c.kill_file.exists());
+        assert_eq!(t.orders_calls.load(Ordering::SeqCst), 0, "Kalshi must not spam gw_warm open-orders GET");
+        let pos_n = t.pos_calls.load(Ordering::SeqCst);
+        let bal_n = t.bal_calls.load(Ordering::SeqCst);
+        assert!(pos_n >= 2, "expected >=2 position polls, got {pos_n}");
+        assert_eq!(bal_n, pos_n - 1, "429 on positions must skip immediate balance GET");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_cancels_resting_without_writing_kill_latch() {
+        let d = tmp("graceful-sig");
+        let c = cfg(&d);
+        let ok_t = Mock { resting_until_attempt: 1, ..Mock::new() };
+        assert_eq!(graceful_shutdown(&c, &ok_t, false, "signal_unconfirmed_cancel").await, HaltReason::ChannelClosed);
+        assert_eq!(ok_t.cancels_seen.load(Ordering::SeqCst), 0);
+        assert!(!c.kill_file.exists());
+
+        assert_eq!(graceful_shutdown(&c, &ok_t, true, "signal_unconfirmed_cancel").await, HaltReason::ChannelClosed);
+        assert!(ok_t.cancels_seen.load(Ordering::SeqCst) >= 1);
+        assert!(!c.kill_file.exists(), "confirmed signal shutdown must not write permanent KILL latch");
+
+        let bad_t = Mock { fail_cancels: 100, ..Mock::new() };
+        assert!(matches!(
+            graceful_shutdown(&c, &bad_t, true, "signal_unconfirmed_cancel").await,
+            HaltReason::Killed { why: "signal_unconfirmed_cancel", .. }
+        ));
+        assert!(c.kill_file.exists(), "unconfirmed cancel on shutdown must write KILL latch");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
