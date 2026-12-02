@@ -5,6 +5,8 @@
 //! from a dedicated host order-signer Unix socket (`/run/pmus-riskd-order-signer/orders.sock`),
 //! isolated from the market-data WS signer (`/run/pmus-riskd-market-signer/markets.sock`).
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 use crate::engines::BookTop;
@@ -15,12 +17,14 @@ pub mod signing {
     use std::path::Path;
     use std::time::Duration;
 
-    use doppel_tape::kalshi::Credential as KalshiCredential;
+    use doppel_tape::kalshi::{Credential as KalshiCredential, SigningKey};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
     pub const DEFAULT_PMUS_ORDER_SIGNER_SOCK: &str = "/run/pmus-riskd-order-signer/orders.sock";
+    pub const DEFAULT_KALSHI_ORDER_SIGNER_SOCK: &str = "/run/kalshi-riskd-order-signer/orders.sock";
     pub const PMUS_HEADER_NAMES: [&str; 3] = ["X-PM-Access-Key", "X-PM-Timestamp", "X-PM-Signature"];
+    pub const KALSHI_HEADER_NAMES: [&str; 3] = ["KALSHI-ACCESS-KEY", "KALSHI-ACCESS-TIMESTAMP", "KALSHI-ACCESS-SIGNATURE"];
 
     /// Signed Kalshi REST headers. The signature covers timestamp + method + path.
     pub fn sign_kalshi_http_headers(cred: &KalshiCredential, method: &str, path: &str, now_ms: i64) -> Vec<(String, String)> {
@@ -33,32 +37,38 @@ pub mod signing {
         ]
     }
 
-    fn validate_pmus_rest_target(method: &str, path: &str) -> Result<String, String> {
+    /// Load a Kalshi JSON credential `{"key_id", "private_key_pem"}` without echoing secrets on error.
+    pub fn load_kalshi_credential_file(path: &Path) -> Result<KalshiCredential, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("kalshi credential read failed: {:?}", e.kind()))?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "kalshi credential JSON malformed".to_string())?;
+        let key_id = v.get("key_id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).ok_or("missing key_id")?.to_string();
+        let pem = v.get("private_key_pem").and_then(|x| x.as_str()).ok_or("missing private_key_pem")?;
+        let key = SigningKey::from_pem(pem).map_err(|e| format!("invalid kalshi key: {e}"))?;
+        Ok(KalshiCredential { key_id, key })
+    }
+
+    fn validate_rest_target(prefix: &str, method: &str, path: &str, required_prefix: &str) -> Result<String, String> {
         if !matches!(method, "GET" | "POST" | "DELETE") {
-            return Err(format!("unsupported PM US method {method:?}"));
+            return Err(format!("unsupported {prefix} method {method:?}"));
         }
         let clean = path.split('?').next().unwrap_or(path);
-        if !clean.starts_with('/') || clean.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
-            return Err("invalid PM US REST path".into());
+        if !clean.starts_with(required_prefix) || clean.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
+            return Err(format!("invalid {prefix} REST path"));
         }
         Ok(clean.to_string())
     }
 
-    /// Ask the host-isolated PM US order signer on a Unix socket for fresh `X-PM-*` headers.
-    /// Wire protocol: request `sign-rest\t<METHOD>\t<PATH>\n` -> reply `access_key\tts_ms\tsignature\n`.
-    /// Error messages never echo any bytes returned by the signer.
-    pub async fn fetch_pmus_rest_headers(
+    async fn fetch_unix_signer_headers(
         sock: &Path,
-        method: &str,
-        path: &str,
+        header_names: [&str; 3],
+        req_line: &str,
+        label: &str,
         timeout: Duration,
     ) -> Result<Vec<(String, String)>, String> {
-        let clean_path = validate_pmus_rest_target(method, path)?;
-        let req_line = format!("sign-rest\t{method}\t{clean_path}\n");
         let mut s = tokio::time::timeout(timeout, UnixStream::connect(sock))
             .await
-            .map_err(|_| "pmus order signer connect failed: Timeout".to_string())?
-            .map_err(|e| format!("pmus order signer connect failed: {:?}", e.kind()))?;
+            .map_err(|_| format!("{label} signer connect failed: Timeout"))?
+            .map_err(|e| format!("{label} signer connect failed: {:?}", e.kind()))?;
         let mut line = Vec::new();
         let io = async {
             s.write_all(req_line.as_bytes()).await?;
@@ -67,21 +77,45 @@ pub mod signing {
         };
         tokio::time::timeout(timeout, io)
             .await
-            .map_err(|_| "pmus order signer read failed: Timeout".to_string())?
-            .map_err(|e| format!("pmus order signer read failed: {:?}", e.kind()))?;
+            .map_err(|_| format!("{label} signer read failed: Timeout"))?
+            .map_err(|e| format!("{label} signer read failed: {:?}", e.kind()))?;
         if !line.ends_with(b"\n") {
-            return Err("pmus order signer reply malformed".into());
+            return Err(format!("{label} signer reply malformed"));
         }
         let body = line.strip_suffix(b"\n").unwrap();
         let body = body.strip_suffix(b"\r").unwrap_or(body);
         let parts: Vec<&[u8]> = body.split(|b| *b == b'\t').collect();
         if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) || !parts[1].iter().all(u8::is_ascii_digit) {
-            return Err("pmus order signer reply malformed".into());
+            return Err(format!("{label} signer reply malformed"));
         }
         if parts.iter().any(|p| p.iter().any(|b| !(0x20..0x7f).contains(b))) {
-            return Err("pmus order signer reply has invalid characters".into());
+            return Err(format!("{label} signer reply has invalid characters"));
         }
-        Ok(PMUS_HEADER_NAMES.iter().zip(parts).map(|(n, p)| (n.to_string(), String::from_utf8(p.to_vec()).expect("ascii"))).collect())
+        Ok(header_names.iter().zip(parts).map(|(n, p)| ((*n).to_string(), String::from_utf8(p.to_vec()).expect("ascii"))).collect())
+    }
+
+    /// Ask the host-isolated PM US order signer on a Unix socket for fresh `X-PM-*` headers.
+    pub async fn fetch_pmus_rest_headers(
+        sock: &Path,
+        method: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>, String> {
+        let clean_path = validate_rest_target("PM US", method, path, "/")?;
+        let req_line = format!("sign-rest\t{method}\t{clean_path}\n");
+        fetch_unix_signer_headers(sock, PMUS_HEADER_NAMES, &req_line, "pmus order", timeout).await
+    }
+
+    /// Ask the host-isolated Kalshi signer on a Unix socket for fresh `KALSHI-ACCESS-*` headers.
+    pub async fn fetch_kalshi_rest_headers(
+        sock: &Path,
+        method: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Vec<(String, String)>, String> {
+        let clean_path = validate_rest_target("Kalshi", method, path, "/trade-api/")?;
+        let req_line = format!("sign-rest\t{method}\t{clean_path}\n");
+        fetch_unix_signer_headers(sock, KALSHI_HEADER_NAMES, &req_line, "kalshi order", timeout).await
     }
 }
 
@@ -346,6 +380,146 @@ pub fn decode_kalshi_book_frame(ts_ns: i64, close_s: i64, frame: &Value) -> Opti
     Some(MarketEvent::KalshiBook { ts_ns, close_s, up_ask_c, down_ask_c, mid_up_c })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum KalshiBookUpdate {
+    Book(MarketEvent),
+    GapReset,
+    Ignored,
+}
+
+/// Real-time incremental L2 Kalshi book maintaining `yes_bids` and `no_bids` across
+/// `orderbook_snapshot` + contiguous `orderbook_delta` WebSocket frames (sequence-gap guarded).
+#[derive(Clone, Debug, Default)]
+pub struct KalshiOrderBook {
+    yes_bids: BTreeMap<i32, f64>,
+    no_bids: BTreeMap<i32, f64>,
+    sid: Option<u64>,
+    last_seq: Option<u64>,
+    synced: bool,
+}
+
+impl KalshiOrderBook {
+    pub fn reset(&mut self) {
+        self.yes_bids.clear();
+        self.no_bids.clear();
+        self.sid = None;
+        self.last_seq = None;
+        self.synced = false;
+    }
+
+    fn parse_tick(v: &Value, is_dollars: bool) -> Option<i32> {
+        let px = json_f64(v)?;
+        let ticks = if is_dollars { (px * 10_000.0).round() as i32 } else { (px * 100.0).round() as i32 };
+        (1..=9_999).contains(&ticks).then_some(ticks)
+    }
+
+    fn load_side(arr: &[Value], is_dollars: bool, dst: &mut BTreeMap<i32, f64>) {
+        dst.clear();
+        for lvl in arr {
+            let Some(a) = lvl.as_array() else { continue };
+            let Some(tick) = a.first().and_then(|v| Self::parse_tick(v, is_dollars)) else { continue };
+            let Some(qty) = a.get(1).and_then(json_f64) else { continue };
+            if qty > 1e-6 {
+                dst.insert(tick, qty);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn top_book(&self) -> Option<BookTop> {
+        let (&yt, &y_sz) = self.yes_bids.iter().next_back()?;
+        let (&nt, &n_sz) = self.no_bids.iter().next_back()?;
+        let best_bid_c = f64::from(yt) / 100.0;
+        let best_ask_c = 100.0 - f64::from(nt) / 100.0;
+        if !(0.0..100.0).contains(&best_bid_c)
+            || !(0.0..=100.0).contains(&best_ask_c)
+            || best_bid_c <= 0.0
+            || best_ask_c >= 100.0
+            || best_bid_c >= best_ask_c
+        {
+            return None;
+        }
+        Some(BookTop { best_bid_c, best_ask_c, bid_size: y_sz, ask_size: n_sz })
+    }
+
+    pub fn apply_frame(&mut self, expected_ticker: &str, ts_ns: i64, frame: &Value) -> KalshiBookUpdate {
+        let typ = frame.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let msg = frame.get("msg").unwrap_or(frame);
+        let ticker_ok = msg.get("market_ticker").and_then(|v| v.as_str()).is_none_or(|t| t == expected_ticker);
+        let frame_sid = frame.get("sid").and_then(|v| v.as_u64());
+        let frame_seq = frame.get("seq").and_then(|v| v.as_u64());
+
+        match typ {
+            "orderbook_snapshot" => {
+                if !ticker_ok {
+                    return KalshiBookUpdate::Ignored;
+                }
+                self.yes_bids.clear();
+                self.no_bids.clear();
+                if let Some(a) = msg.get("yes_dollars_fp").or_else(|| msg.get("yes_dollars")).and_then(|v| v.as_array()) {
+                    Self::load_side(a, true, &mut self.yes_bids);
+                } else if let Some(a) = msg.get("yes").and_then(|v| v.as_array()) {
+                    Self::load_side(a, false, &mut self.yes_bids);
+                }
+                if let Some(a) = msg.get("no_dollars_fp").or_else(|| msg.get("no_dollars")).and_then(|v| v.as_array()) {
+                    Self::load_side(a, true, &mut self.no_bids);
+                } else if let Some(a) = msg.get("no").and_then(|v| v.as_array()) {
+                    Self::load_side(a, false, &mut self.no_bids);
+                }
+                self.sid = frame_sid;
+                self.last_seq = frame_seq;
+                self.synced = true;
+                match self.top_book() {
+                    Some(book) => {
+                        KalshiBookUpdate::Book(MarketEvent::KalshiPrimaryBook { ts_ns, seq: frame_seq.unwrap_or(1).max(1), book })
+                    }
+                    None => KalshiBookUpdate::Ignored,
+                }
+            }
+            "orderbook_delta" => {
+                if !self.synced || self.sid.is_some_and(|s| frame_sid.is_some_and(|fs| fs != s)) {
+                    return KalshiBookUpdate::Ignored;
+                }
+                if let (Some(prev), Some(seq)) = (self.last_seq, frame_seq) {
+                    if seq != prev + 1 {
+                        self.reset();
+                        return KalshiBookUpdate::GapReset;
+                    }
+                    self.last_seq = Some(seq);
+                }
+                if !ticker_ok {
+                    return KalshiBookUpdate::Ignored;
+                }
+                let Some(side) = msg.get("side").and_then(|v| v.as_str()) else { return KalshiBookUpdate::Ignored };
+                let is_dollars = msg.get("price_dollars").is_some();
+                let Some(tick) = msg.get("price_dollars").or_else(|| msg.get("price")).and_then(|v| Self::parse_tick(v, is_dollars)) else {
+                    return KalshiBookUpdate::Ignored;
+                };
+                let Some(delta) = msg.get("delta_fp").or_else(|| msg.get("delta")).and_then(json_f64) else {
+                    return KalshiBookUpdate::Ignored;
+                };
+                let map = match side {
+                    "yes" => &mut self.yes_bids,
+                    "no" => &mut self.no_bids,
+                    _ => return KalshiBookUpdate::Ignored,
+                };
+                let new_q = map.get(&tick).copied().unwrap_or(0.0) + delta;
+                if new_q > 1e-6 {
+                    map.insert(tick, new_q);
+                } else {
+                    map.remove(&tick);
+                }
+                let seq = self.last_seq.unwrap_or(1).max(1);
+                match self.top_book() {
+                    Some(book) => KalshiBookUpdate::Book(MarketEvent::KalshiPrimaryBook { ts_ns, seq, book }),
+                    None => KalshiBookUpdate::Ignored,
+                }
+            }
+            _ => KalshiBookUpdate::Ignored,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +664,107 @@ mod tests {
 
         assert!(signing::fetch_pmus_rest_headers(&sock, "PUT", "/v1/orders", Duration::from_secs(1)).await.is_err());
         assert!(signing::fetch_pmus_rest_headers(&sock, "POST", "v1/orders", Duration::from_secs(1)).await.is_err());
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kalshi_orderbook_applies_snapshots_deltas_and_detects_seq_gaps() {
+        let mut ob = KalshiOrderBook::default();
+        let tk = "KXBTC15M-26DEC012130-30";
+
+        let snap = json!({
+            "type": "orderbook_snapshot",
+            "sid": 7,
+            "seq": 10,
+            "msg": {
+                "market_ticker": tk,
+                "yes_dollars_fp": [["0.4000", "10.00"], ["0.4200", "5.00"]],
+                "no_dollars_fp": [["0.5500", "7.00"]]
+            }
+        });
+        match ob.apply_frame(tk, 1_000, &snap) {
+            KalshiBookUpdate::Book(MarketEvent::KalshiPrimaryBook { seq, book, .. }) => {
+                assert_eq!(seq, 10);
+                assert!((book.best_bid_c - 42.0).abs() < 1e-9);
+                assert!((book.best_ask_c - 45.0).abs() < 1e-9);
+                assert!((book.bid_size - 5.0).abs() < 1e-9);
+                assert!((book.ask_size - 7.0).abs() < 1e-9);
+            }
+            other => panic!("expected snapshot Book, got {other:?}"),
+        }
+
+        // seq=11: improve NO bid to 0.5600 -> YES ask drops to 44.00c
+        let d1 = json!({
+            "type": "orderbook_delta", "sid": 7, "seq": 11,
+            "msg": {"market_ticker": tk, "side": "no", "price_dollars": "0.5600", "delta_fp": "4.00"}
+        });
+        match ob.apply_frame(tk, 2_000, &d1) {
+            KalshiBookUpdate::Book(MarketEvent::KalshiPrimaryBook { seq, book, .. }) => {
+                assert_eq!(seq, 11);
+                assert!((book.best_ask_c - 44.0).abs() < 1e-9);
+                assert!((book.ask_size - 4.0).abs() < 1e-9);
+            }
+            other => panic!("expected delta Book, got {other:?}"),
+        }
+
+        // seq=12: cancel top YES bid 0.4200 -> falls back to 0.4000 (qty 10.0)
+        let d2 = json!({
+            "type": "orderbook_delta", "sid": 7, "seq": 12,
+            "msg": {"market_ticker": tk, "side": "yes", "price_dollars": "0.4200", "delta_fp": "-5.00"}
+        });
+        match ob.apply_frame(tk, 3_000, &d2) {
+            KalshiBookUpdate::Book(MarketEvent::KalshiPrimaryBook { book, .. }) => {
+                assert!((book.best_bid_c - 40.0).abs() < 1e-9);
+                assert!((book.bid_size - 10.0).abs() < 1e-9);
+            }
+            other => panic!("expected fallback Book, got {other:?}"),
+        }
+
+        // seq=14 (skipped 13!) -> GapReset and book invalidated!
+        let gap = json!({
+            "type": "orderbook_delta", "sid": 7, "seq": 14,
+            "msg": {"market_ticker": tk, "side": "yes", "price_dollars": "0.4100", "delta_fp": "2.00"}
+        });
+        assert!(matches!(ob.apply_frame(tk, 4_000, &gap), KalshiBookUpdate::GapReset));
+        assert!(ob.top_book().is_none());
+    }
+
+    #[cfg(feature = "live")]
+    #[tokio::test]
+    async fn kalshi_rest_signer_socket_validates_and_signs() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("doppel-kalshi-signer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("orders.sock");
+
+        let listener = UnixListener::bind(&sock).expect("bind unix sock");
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            let mut r = BufReader::new(&mut stream);
+            r.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "sign-rest\tPOST\t/trade-api/v2/portfolio/events/orders\n");
+            stream.write_all(b"k-kid\t1796180000123\tk-sig\n").await.unwrap();
+        });
+
+        let headers = signing::fetch_kalshi_rest_headers(&sock, "POST", "/trade-api/v2/portfolio/events/orders", Duration::from_secs(1))
+            .await
+            .expect("kalshi headers");
+        assert_eq!(
+            headers,
+            vec![
+                ("KALSHI-ACCESS-KEY".into(), "k-kid".into()),
+                ("KALSHI-ACCESS-TIMESTAMP".into(), "1796180000123".into()),
+                ("KALSHI-ACCESS-SIGNATURE".into(), "k-sig".into()),
+            ]
+        );
+        assert!(signing::fetch_kalshi_rest_headers(&sock, "GET", "/v1/account/balances", Duration::from_secs(1)).await.is_err());
 
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);

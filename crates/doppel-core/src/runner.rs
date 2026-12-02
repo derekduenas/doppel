@@ -80,6 +80,8 @@ pub struct CoreConfig {
     pub shock_lock_cooldown_ns: i64,
     /// Maximum interval (ns) allowed between successful venue reconciliations before `KilledReconcileTimeout`.
     pub reconcile_timeout_ns: i64,
+    /// Primary execution venue (`Venue::Pmus` or `Venue::Kalshi`).
+    pub primary_venue: Venue,
 }
 
 impl Default for CoreConfig {
@@ -115,6 +117,7 @@ impl Default for CoreConfig {
             allow_positive_cash_inflow: false,
             shock_lock_cooldown_ns: 10 * NS,
             reconcile_timeout_ns: 5 * NS,
+            primary_venue: Venue::Pmus,
         }
     }
 }
@@ -128,6 +131,16 @@ pub enum MarketEvent {
     },
     /// The PM US feed reconnected: sequence numbering restarts and the old book is void.
     PmusFeedReset {
+        ts_ns: i64,
+    },
+    /// Primary Kalshi WS L2 orderbook (`orderbook_snapshot` + contiguous `orderbook_delta`).
+    KalshiPrimaryBook {
+        ts_ns: i64,
+        seq: u64,
+        book: BookTop,
+    },
+    /// The primary Kalshi WS feed reconnected or hit a sequence gap: old book is void.
+    KalshiFeedReset {
         ts_ns: i64,
     },
     /// Kalshi book of the market closing at `close_s` (UTC seconds), YES prices in cents.
@@ -562,6 +575,65 @@ impl ExecutionCore {
         CoreAction::EmergencyKill { latch: status }
     }
 
+    fn on_primary_feed_reset(&mut self, ts_ns: i64) -> CoreAction {
+        self.seq.reset();
+        self.pmus_book = None;
+        self.book_hist = [None; BOOK_HIST_CAP];
+        self.book_hist_head = 0;
+        self.last_book_hist_ns = i64::MIN / 2;
+        self.needs_book_resync = true;
+        if self.has_resting() {
+            return self.cancel_all(ts_ns, "primary_feed_reconnect");
+        }
+        CoreAction::None
+    }
+
+    fn on_primary_book_event(&mut self, ts_ns: i64, seq: u64, book: BookTop) -> CoreAction {
+        match self.seq.observe(seq) {
+            SeqAction::Duplicate => CoreAction::None,
+            SeqAction::GapCancelAll { .. } | SeqAction::ResetCancelAll { .. } => {
+                // The book stream skipped or restarted: this snapshot is the new baseline, but
+                // everything resting was priced off a book we may have missed updates of.
+                self.pmus_book = Some(book);
+                self.pmus_book_ns = ts_ns;
+                self.book_hist = [None; BOOK_HIST_CAP];
+                self.book_hist_head = 0;
+                self.last_book_hist_ns = i64::MIN / 2;
+                self.record_book_hist(ts_ns, book);
+                self.needs_book_resync = false;
+                if self.has_resting() || !self.resting_cancel_pending {
+                    let reason = match self.cfg.primary_venue {
+                        Venue::Pmus => "pmus_ws_sequence_break",
+                        Venue::Kalshi => "kalshi_ws_sequence_break",
+                    };
+                    return self.cancel_all(ts_ns, reason);
+                }
+                CoreAction::None
+            }
+            SeqAction::Ok => {
+                self.pmus_book = Some(book);
+                self.pmus_book_ns = ts_ns;
+                self.record_book_hist(ts_ns, book);
+                self.needs_book_resync = false;
+                if self.cfg.enable_edge_conv_exit && self.internal_pos.abs() >= 1.0 {
+                    return self.on_timer(ts_ns);
+                }
+                if self.cfg.enable_theta_sweep && self.internal_pos.abs() < 1.0 {
+                    if let Some((t_th, fair_up, th_tte_s, side)) = self.last_theta_tick {
+                        let dt_ns = ts_ns.saturating_sub(t_th);
+                        if dt_ns <= 500_000_000 {
+                            let live_tte_s = th_tte_s - (dt_ns as f64 / NS as f64);
+                            if live_tte_s >= 6.0 {
+                                return self.on_theta_leader(ts_ns, fair_up, live_tte_s, side);
+                            }
+                        }
+                    }
+                }
+                CoreAction::None
+            }
+        }
+    }
+
     pub fn on_event(&mut self, ev: MarketEvent) -> CoreAction {
         let latch = self.risk_latch();
         if latch != RiskLatch::Armed {
@@ -569,25 +641,19 @@ impl ExecutionCore {
         }
         match ev {
             MarketEvent::ReconcileSnapshot { ts_ns, venue, venue_pos, venue_cash_usd } => {
-                let status = match venue {
-                    Venue::Pmus => {
-                        // On PM US, a short Up position (`internal_pos < 0`, opened via `BUY_SHORT` on No)
-                        // locks $1.00/contract collateral relative to short-YES proceeds (`-(1 - p)` vs `+p`).
-                        // Also allow positive-only headroom up to 75% of cumulative PM US fees in case PM US
-                        // credits the 70% API taker rebate inline rather than end-of-day.
-                        let expected_pmus_cash = self.internal_cash_usd - (-self.internal_pos).max(0.0);
-                        self.reconcile.reconcile_with_rebate_headroom(
-                            ts_ns,
-                            self.internal_pos,
-                            venue_pos,
-                            expected_pmus_cash,
-                            venue_cash_usd,
-                            0.75 * self.cum_pmus_fees_usd,
-                        )
-                    }
-                    Venue::Kalshi => {
-                        self.kalshi_reconcile.reconcile(ts_ns, self.kalshi_pos, venue_pos, self.kalshi_cash_usd, venue_cash_usd)
-                    }
+                let status = if venue == self.cfg.primary_venue {
+                    let expected_cash = self.internal_cash_usd - (-self.internal_pos).max(0.0);
+                    let headroom = if venue == Venue::Pmus { 0.75 * self.cum_pmus_fees_usd } else { 0.0 };
+                    self.reconcile.reconcile_with_rebate_headroom(
+                        ts_ns,
+                        self.internal_pos,
+                        venue_pos,
+                        expected_cash,
+                        venue_cash_usd,
+                        headroom,
+                    )
+                } else {
+                    self.kalshi_reconcile.reconcile(ts_ns, self.kalshi_pos, venue_pos, self.kalshi_cash_usd, venue_cash_usd)
                 };
                 if status != RiskLatch::Armed {
                     return self.reconcile_kill(ts_ns, status);
@@ -626,56 +692,33 @@ impl ExecutionCore {
                 CoreAction::None
             }
             MarketEvent::PmusFeedReset { ts_ns } => {
-                self.seq.reset();
-                self.pmus_book = None;
-                self.book_hist = [None; BOOK_HIST_CAP];
-                self.book_hist_head = 0;
-                self.last_book_hist_ns = i64::MIN / 2;
-                self.needs_book_resync = true;
-                if self.has_resting() {
-                    return self.cancel_all(ts_ns, "pmus_feed_reconnect");
+                if self.cfg.primary_venue == Venue::Pmus {
+                    self.on_primary_feed_reset(ts_ns)
+                } else {
+                    CoreAction::None
                 }
-                CoreAction::None
             }
-            MarketEvent::PmusBook { ts_ns, seq, book } => match self.seq.observe(seq) {
-                SeqAction::Duplicate => CoreAction::None,
-                SeqAction::GapCancelAll { .. } | SeqAction::ResetCancelAll { .. } => {
-                    // The book stream skipped or restarted: this snapshot is the new baseline, but
-                    // everything resting was priced off a book we may have missed updates of.
-                    self.pmus_book = Some(book);
-                    self.pmus_book_ns = ts_ns;
-                    self.book_hist = [None; BOOK_HIST_CAP];
-                    self.book_hist_head = 0;
-                    self.last_book_hist_ns = i64::MIN / 2;
-                    self.record_book_hist(ts_ns, book);
-                    self.needs_book_resync = false;
-                    if self.has_resting() || !self.resting_cancel_pending {
-                        return self.cancel_all(ts_ns, "pmus_ws_sequence_break");
-                    }
+            MarketEvent::PmusBook { ts_ns, seq, book } => {
+                if self.cfg.primary_venue == Venue::Pmus {
+                    self.on_primary_book_event(ts_ns, seq, book)
+                } else {
                     CoreAction::None
                 }
-                SeqAction::Ok => {
-                    self.pmus_book = Some(book);
-                    self.pmus_book_ns = ts_ns;
-                    self.record_book_hist(ts_ns, book);
-                    self.needs_book_resync = false;
-                    if self.cfg.enable_edge_conv_exit && self.internal_pos.abs() >= 1.0 {
-                        return self.on_timer(ts_ns);
-                    }
-                    if self.cfg.enable_theta_sweep && self.internal_pos.abs() < 1.0 {
-                        if let Some((t_th, fair_up, th_tte_s, side)) = self.last_theta_tick {
-                            let dt_ns = ts_ns.saturating_sub(t_th);
-                            if dt_ns <= 500_000_000 {
-                                let live_tte_s = th_tte_s - (dt_ns as f64 / NS as f64);
-                                if live_tte_s >= 6.0 {
-                                    return self.on_theta_leader(ts_ns, fair_up, live_tte_s, side);
-                                }
-                            }
-                        }
-                    }
+            }
+            MarketEvent::KalshiFeedReset { ts_ns } => {
+                if self.cfg.primary_venue == Venue::Kalshi {
+                    self.on_primary_feed_reset(ts_ns)
+                } else {
                     CoreAction::None
                 }
-            },
+            }
+            MarketEvent::KalshiPrimaryBook { ts_ns, seq, book } => {
+                if self.cfg.primary_venue == Venue::Kalshi {
+                    self.on_primary_book_event(ts_ns, seq, book)
+                } else {
+                    CoreAction::None
+                }
+            }
             MarketEvent::KalshiBook { ts_ns, close_s, up_ask_c, down_ask_c, mid_up_c } => {
                 self.kalshi = Some((close_s, up_ask_c, down_ask_c));
                 if self.shield.on_lead_tick(ts_ns, mid_up_c) && self.has_resting() {
@@ -850,7 +893,7 @@ impl ExecutionCore {
         }
         let fee = fee_usd.max(0.0);
         let signed = if side == Side::BuyUp { qty } else { -qty };
-        if venue == Venue::Kalshi {
+        if venue != self.cfg.primary_venue {
             self.kalshi_pos += signed;
             self.kalshi_cash_usd -= signed * price_up_c / 100.0 + fee;
             return CoreAction::None;
@@ -1913,5 +1956,66 @@ mod tests {
             }
             other => panic!("expected immediate book-driven PlaceTaker, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn kalshi_primary_venue_trades_on_kalshi_ws_books_and_reconciles_no_collateral() {
+        let mut cfg =
+            CoreConfig { primary_venue: Venue::Kalshi, enable_taker: true, allow_positive_cash_inflow: true, ..CoreConfig::default() };
+        cfg.taker.use_kalshi_fees = true;
+        cfg.taker.adverse_buffer_c = 4.5;
+        cfg.taker.max_qty = 25.0;
+        cfg.taker.max_inventory = 25.0;
+        cfg.taker.min_entry_c = 52.0;
+        cfg.taker.max_entry_c = 88.0;
+        cfg.taker.max_spread_c = 5.0;
+        cfg.taker.min_unpriced_impulse_c = 2.0;
+        let mut core = ExecutionCore::new(cfg, T0);
+
+        // Initial Kalshi balance: $500.00 flat.
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot { ts_ns: T0 + 1, venue: Venue::Kalshi, venue_pos: 0.0, venue_cash_usd: 500.0 }),
+            CoreAction::None
+        );
+        // PM US book frames are ignored when primary_venue == Kalshi.
+        assert_eq!(core.on_event(MarketEvent::PmusBook { ts_ns: T0 + 2, seq: 1, book: book(10.0, 90.0) }), CoreAction::None);
+
+        // Kalshi book 32/35 -> NO ask is 100 - 32 = 68c; perp breakout down (fair_up = 0.24 -> NO fair = 76c)
+        // clears Kalshi fee (~1.56c) with ~6.4c net edge and fires SellUp @ 32.0c!
+        core.on_event(MarketEvent::KalshiPrimaryBook { ts_ns: T0 + 10, seq: 1, book: book(32.0, 35.0) });
+        match core.on_event(MarketEvent::DirectedFairTick {
+            ts_ns: T0 + 15,
+            spine: spine(0.24, 180.0, 0.0),
+            allowed_side: Side::SellUp,
+            impulse_delta_c: 7.5,
+        }) {
+            CoreAction::PlaceTaker(intent) => {
+                assert_eq!(intent.side, Side::SellUp);
+                assert!((intent.limit_c - 32.0).abs() < 1e-9);
+                assert!((intent.qty - 25.0).abs() < 1e-9);
+            }
+            other => panic!("expected Kalshi PlaceTaker(SellUp), got {other:?}"),
+        }
+
+        // Fill 25 NO @ 68c (SellUp @ 32c), Kalshi fee = $0.39 -> cash drops by 25 * $0.68 + $0.39 = $17.39 -> $482.61, pos = -25.
+        core.on_event(MarketEvent::Fill {
+            ts_ns: T0 + 20,
+            venue: Venue::Kalshi,
+            side: Side::SellUp,
+            price_up_c: 32.0,
+            qty: 25.0,
+            fee_usd: 0.39,
+        });
+        assert_eq!(core.internal_pos, -25.0);
+        assert_eq!(
+            core.on_event(MarketEvent::ReconcileSnapshot {
+                ts_ns: T0 + NS,
+                venue: Venue::Kalshi,
+                venue_pos: -25.0,
+                venue_cash_usd: 482.61,
+            }),
+            CoreAction::None
+        );
+        assert_eq!(core.risk_latch(), RiskLatch::Armed);
     }
 }

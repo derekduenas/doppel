@@ -38,11 +38,13 @@ pub struct TakerConfig {
     pub max_entry_c: f64,
     /// Optional IOC cross-tolerance (cents) added to limit price when touch edge clears adverse_buffer_c.
     pub slippage_c: f64,
-    /// Maximum PM US bid-ask spread (cents) permitted for a taker IOC entry (e.g. 3.0c or 4.0c).
+    /// Maximum bid-ask spread (cents) permitted for a taker IOC entry (e.g. 3.0c or 4.0c).
     pub max_spread_c: f64,
     /// When > 0, requires true unpriced spot-impulse gamma (`unpriced_imp_c >= min_unpriced_impulse_c`)
     /// and caps gross edge at `unpriced_imp_c + 0.5c` so static Black-Scholes level disagreement never fires.
     pub min_unpriced_impulse_c: f64,
+    /// When true, uses exact Kalshi quadratic taker fee (`ceil(0.07 * q * p * (1 - p))`) instead of PM US fee.
+    pub use_kalshi_fees: bool,
 }
 
 impl Default for TakerConfig {
@@ -56,7 +58,20 @@ impl Default for TakerConfig {
             slippage_c: 0.0,
             max_spread_c: 99.0,
             min_unpriced_impulse_c: 0.0,
+            use_kalshi_fees: false,
         }
+    }
+}
+
+#[inline]
+fn venue_taker_fee_cents(use_kalshi: bool, entry_c: f64, qty: f64, now_ns: i64) -> f64 {
+    if qty <= 0.0 {
+        return 0.0;
+    }
+    if use_kalshi {
+        100.0 * kalshi_taker_fee_usd(entry_c / 100.0, qty) / qty
+    } else {
+        pmus_taker_fee_cents(entry_c / 100.0, qty, now_ns)
     }
 }
 
@@ -108,7 +123,7 @@ fn eval_taker_side(cfg: &TakerConfig, p: SideProbe, unpriced_impulse_c: Option<f
     let gross_edge_c =
         if cfg.min_unpriced_impulse_c > 0.0 { p.raw_gross_c.min(unpriced_impulse_c.unwrap_or(0.0) + 0.5) } else { p.raw_gross_c };
     let fee_qty = ref_qty.min(p.touch_size).max(1.0);
-    let probe_fee_c = pmus_taker_fee_cents(p.entry_c / 100.0, fee_qty, now_ns);
+    let probe_fee_c = venue_taker_fee_cents(cfg.use_kalshi_fees, p.entry_c, fee_qty, now_ns);
     let probe_net_c = gross_edge_c - probe_fee_c;
     if probe_net_c < cfg.adverse_buffer_c {
         return None;
@@ -120,7 +135,7 @@ fn eval_taker_side(cfg: &TakerConfig, p: SideProbe, unpriced_impulse_c: Option<f
     if qty < 1.0 {
         return None;
     }
-    let mut fee_c = pmus_taker_fee_cents(p.entry_c / 100.0, qty, now_ns);
+    let mut fee_c = venue_taker_fee_cents(cfg.use_kalshi_fees, p.entry_c, qty, now_ns);
     let mut net_edge_c = gross_edge_c - fee_c;
     let mut dyn_slip = (net_edge_c - 2.0).floor().clamp(0.0, cfg.slippage_c.max(0.0));
     if dyn_slip < 1.0 && qty > p.touch_size {
@@ -128,7 +143,7 @@ fn eval_taker_side(cfg: &TakerConfig, p: SideProbe, unpriced_impulse_c: Option<f
         if qty < 1.0 {
             return None;
         }
-        fee_c = pmus_taker_fee_cents(p.entry_c / 100.0, qty, now_ns);
+        fee_c = venue_taker_fee_cents(cfg.use_kalshi_fees, p.entry_c, qty, now_ns);
         net_edge_c = gross_edge_c - fee_c;
         dyn_slip = (net_edge_c - 2.0).floor().clamp(0.0, cfg.slippage_c.max(0.0));
     }
@@ -212,17 +227,26 @@ pub struct ThetaSweepConfig {
     pub min_entry_c: f64,
     /// Maximum leader contract price in cents (e.g. 95.0c).
     pub max_entry_c: f64,
-    /// Minimum net edge (cents) AFTER full post-Dec-31 base fee (`0.0695 * p * (1 - p)`).
+    /// Minimum net edge (cents) AFTER full un-rebated fee (`0.0695` PM US or `0.07` Kalshi).
     pub min_net_edge_post31_c: f64,
-    /// Maximum bid-ask spread (cents) allowed on PM US (e.g. 5.0c).
+    /// Maximum bid-ask spread (cents) allowed on book (e.g. 5.0c).
     pub max_spread_c: f64,
     /// Maximum IOC cross tolerance (cents) above touch (e.g. 1.0c).
     pub max_slip_c: f64,
+    /// When true, evaluates exact Kalshi quadratic taker fee (`0.07 * q * p * (1 - p)`).
+    pub use_kalshi_fees: bool,
 }
 
 impl Default for ThetaSweepConfig {
     fn default() -> Self {
-        Self { min_entry_c: 65.0, max_entry_c: 95.0, min_net_edge_post31_c: 4.0, max_spread_c: 5.0, max_slip_c: 1.0 }
+        Self {
+            min_entry_c: 65.0,
+            max_entry_c: 95.0,
+            min_net_edge_post31_c: 4.0,
+            max_spread_c: 5.0,
+            max_slip_c: 1.0,
+            use_kalshi_fees: false,
+        }
     }
 }
 
@@ -268,7 +292,7 @@ pub fn eval_theta_leader_sweep(
     if qty < 1.0 {
         return None;
     }
-    let full_fee_c = pmus_taker_fee_cents(entry_c / 100.0, qty, crate::fair_spine::REBATE_CUTOFF_NS + 1);
+    let full_fee_c = venue_taker_fee_cents(tcfg.use_kalshi_fees, entry_c, qty, crate::fair_spine::REBATE_CUTOFF_NS + 1);
     let net_edge_c = raw_gross_c - full_fee_c;
     if net_edge_c < tcfg.min_net_edge_post31_c {
         return None;
@@ -476,6 +500,7 @@ mod tests {
             slippage_c: 2.0,
             max_spread_c: 4.0,
             min_unpriced_impulse_c: 2.5,
+            ..TakerConfig::default()
         };
         let buy_intent = eval_taker_snipe_impulse(&cfg_sweep, 0.56, &book, 0.0, t0, Some(Side::BuyUp), Some(4.5))
             .expect("BuyUp should trigger with 4.5c unpriced impulse");
@@ -513,5 +538,41 @@ mod tests {
         // Below 65c leader floor (58c ask) -> rejected even with large edge.
         let book_mid = BookTop { best_bid_c: 56.0, best_ask_c: 58.0, bid_size: 20.0, ask_size: 20.0 };
         assert!(eval_theta_leader_sweep(&tcfg, &taker_cfg, 0.70, &book_mid, 0.0, Side::BuyUp).is_none());
+    }
+
+    #[test]
+    fn kalshi_fee_schedule_gates_taker_and_theta_edges() {
+        let mut tcfg = TakerConfig {
+            adverse_buffer_c: 4.5,
+            max_qty: 25.0,
+            max_inventory: 25.0,
+            min_entry_c: 52.0,
+            max_entry_c: 88.0,
+            slippage_c: 0.0,
+            max_spread_c: 5.0,
+            min_unpriced_impulse_c: 2.0,
+            use_kalshi_fees: true,
+        };
+        let book = BookTop { best_bid_c: 68.0, best_ask_c: 70.0, bid_size: 50.0, ask_size: 50.0 };
+        // At 70c, q=25 Kalshi fee = ceil(0.07 * 25 * 0.7 * 0.3 * 100)/100 = $0.37 => 1.48c/sh.
+        // Fair = 76.2c => gross = 6.2c => net = 4.72c >= 4.5c -> FIRES!
+        let ok = eval_taker_snipe_impulse(&tcfg, 0.762, &book, 0.0, 0, Some(Side::BuyUp), Some(6.5)).expect("clears Kalshi fee");
+        assert!((ok.net_edge_c - 4.72).abs() < 1e-6);
+        assert!((ok.limit_c - 70.0).abs() < 1e-9);
+        // Fair = 75.5c => gross = 5.5c => net = 4.02c < 4.5c -> REJECTED!
+        assert!(eval_taker_snipe_impulse(&tcfg, 0.755, &book, 0.0, 0, Some(Side::BuyUp), Some(6.5)).is_none());
+
+        tcfg.use_kalshi_fees = true;
+        let th_cfg = ThetaSweepConfig {
+            use_kalshi_fees: true,
+            min_entry_c: 50.0,
+            max_entry_c: 88.0,
+            min_net_edge_post31_c: 4.5,
+            max_spread_c: 5.0,
+            max_slip_c: 0.0,
+        };
+        assert!(eval_theta_leader_sweep(&th_cfg, &tcfg, 0.755, &book, 0.0, Side::BuyUp).is_none());
+        let th_ok = eval_theta_leader_sweep(&th_cfg, &tcfg, 0.765, &book, 0.0, Side::BuyUp).expect("theta clears Kalshi fee");
+        assert!((th_ok.limit_c - 70.0).abs() < 1e-9);
     }
 }

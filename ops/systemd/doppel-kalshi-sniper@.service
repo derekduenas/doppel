@@ -1,0 +1,37 @@
+[Unit]
+Description=DOPPEL v4 Kalshi Autonomous 15m Sniper (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=doppel
+WorkingDirectory=/opt/doppel
+Environment=PYTHONUNBUFFERED=1
+Environment=SNIPER_MODE=shadow
+Environment=SNIPER_QTY=25
+Environment=SNIPER_DAILY_STOP_USD=60
+Environment=SNIPER_EXTRA_ARGS=
+EnvironmentFile=-/etc/doppel/sniper/%i.env
+LoadCredential=kalshi-profile.json:/etc/edge-engine/riskd/kalshi-production-readonly.json
+ExecStart=/opt/doppel/.venv/bin/python /opt/doppel/ops/run_kalshi_sniper.py \
+  --preset %i \
+  --mode ${SNIPER_MODE} \
+  --qty ${SNIPER_QTY} \
+  --daily-loss-stop-usd ${SNIPER_DAILY_STOP_USD} \
+  --binary /opt/doppel-bin/doppel-core-exec \
+  --state-dir /var/lib/doppel/kalshi \
+  --kill-file /var/lib/doppel/kalshi/KILL \
+  $SNIPER_EXTRA_ARGS
+Restart=on-failure
+RestartPreventExitStatus=2 10 11
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/doppel/riskd
+ReadWritePaths=/var/lib/doppel -/run/kalshi-riskd-order-signer
+
+[Install]
+WantedBy=multi-user.target

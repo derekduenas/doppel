@@ -20,12 +20,13 @@
 use serde_json::{json, Value};
 
 use crate::engines::Side;
-use crate::fair_spine::{round_cent_half_even, PMUS_BASE_TAKER_COEF};
+use crate::fair_spine::{kalshi_taker_fee_usd, round_cent_half_even, PMUS_BASE_TAKER_COEF};
 use crate::runner::MarketEvent;
 use crate::venue_oms::{PmusIntent, TimeInForce, Venue, VenueWireCommand, WireCtx};
 
 pub const PMUS_REST_BASE: &str = "https://api.polymarket.us";
 pub const KALSHI_REST_BASE: &str = "https://api.elections.kalshi.com";
+pub const KALSHI_TRADE_REST_BASE: &str = "https://external-api.kalshi.com";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HttpWireRequest {
@@ -223,7 +224,7 @@ pub fn parse_reconcile_snapshot(
             let arr = positions.get("market_positions").and_then(|p| p.as_array()).ok_or("missing market_positions")?;
             let mut pos = 0.0;
             for row in arr.iter().filter(|r| r.get("ticker").and_then(|t| t.as_str()) == Some(market_id)) {
-                pos += row.get("position_fp").and_then(num).ok_or("malformed position_fp")?;
+                pos += row.get("position_fp").or_else(|| row.get("position")).and_then(num).ok_or("malformed position_fp")?;
             }
             (pos, cash)
         }
@@ -334,6 +335,33 @@ pub fn parse_pmus_order_fill(intent: PmusIntent, limit_c: f64, ts_ns: i64, resp:
     Some(MarketEvent::Fill { ts_ns, venue: Venue::Pmus, side, price_up_c, qty, fee_usd })
 }
 
+/// Parse an immediate fill from a Kalshi `POST /trade-api/v2/portfolio/events/orders` JSON response
+/// into [`MarketEvent::Fill`]. Returns `None` when zero contracts filled (shadow mode or IOC miss).
+pub fn parse_kalshi_order_fill(buy: bool, limit_c: f64, ts_ns: i64, resp: &Value) -> Option<MarketEvent> {
+    let root = resp.get("order").unwrap_or(resp);
+    let qty = root.get("fill_count").or_else(|| root.get("fill_count_fp")).and_then(num).unwrap_or(0.0);
+    if !(qty.is_finite() && qty > 0.0) {
+        return None;
+    }
+    let side = if buy { Side::BuyUp } else { Side::SellUp };
+    let avg_px_c = root
+        .get("average_fill_price")
+        .or_else(|| root.get("avg_fill_price"))
+        .and_then(num)
+        .map(|p| if p <= 1.0 { p * 100.0 } else { p })
+        .filter(|&px_c| px_c.is_finite() && ((buy && px_c <= limit_c + 1e-4) || (!buy && px_c >= limit_c - 1e-4)))
+        .unwrap_or(limit_c)
+        .clamp(0.01, 99.99);
+    let contract_px = (if buy { avg_px_c } else { 100.0 - avg_px_c }) / 100.0;
+    let fee_usd = root
+        .get("average_fee_paid")
+        .and_then(num)
+        .map(|f| (f * qty).max(0.0))
+        .or_else(|| root.get("taker_fees_dollars").and_then(num).map(|f| f.max(0.0)))
+        .unwrap_or_else(|| kalshi_taker_fee_usd(contract_px, qty));
+    Some(MarketEvent::Fill { ts_ns, venue: Venue::Kalshi, side, price_up_c: avg_px_c, qty, fee_usd })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +369,7 @@ mod tests {
 
     fn ctx() -> WireCtx {
         WireCtx {
+            primary_venue: Venue::Pmus,
             pmus_slug: "cpc-btc-updown-15m-2026-11-30-0100z".into(),
             kalshi_ticker: Some("KXBTC15M-26NOV292015-15".into()),
             inv_up: 0.0,
@@ -512,6 +541,59 @@ mod tests {
                 assert!((price_up_c - 66.0).abs() < 1e-6);
                 assert!((fee_usd - 0.23).abs() < 1e-6);
             }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_kalshi_ioc_order_fills_and_legacy_position_field() {
+        assert!(parse_kalshi_order_fill(true, 62.0, 1, &json!({"shadow_recorded": true})).is_none());
+        assert!(
+            parse_kalshi_order_fill(true, 62.0, 1, &json!({"order_id": "abc", "fill_count": "0.00", "remaining_count": "0.00"})).is_none()
+        );
+
+        // YES bid fill with average_fill_price & average_fee_paid.
+        let yes_resp = json!({
+            "order_id": "k1",
+            "fill_count": "25.00",
+            "remaining_count": "0.00",
+            "average_fill_price": "0.6100",
+            "average_fee_paid": "0.0168",
+            "ts_ms": 1796180000000i64
+        });
+        match parse_kalshi_order_fill(true, 62.0, 7, &yes_resp).expect("kalshi YES fill") {
+            MarketEvent::Fill { venue, side, price_up_c, qty, fee_usd, .. } => {
+                assert_eq!(venue, Venue::Kalshi);
+                assert_eq!(side, Side::BuyUp);
+                assert!((price_up_c - 61.0).abs() < 1e-6);
+                assert!((qty - 25.0).abs() < 1e-6);
+                assert!((fee_usd - 0.42).abs() < 1e-6);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // NO buy (YES ask at 30.0c -> buying NO at 70.0c) without explicit fee falls back to ceil(0.07*q*p*(1-p)).
+        let no_resp = json!({
+            "order": {
+                "fill_count_fp": "10.00",
+                "average_fill_price": "0.3000"
+            }
+        });
+        match parse_kalshi_order_fill(false, 30.0, 8, &no_resp).expect("kalshi NO fill") {
+            MarketEvent::Fill { venue, side, price_up_c, qty, fee_usd, .. } => {
+                assert_eq!(venue, Venue::Kalshi);
+                assert_eq!(side, Side::SellUp);
+                assert!((price_up_c - 30.0).abs() < 1e-6);
+                assert!((qty - 10.0).abs() < 1e-6);
+                // ceil(0.07 * 10 * 0.30 * 0.70 * 100) / 100 = ceil(14.7) / 100 = $0.15
+                assert!((fee_usd - 0.15).abs() < 1e-6);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let kp_legacy = json!({"market_positions": [{"ticker": "KXBTC15M-26NOV292015-15", "position": -12}]});
+        match parse_reconcile_snapshot(Venue::Kalshi, "KXBTC15M-26NOV292015-15", 1, &kp_legacy, &json!({"balance": 50000})).unwrap() {
+            MarketEvent::ReconcileSnapshot { venue_pos, venue_cash_usd, .. } => assert_eq!((venue_pos, venue_cash_usd), (-12.0, 500.0)),
             other => panic!("{other:?}"),
         }
     }
