@@ -9,8 +9,8 @@ User=doppel
 WorkingDirectory=/opt/doppel
 Environment=PYTHONUNBUFFERED=1
 Environment=SNIPER_MODE=shadow
-Environment=SNIPER_QTY=25
-Environment=SNIPER_DAILY_STOP_USD=60
+Environment=SNIPER_QTY=10
+Environment=SNIPER_DAILY_STOP_USD=20
 Environment=SNIPER_EXTRA_ARGS=
 EnvironmentFile=-/etc/doppel/sniper/%i.env
 LoadCredential=kalshi-profile.json:/etc/edge-engine/riskd/kalshi-production-readonly.json

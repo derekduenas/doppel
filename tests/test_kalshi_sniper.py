@@ -125,7 +125,30 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
     assert "--kalshi-dip-hunter" in shadow_cmd
     assert "--perp-only-trigger" in shadow_cmd
     assert shadow_cmd[shadow_cmd.index("--taker-slippage-c") + 1] == "0"
+    assert shadow_cmd[shadow_cmd.index("--spot-min-thresh-bps") + 1] == "2.5"
+    assert shadow_cmd[shadow_cmd.index("--spot-sigma-mult") + 1] == "1.15"
+    assert shadow_cmd[shadow_cmd.index("--taker-adverse-buffer-c") + 1] == "3.5"
+    assert shadow_cmd[shadow_cmd.index("--taker-max-entry-c") + 1] == "90"
     assert "--live-ws" in shadow_cmd
+
+    sol_preset = sniper.KALSHI_PRESETS["kxsol15m"]
+    sol_win = sniper.KalshiMarketWindow(ticker="KXSOL15M-26DEC02-B72", floor_strike=72.5, open_s=1000, close_s=1900)
+    sol_cmd = sniper.build_exec_command(
+        binary=tmp_path / "doppel-core-exec",
+        mode="shadow",
+        window=sol_win,
+        preset=sol_preset,
+        qty=10.0,
+        max_run_ms=50000,
+        kill_file=tmp_path / "KILL",
+        journal_path=tmp_path / "sol.jsonl",
+        shock_lock_file=tmp_path / "shock.lock",
+        shock_lock_cooldown_ms=15000,
+    )
+    assert sol_cmd[sol_cmd.index("--spot-product") + 1] == "SOL-USD"
+    assert sol_cmd[sol_cmd.index("--spot-impulse-delay-ms") + 1] == "25"
+    assert sol_cmd[sol_cmd.index("--shock-lock-file") + 1] == str(tmp_path / "shock.lock")
+    assert set(sniper.KALSHI_PRESETS.keys()) == {"kxbtc15m", "kxsol15m", "kxeth15m", "kxxrp15m"}
 
     with pytest.raises(ValueError):
         sniper.build_exec_command(
