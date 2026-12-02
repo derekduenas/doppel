@@ -52,7 +52,9 @@ def _write_tape(root, windows, *, flip=False, seed=7):
         for tok, a, b in ((up, m0, m1), (dn, 1 - m0, 1 - m1)):
             clob += [((s + 1) * NS, _book(tok, mk, a, (s + 1) * NS)), ((s + 100) * NS, _book(tok, mk, b, (s + 100) * NS)),
                      ((s + 299) * NS, _book(tok, mk, b, (s + 299) * NS))]
-        outcomes[up], outcomes[dn] = {"outcome": int(J > 0)}, {"outcome": int(J < 0)}
+        received = (s + 301) * NS
+        outcomes[up] = {"outcome": int(J > 0), "outcome_received_ns": received}
+        outcomes[dn] = {"outcome": int(J < 0), "outcome_received_ns": received}
         riser, faller = (up, 0) if J > 0 else (dn, 1), (dn, 1) if J > 0 else (up, 0)
         mid0 = {up: m0, dn: 1 - m0}
         mid1 = {up: m1, dn: 1 - m1}
@@ -177,14 +179,14 @@ def test_volume_matches_v1_scan(tape):
 
 def test_stream_marks_equal_markout_intl_paths(tape):
     root, tokens = tape
-    outc = cv.load_outcomes(tokens)
+    outc = cv.load_outcomes(tokens.read_bytes(), FREEZE * NS)
     fills = {}
     for f in cv.period_a_fills(root, FREEZE):
         if f.wallet == SNIPERS[1] and f.start < T0 + 3000:
             mf = mo.Fill(f.token, f.tw, "buy" if f.side == "BUY" else "sell", f.price, f.size, f.fee, None, "receive")
             fills.setdefault(f.token, []).append((mf, f.wallet, f.slug, f.start, f.end))
     got = {(r[0].key, r[0].t_ns): m for r, m in cv.stream_marks(root, "clob_btc_5m", T0, FREEZE, fills, outc)}
-    meta = {t: {"outcome": outc[t], "end": rows[0][4]} for t, rows in fills.items()}
+    meta = {t: {"outcome": outc[t].payout, "end": rows[0][4]} for t, rows in fills.items()}
     paths, _ = mo.intl_paths(root, "clob_btc_5m", T0, T0 + 3600, set(fills), meta)
     assert len(got) == 10
     for tok, rows in fills.items():
@@ -288,7 +290,8 @@ def test_stream_marks_parity_with_resets_deltas_and_prints(tmp_path):
     w.close()
     fills = {tok: [(mo.Fill(tok, (s + t) * NS, side, 0.5, 2.0, 0.0, None, "receive"), "w", "slug", s, s + 300)
                    for t, side in ((40, "buy"), (49, "sell"), (55, "buy"), (65, "buy"), (75, "sell"), (130, "buy"))]}
-    got = [(r[0].t_ns, m) for r, m in cv.stream_marks(root, "clob_btc_5m", T0, T0 + 3600, fills, {tok: 1})]
+    outcomes = {tok: cv.OutcomeReceipt(1, (s + 301) * NS)}
+    got = [(r[0].t_ns, m) for r, m in cv.stream_marks(root, "clob_btc_5m", T0, T0 + 3600, fills, outcomes)]
     paths, _ = mo.intl_paths(root, "clob_btc_5m", T0, T0 + 3600, {tok}, {tok: {"outcome": 1, "end": s + 300}})
     ref = [(f.t_ns, {k: v for k, v in mo.marks(f, paths[tok], cv.HORIZONS, fair=False)["mid"].items() if k in cv.HK})
            for f, *_ in fills[tok]]
@@ -296,3 +299,32 @@ def test_stream_marks_parity_with_resets_deltas_and_prints(tmp_path):
     by_t = dict(got)
     assert by_t[(s + 55) * NS]["2s"] is not None and by_t[(s + 55) * NS]["10s"] is None   # +10 s is in the gap
     assert by_t[(s + 49) * NS]["10s"] == pytest.approx(50.0 - 51.0)     # sold at 50; 0.49 / 0.53 -> mid 51
+
+
+@pytest.mark.parametrize("jsonl", [False, True])
+def test_settlement_marks_need_local_pre_freeze_outcome_receipt(tmp_path, jsonl):
+    root = tmp_path / "tape"
+    s, end, freeze_s = T0, T0 + 300, T0 + 3600
+    timestamps = {"available": (end + 25) * NS, "untimestamped": None, "at_cutoff": freeze_s * NS,
+                  "late": (freeze_s + 1) * NS, "premature": end * NS - 1}
+    rows = {tok: {"outcome": 1, "outcome_received_ns": received} for tok, received in timestamps.items()}
+    if jsonl:
+        raw = b"".join(orjson.dumps({"token": tok, "status": "resolved", "payout": row["outcome"],
+                                      "outcome_received_ns": row["outcome_received_ns"]}) + b"\n"
+                       for tok, row in rows.items())
+    else:
+        raw = orjson.dumps(rows)
+    outcomes = cv.load_outcomes(raw, freeze_s * NS)
+    assert set(outcomes) == {"available", "premature"}
+    writer = SegmentWriter(root, "clob_btc_5m")
+    for second in (end - 5, end - 1):
+        for tok in timestamps:
+            writer.append(_book(tok, f"m-{tok}", 0.56, second * NS), tw=second * NS)
+    writer.close()
+    fills = {tok: [(mo.Fill(tok, (end - 5) * NS, "buy", 0.5, 2.0, 0.0, None, "receive"),
+                    "w", "slug", s, end)] for tok in timestamps}
+    markouts = {r[0].key: marked for r, marked in cv.stream_marks(root, "clob_btc_5m", s, freeze_s, fills, outcomes)}
+    assert all(m["2s"] == pytest.approx(6.0) for m in markouts.values())
+    assert markouts["available"]["10s"] == pytest.approx(50.0)
+    assert markouts["available"]["60s"] == pytest.approx(50.0)
+    assert all(m[h] is None for tok, m in markouts.items() if tok != "available" for h in ("10s", "60s"))

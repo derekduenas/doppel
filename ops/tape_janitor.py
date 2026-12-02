@@ -158,6 +158,9 @@ def policy_prune(policy: dict, audit_path: Path, floor_gib: int = 12, *, max_fil
                                                                legacy=False, dry_run=dry_run)
                 if not allowed or day in protected():
                     continue
+                archived = storage.archive_owns(cls)
+                if archived and receipt is None:
+                    raise ValueError(f"archive-owned segment has no sealed hourly receipt: {name}/{path}")
                 if dry_run:
                     result["ready"].append(f"{name}/{path}")
                     continue
@@ -165,7 +168,7 @@ def policy_prune(policy: dict, audit_path: Path, floor_gib: int = 12, *, max_fil
                 if (checksum != identity["sha256"]
                         or storage.remote_digest(policy, cls, key, stamp[2]) != checksum):
                     raise ValueError(f"SHA-256 mismatch: {name}/{path}")
-                if storage.archive_owns(cls):
+                if archived:
                     _, receipt_key, record_key, record, _ = cold.manifest_objects(identity, receipt)
                     if storage.remote_digest(policy, cls, record_key, len(record)) != cold.sha(record):
                         raise ValueError(f"remote archive manifest hash mismatch: {name}/{path}")
