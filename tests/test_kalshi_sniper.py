@@ -122,13 +122,18 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
     )
     assert "--venue" in shadow_cmd and shadow_cmd[shadow_cmd.index("--venue") + 1] == "kalshi"
     assert "--kalshi-twap-mode" in shadow_cmd
-    assert "--kalshi-dip-hunter" in shadow_cmd
+    assert "--enable-theta-sweep" in shadow_cmd
+    assert "--enable-taker" not in shadow_cmd
+    assert "--kalshi-dip-hunter" not in shadow_cmd
     assert "--perp-only-trigger" in shadow_cmd
     assert shadow_cmd[shadow_cmd.index("--taker-slippage-c") + 1] == "0"
-    assert shadow_cmd[shadow_cmd.index("--spot-min-thresh-bps") + 1] == "2.5"
-    assert shadow_cmd[shadow_cmd.index("--spot-sigma-mult") + 1] == "1.15"
-    assert shadow_cmd[shadow_cmd.index("--taker-adverse-buffer-c") + 1] == "3.5"
-    assert shadow_cmd[shadow_cmd.index("--taker-max-entry-c") + 1] == "90"
+    assert shadow_cmd[shadow_cmd.index("--theta-max-tte-s") + 1] == "58"
+    assert shadow_cmd[shadow_cmd.index("--theta-min-entry-c") + 1] == "52"
+    assert shadow_cmd[shadow_cmd.index("--theta-max-entry-c") + 1] == "92"
+    assert shadow_cmd[shadow_cmd.index("--theta-min-edge-c") + 1] == "4.5"
+    assert shadow_cmd[shadow_cmd.index("--theta-max-slip-c") + 1] == "0"
+    assert shadow_cmd[shadow_cmd.index("--theta-sigma-scale") + 1] == "1"
+    assert shadow_cmd[shadow_cmd.index("--brti-bias-bps") + 1] == "0"
     assert "--enable-synthetic-l2-brti" in shadow_cmd
     assert "--live-ws" in shadow_cmd
 

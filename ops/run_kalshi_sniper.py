@@ -50,14 +50,16 @@ class KalshiPreset:
     taker_max_spread_c: float = 5.0
     taker_cooldown_ms: int = 300_000
     taker_min_unpriced_imp_c: float = 1.5
-    theta_max_tte_s: float = 52.0
-    theta_min_dist_bps: float = 1.5
-    theta_min_entry_c: float = 50.0
-    theta_max_entry_c: float = 88.0
+    enable_k3_mid: bool = False
+    dip_hunter_only: bool = False
+    theta_max_tte_s: float = 58.0
+    theta_min_dist_bps: float = 0.0
+    theta_min_entry_c: float = 52.0
+    theta_max_entry_c: float = 92.0
     theta_min_edge_c: float = 4.5
     theta_max_spread_c: float = 5.0
-    theta_sigma_scale: float = 0.75
-    brti_bias_bps: float = 0.6
+    theta_sigma_scale: float = 1.0
+    brti_bias_bps: float = 0.0
     reconcile_interval_ms: int = 10_000
     reconcile_timeout_ms: int = 35_000
     impulse_delay_ms: int = 0
@@ -86,8 +88,6 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_min_thresh_bps=4.5,
         spot_sigma_mult=1.25,
         taker_adverse_buffer_c=4.0,
-        theta_min_dist_bps=2.5,
-        brti_bias_bps=1.2,
         impulse_delay_ms=25,
     ),
     "kxeth15m": KalshiPreset(
@@ -100,8 +100,7 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_min_thresh_bps=3.8,
         spot_sigma_mult=1.25,
         taker_adverse_buffer_c=4.0,
-        theta_min_dist_bps=3.5,
-        brti_bias_bps=1.2,
+        theta_min_edge_c=5.5,
         impulse_delay_ms=35,
     ),
     "kxxrp15m": KalshiPreset(
@@ -114,8 +113,7 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_min_thresh_bps=5.0,
         spot_sigma_mult=1.30,
         taker_adverse_buffer_c=4.5,
-        theta_min_dist_bps=4.5,
-        brti_bias_bps=1.5,
+        theta_min_edge_c=4.5,
         impulse_delay_ms=45,
     ),
 }
@@ -373,14 +371,12 @@ def build_exec_command(
         mode,
         "--kalshi-ticker",
         window.ticker,
-        "--enable-taker",
         "--enable-theta-sweep",
         "--enable-binance-lead",
         "--enable-endgame-hold",
         "--allow-positive-cash-inflow",
         "--spot-trend-align",
         "--kalshi-twap-mode",
-        "--kalshi-dip-hunter",
         "--perp-only-trigger",
         "--brti-bias-bps",
         f"{preset.brti_bias_bps:g}",
@@ -420,6 +416,8 @@ def build_exec_command(
         f"{preset.theta_min_edge_c:g}",
         "--theta-max-spread-c",
         f"{preset.theta_max_spread_c:g}",
+        "--theta-max-slip-c",
+        "0",
         "--theta-sigma-scale",
         f"{preset.theta_sigma_scale:g}",
         "--window-open-usd",
@@ -449,6 +447,10 @@ def build_exec_command(
         "--journal",
         str(journal_path),
     ]
+    if preset.enable_k3_mid:
+        cmd.append("--enable-taker")
+    if preset.dip_hunter_only:
+        cmd.append("--kalshi-dip-hunter")
     if live_ws:
         cmd.append("--live-ws")
     if preset.enable_synthetic_l2_brti:
