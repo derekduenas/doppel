@@ -401,6 +401,7 @@ async fn main() -> ExitCode {
                 dip_hunter_only: args.iter().any(|a| a == "--kalshi-dip-hunter"),
                 perp_only_trigger: args.iter().any(|a| a == "--perp-only-trigger"),
                 brti_bias_bps,
+                enable_synthetic_l2_brti: args.iter().any(|a| a == "--enable-synthetic-l2-brti"),
             })
         }
         (Ok(None), Ok(None)) => None,

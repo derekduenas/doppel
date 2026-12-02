@@ -129,6 +129,7 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
     assert shadow_cmd[shadow_cmd.index("--spot-sigma-mult") + 1] == "1.15"
     assert shadow_cmd[shadow_cmd.index("--taker-adverse-buffer-c") + 1] == "3.5"
     assert shadow_cmd[shadow_cmd.index("--taker-max-entry-c") + 1] == "90"
+    assert "--enable-synthetic-l2-brti" in shadow_cmd
     assert "--live-ws" in shadow_cmd
 
     sol_preset = sniper.KALSHI_PRESETS["kxsol15m"]
@@ -146,6 +147,7 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
         shock_lock_cooldown_ms=15000,
     )
     assert sol_cmd[sol_cmd.index("--spot-product") + 1] == "SOL-USD"
+    assert "--enable-synthetic-l2-brti" not in sol_cmd
     assert sol_cmd[sol_cmd.index("--spot-impulse-delay-ms") + 1] == "25"
     assert sol_cmd[sol_cmd.index("--shock-lock-file") + 1] == str(tmp_path / "shock.lock")
     assert set(sniper.KALSHI_PRESETS.keys()) == {"kxbtc15m", "kxsol15m", "kxeth15m", "kxxrp15m"}

@@ -61,6 +61,7 @@ class KalshiPreset:
     reconcile_interval_ms: int = 10_000
     reconcile_timeout_ms: int = 35_000
     impulse_delay_ms: int = 0
+    enable_synthetic_l2_brti: bool = False
     default_qty: float = 10.0
 
 
@@ -73,6 +74,7 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         sigma_floor_bps=1.80,
         sigma_ceil_bps=6.00,
         impulse_delay_ms=0,
+        enable_synthetic_l2_brti=True,
     ),
     "kxsol15m": KalshiPreset(
         name="kxsol15m",
@@ -449,6 +451,8 @@ def build_exec_command(
     ]
     if live_ws:
         cmd.append("--live-ws")
+    if preset.enable_synthetic_l2_brti:
+        cmd.append("--enable-synthetic-l2-brti")
     if preset.impulse_delay_ms > 0:
         cmd += ["--spot-impulse-delay-ms", str(preset.impulse_delay_ms)]
     if shock_lock_file is not None:
