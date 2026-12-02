@@ -413,7 +413,9 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    #[cfg_attr(not(feature = "live"), allow(unused_variables))]
     let kalshi_signer_sock = flag(&args, "--kalshi-signer-sock").map(PathBuf::from);
+    #[cfg_attr(not(feature = "live"), allow(unused_variables))]
     let kalshi_cred_file = flag(&args, "--kalshi-cred-file").map(PathBuf::from).or_else(|| {
         std::env::var_os("CREDENTIALS_DIRECTORY").map(|d| PathBuf::from(d).join("kalshi-profile.json")).filter(|p| p.is_file())
     });
