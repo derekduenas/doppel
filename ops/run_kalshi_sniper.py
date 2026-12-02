@@ -60,8 +60,8 @@ class KalshiPreset:
     theta_max_spread_c: float = 5.0
     theta_sigma_scale: float = 1.0
     brti_bias_bps: float = 0.0
-    reconcile_interval_ms: int = 11_300
-    reconcile_timeout_ms: int = 45_000
+    reconcile_interval_ms: int = 17_300
+    reconcile_timeout_ms: int = 60_000
     impulse_delay_ms: int = 0
     enable_synthetic_l2_brti: bool = False
     default_qty: float = 10.0
@@ -75,7 +75,8 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         sigma_bps=2.2,
         sigma_floor_bps=1.80,
         sigma_ceil_bps=6.00,
-        reconcile_interval_ms=11_300,
+        reconcile_interval_ms=17_300,
+        reconcile_timeout_ms=60_000,
         impulse_delay_ms=0,
         enable_synthetic_l2_brti=True,
     ),
@@ -89,7 +90,8 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_min_thresh_bps=4.5,
         spot_sigma_mult=1.25,
         taker_adverse_buffer_c=4.0,
-        reconcile_interval_ms=13_700,
+        reconcile_interval_ms=23_900,
+        reconcile_timeout_ms=75_000,
         impulse_delay_ms=25,
     ),
     "kxeth15m": KalshiPreset(
@@ -103,7 +105,8 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_sigma_mult=1.25,
         taker_adverse_buffer_c=4.0,
         theta_min_edge_c=5.5,
-        reconcile_interval_ms=12_700,
+        reconcile_interval_ms=19_700,
+        reconcile_timeout_ms=65_000,
         impulse_delay_ms=35,
     ),
     "kxxrp15m": KalshiPreset(
@@ -117,7 +120,8 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         spot_sigma_mult=1.30,
         taker_adverse_buffer_c=4.5,
         theta_min_edge_c=4.5,
-        reconcile_interval_ms=14_900,
+        reconcile_interval_ms=29_300,
+        reconcile_timeout_ms=90_000,
         impulse_delay_ms=45,
     ),
 }

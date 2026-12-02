@@ -537,14 +537,42 @@ fn is_rate_limited_err(err: &str) -> bool {
     err.contains("429") || err.contains("1015") || err.contains("Too Many Requests")
 }
 
-fn fetch_reconcile_events<'a, T: WireTransport>(targets: Vec<(Venue, String)>, transport: &'a T) -> BoxFuture<'a, ReconcileBatch> {
-    fetch_reconcile_events_after(Duration::ZERO, targets, transport)
+fn kalshi_reconcile_spacing(cfg: &RuntimeConfig) -> Option<(Duration, Duration)> {
+    if cfg.mode == RunMode::Live && cfg.reconcile_interval >= Duration::from_secs(1) {
+        Some((Duration::from_millis(250), Duration::from_millis(650)))
+    } else {
+        None
+    }
+}
+
+async fn kalshi_get_once_with_429_retry<T: WireTransport>(
+    transport: &T,
+    req: &HttpWireRequest,
+    rl_retry_delay: Duration,
+) -> Result<Value, String> {
+    match transport.send_request(req).await {
+        Ok(v) => Ok(v),
+        Err(e) if !rl_retry_delay.is_zero() && is_rate_limited_err(&e) => {
+            tokio::time::sleep(rl_retry_delay).await;
+            transport.send_request(req).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn fetch_reconcile_events<'a, T: WireTransport>(
+    targets: Vec<(Venue, String)>,
+    transport: &'a T,
+    kalshi_spacing: Option<(Duration, Duration)>,
+) -> BoxFuture<'a, ReconcileBatch> {
+    fetch_reconcile_events_after(Duration::ZERO, targets, transport, kalshi_spacing)
 }
 
 fn fetch_reconcile_events_after<'a, T: WireTransport>(
     delay: Duration,
     targets: Vec<(Venue, String)>,
     transport: &'a T,
+    kalshi_spacing: Option<(Duration, Duration)>,
 ) -> BoxFuture<'a, ReconcileBatch> {
     Box::pin(async move {
         if !delay.is_zero() {
@@ -555,8 +583,14 @@ fn fetch_reconcile_events_after<'a, T: WireTransport>(
         for (venue, market) in targets {
             let (pos_req, bal_req) = reconcile_requests(venue);
             let (pos_res, bal_res) = if venue == Venue::Kalshi {
-                match transport.send_request(&pos_req).await {
-                    Ok(p) => (Ok(p), transport.send_request(&bal_req).await),
+                let (gap, rl_delay) = kalshi_spacing.unwrap_or((Duration::ZERO, Duration::ZERO));
+                match kalshi_get_once_with_429_retry(transport, &pos_req, rl_delay).await {
+                    Ok(p) => {
+                        if !gap.is_zero() {
+                            tokio::time::sleep(gap).await;
+                        }
+                        (Ok(p), kalshi_get_once_with_429_retry(transport, &bal_req, rl_delay).await)
+                    }
                     Err(ep) => (Err(ep), Ok(Value::Null)),
                 }
             } else {
@@ -603,7 +637,7 @@ async fn run_reconcile_pass<T: WireTransport>(
     now: i64,
 ) -> (CoreAction, bool) {
     let mut act = CoreAction::None;
-    let batch = fetch_reconcile_events(venue_targets(cfg), transport).await;
+    let batch = fetch_reconcile_events(venue_targets(cfg), transport, kalshi_reconcile_spacing(cfg)).await;
     // A failed or malformed reconcile yields None and does not refresh the heartbeat; it times out instead.
     for ev in batch.snaps.into_iter().flatten() {
         act = core.on_event(ev);
@@ -745,7 +779,7 @@ pub async fn run_event_loop<T: WireTransport>(
             }
             _ = rec_tick.tick(), if rec_fut.is_none() => {
                 fast_retried_this_tick = false;
-                rec_fut = Some((order_epoch, fetch_reconcile_events(venue_targets(&cfg), transport)));
+                rec_fut = Some((order_epoch, fetch_reconcile_events(venue_targets(&cfg), transport, kalshi_reconcile_spacing(&cfg))));
                 continue;
             }
             (started_epoch, batch) = async {
@@ -772,12 +806,15 @@ pub async fn run_event_loop<T: WireTransport>(
                         // On HTTP 429 / Cloudflare 1015, yield until the next scheduled rec_tick so the sliding window drains.
                         fast_retried_this_tick = true;
                         let retry_delay = Duration::from_millis(500).min(cfg.reconcile_interval);
-                        rec_fut = Some((order_epoch, fetch_reconcile_events_after(retry_delay, venue_targets(&cfg), transport)));
+                        rec_fut = Some((
+                            order_epoch,
+                            fetch_reconcile_events_after(retry_delay, venue_targets(&cfg), transport, kalshi_reconcile_spacing(&cfg)),
+                        ));
                     }
                     act
                 } else {
                     // Snapshot straddled an in-flight order/fill: discard stale view and resample immediately.
-                    rec_fut = Some((order_epoch, fetch_reconcile_events(venue_targets(&cfg), transport)));
+                    rec_fut = Some((order_epoch, fetch_reconcile_events(venue_targets(&cfg), transport, kalshi_reconcile_spacing(&cfg))));
                     let act = core.check_reconcile_heartbeat(now);
                     if act == CoreAction::None {
                         continue;
@@ -1451,5 +1488,49 @@ mod tests {
         ));
         assert!(c.kill_file.exists(), "unconfirmed cancel on shutdown must write KILL latch");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct KalshiBalanceBurst429Mock {
+        bal_calls: AtomicUsize,
+    }
+
+    impl WireTransport for KalshiBalanceBurst429Mock {
+        fn send_request<'a>(&'a self, r: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
+            let path = r.path.clone();
+            Box::pin(async move {
+                if path.starts_with("/trade-api/v2/portfolio/positions") {
+                    return Ok(json!({"market_positions": []}));
+                }
+                if path.starts_with("/trade-api/v2/portfolio/balance") {
+                    let n = self.bal_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Err("http 429 Too Many Requests".into());
+                    }
+                    return Ok(json!({"balance": 5902}));
+                }
+                Ok(json!({}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn kalshi_spaced_reconcile_absorbs_single_429_burst_cleanly() {
+        let t = KalshiBalanceBurst429Mock { bal_calls: AtomicUsize::new(0) };
+        let batch = fetch_reconcile_events_after(
+            Duration::ZERO,
+            vec![(Venue::Kalshi, "KXBTC15M-MOCK".into())],
+            &t,
+            Some((Duration::from_millis(5), Duration::from_millis(5))),
+        )
+        .await;
+        assert!(!batch.rate_limited);
+        assert_eq!(batch.snaps.len(), 1);
+        assert_eq!(t.bal_calls.load(Ordering::SeqCst), 2);
+        match batch.snaps[0] {
+            Some(MarketEvent::ReconcileSnapshot { venue_cash_usd, .. }) => {
+                assert!((venue_cash_usd - 59.02).abs() < 1e-6);
+            }
+            ref other => panic!("expected parsed ReconcileSnapshot, got {other:?}"),
+        }
     }
 }
