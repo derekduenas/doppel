@@ -26,8 +26,8 @@ use tokio::sync::mpsc;
 use crate::oms::RiskLatch;
 use crate::runner::{CoreAction, CoreConfig, ExecutionCore, MarketEvent};
 use crate::transport::{
-    encode_wire_request, open_orders_request, parse_open_orders, parse_pmus_order_fill, parse_reconcile_snapshot, reconcile_requests,
-    HttpWireRequest,
+    encode_wire_request, open_orders_request, parse_kalshi_order_fill, parse_open_orders, parse_pmus_order_fill, parse_reconcile_snapshot,
+    reconcile_requests, HttpWireRequest,
 };
 use crate::venue_oms::{translate_action, ClientOrderIdGen, Venue, VenueWireCommand, WireCtx};
 
@@ -57,7 +57,7 @@ impl RuntimeConfig {
     pub fn shadow_default(pmus_slug: impl Into<String>, kill_file: PathBuf) -> Self {
         Self {
             mode: RunMode::Shadow,
-            ctx: WireCtx { pmus_slug: pmus_slug.into(), kalshi_ticker: None, inv_up: 0.0, quote_ttl_s: 20 },
+            ctx: WireCtx { primary_venue: Venue::Pmus, pmus_slug: pmus_slug.into(), kalshi_ticker: None, inv_up: 0.0, quote_ttl_s: 20 },
             kill_file,
             journal_path: None,
             shock_lock_file: None,
@@ -71,7 +71,10 @@ impl RuntimeConfig {
         }
     }
 
-    fn venues(&self) -> Vec<Venue> {
+    pub fn venues(&self) -> Vec<Venue> {
+        if self.ctx.primary_venue == Venue::Kalshi {
+            return vec![Venue::Kalshi];
+        }
         let mut v = vec![Venue::Pmus];
         if self.ctx.kalshi_ticker.is_some() {
             v.push(Venue::Kalshi);
@@ -142,7 +145,7 @@ pub mod http {
     //!   `(X-PM-Access-Key, X-PM-Timestamp, X-PM-Signature)` header tuple warm in RAM (`0 us` IPC on the
     //!   hot order path), falling back to synchronous signing if consumed or expired.
     use super::*;
-    use crate::transport::{KALSHI_REST_BASE, PMUS_REST_BASE};
+    use crate::transport::{KALSHI_TRADE_REST_BASE, PMUS_REST_BASE};
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -152,9 +155,11 @@ pub mod http {
     pub struct HttpVenueTransport {
         client: reqwest::Client,
         kalshi: Option<doppel_tape::kalshi::Credential>,
+        kalshi_signer_sock: Option<PathBuf>,
         pmus_signer_sock: Option<PathBuf>,
         signer_timeout: Duration,
         presigned_order: Arc<PresignedSlot>,
+        presigned_kalshi_order: Arc<PresignedSlot>,
         journal: Mutex<Option<std::fs::File>>,
     }
 
@@ -164,12 +169,22 @@ pub mod http {
             kalshi: Option<doppel_tape::kalshi::Credential>,
             pmus_signer_sock: Option<PathBuf>,
         ) -> Result<Self, String> {
-            Self::new_with_journal(venues, kalshi, pmus_signer_sock, None)
+            Self::new_with_signers(venues, kalshi, None, pmus_signer_sock, None)
         }
 
         pub fn new_with_journal(
             venues: &[Venue],
             kalshi: Option<doppel_tape::kalshi::Credential>,
+            pmus_signer_sock: Option<PathBuf>,
+            journal_path: Option<&PathBuf>,
+        ) -> Result<Self, String> {
+            Self::new_with_signers(venues, kalshi, None, pmus_signer_sock, journal_path)
+        }
+
+        pub fn new_with_signers(
+            venues: &[Venue],
+            kalshi: Option<doppel_tape::kalshi::Credential>,
+            kalshi_signer_sock: Option<PathBuf>,
             pmus_signer_sock: Option<PathBuf>,
             journal_path: Option<&PathBuf>,
         ) -> Result<Self, String> {
@@ -182,7 +197,12 @@ pub mod http {
                 }
             }
             if venues.contains(&Venue::Kalshi) && kalshi.is_none() {
-                return Err("refused: Kalshi requires a trading credential".into());
+                let Some(ref sock) = kalshi_signer_sock else {
+                    return Err("refused: Kalshi live mode requires --kalshi-signer-sock or --kalshi-cred-file".into());
+                };
+                if !sock.exists() {
+                    return Err(format!("refused: Kalshi order signer socket does not exist at {}", sock.display()));
+                }
             }
             let file = match journal_path {
                 Some(path) => {
@@ -224,7 +244,39 @@ pub mod http {
                     }
                 });
             }
-            Ok(Self { client, kalshi, pmus_signer_sock, signer_timeout, presigned_order, journal: Mutex::new(file) })
+            let presigned_kalshi_order = Arc::new(tokio::sync::Mutex::new(None));
+            if let Some(ref sock) = kalshi_signer_sock {
+                let weak = Arc::downgrade(&presigned_kalshi_order);
+                let sock_bg = sock.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(1500));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tick.tick().await;
+                        let Some(slot) = weak.upgrade() else { break };
+                        if let Ok(hdrs) = crate::auth_feeds::signing::fetch_kalshi_rest_headers(
+                            &sock_bg,
+                            "POST",
+                            "/trade-api/v2/portfolio/events/orders",
+                            signer_timeout,
+                        )
+                        .await
+                        {
+                            *slot.lock().await = Some((wall_ns(), hdrs));
+                        }
+                    }
+                });
+            }
+            Ok(Self {
+                client,
+                kalshi,
+                kalshi_signer_sock,
+                pmus_signer_sock,
+                signer_timeout,
+                presigned_order,
+                presigned_kalshi_order,
+                journal: Mutex::new(file),
+            })
         }
     }
 
@@ -233,7 +285,7 @@ pub mod http {
             Box::pin(async move {
                 let base = match req.venue {
                     Venue::Pmus => PMUS_REST_BASE,
-                    Venue::Kalshi => KALSHI_REST_BASE,
+                    Venue::Kalshi => KALSHI_TRADE_REST_BASE,
                 };
                 let url = format!("{base}{}", req.path);
                 let mut b = match req.method {
@@ -248,6 +300,8 @@ pub mod http {
                 }
                 let t_sign = Instant::now();
                 let is_pmus_order = req.venue == Venue::Pmus && req.method == "POST" && req.path == "/v1/orders";
+                let is_kalshi_order =
+                    req.venue == Venue::Kalshi && req.method == "POST" && req.path == "/trade-api/v2/portfolio/events/orders";
                 match req.venue {
                     Venue::Pmus => {
                         let sock = self.pmus_signer_sock.as_ref().ok_or("no PM US order signer socket")?;
@@ -259,7 +313,6 @@ pub mod http {
                         };
                         let headers = match cached {
                             Some(h) => {
-                                // Replenish immediately in background for any follow-up order (e.g., +2s exit).
                                 let slot = Arc::clone(&self.presigned_order);
                                 let sock_bg = sock.clone();
                                 let timeout = self.signer_timeout;
@@ -282,9 +335,43 @@ pub mod http {
                         }
                     }
                     Venue::Kalshi => {
-                        let cred = self.kalshi.as_ref().ok_or("no Kalshi credential")?;
                         let path = req.path.split('?').next().unwrap_or(&req.path);
-                        for (k, v) in crate::auth_feeds::signing::sign_kalshi_http_headers(cred, req.method, path, wall_ns() / 1_000_000) {
+                        let headers = if let Some(ref sock) = self.kalshi_signer_sock {
+                            let cached = if is_kalshi_order {
+                                let taken = self.presigned_kalshi_order.lock().await.take();
+                                taken.filter(|(ts, _)| wall_ns().saturating_sub(*ts) <= PRESIGN_MAX_AGE_NS).map(|(_, h)| h)
+                            } else {
+                                None
+                            };
+                            match cached {
+                                Some(h) => {
+                                    let slot = Arc::clone(&self.presigned_kalshi_order);
+                                    let sock_bg = sock.clone();
+                                    let timeout = self.signer_timeout;
+                                    tokio::spawn(async move {
+                                        if let Ok(hdrs) = crate::auth_feeds::signing::fetch_kalshi_rest_headers(
+                                            &sock_bg,
+                                            "POST",
+                                            "/trade-api/v2/portfolio/events/orders",
+                                            timeout,
+                                        )
+                                        .await
+                                        {
+                                            *slot.lock().await = Some((wall_ns(), hdrs));
+                                        }
+                                    });
+                                    h
+                                }
+                                None => {
+                                    crate::auth_feeds::signing::fetch_kalshi_rest_headers(sock, req.method, path, self.signer_timeout)
+                                        .await?
+                                }
+                            }
+                        } else {
+                            let cred = self.kalshi.as_ref().ok_or("no Kalshi credential")?;
+                            crate::auth_feeds::signing::sign_kalshi_http_headers(cred, req.method, path, wall_ns() / 1_000_000)
+                        };
+                        for (k, v) in headers {
                             b = b.header(k, v);
                         }
                     }
@@ -296,19 +383,20 @@ pub mod http {
                 let ver = format!("{:?}", resp.version());
                 let text = resp.text().await.unwrap_or_default();
                 let http_ms = t_http.elapsed().as_secs_f64() * 1000.0;
-                if is_pmus_order {
-                    eprintln!("pmus_order_telemetry: sign_us={sign_us} http_ms={http_ms:.2} ver={ver} status={}", status.as_u16());
+                if is_pmus_order || is_kalshi_order {
+                    let tag = if is_pmus_order { "pmus_order_telemetry" } else { "kalshi_order_telemetry" };
+                    eprintln!("{tag}: sign_us={sign_us} http_ms={http_ms:.2} ver={ver} status={}", status.as_u16());
                 }
                 if !status.is_success() {
                     let snippet: String = text.replace(['\r', '\n'], " ").chars().take(300).collect();
-                    if is_pmus_order {
+                    if is_pmus_order || is_kalshi_order {
                         if let Ok(mut guard) = self.journal.lock() {
                             if let Some(f) = guard.as_mut() {
                                 let _ = writeln!(
                                     f,
                                     "{}",
                                     json!({
-                                        "mode": "live", "ts_ns": wall_ns(), "venue": "Pmus",
+                                        "mode": "live", "ts_ns": wall_ns(), "venue": format!("{:?}", req.venue),
                                         "method": req.method, "path": req.path, "body": req.body,
                                         "status": status.as_u16(), "sign_us": sign_us, "http_ms": http_ms,
                                         "error_body": snippet,
@@ -325,14 +413,14 @@ pub mod http {
                 } else {
                     serde_json::from_str(&text).map_err(|_| "non-JSON response".to_string())?
                 };
-                if is_pmus_order {
+                if is_pmus_order || is_kalshi_order {
                     if let Ok(mut guard) = self.journal.lock() {
                         if let Some(f) = guard.as_mut() {
                             let _ = writeln!(
                                 f,
                                 "{}",
                                 json!({
-                                    "mode": "live", "ts_ns": wall_ns(), "venue": "Pmus",
+                                    "mode": "live", "ts_ns": wall_ns(), "venue": format!("{:?}", req.venue),
                                     "method": req.method, "path": req.path, "body": req.body,
                                     "status": status.as_u16(), "sign_us": sign_us, "http_ms": http_ms,
                                     "response": parsed,
@@ -556,8 +644,7 @@ pub async fn run_event_loop<T: WireTransport>(
     if cfg.kill_file.exists() {
         return halt(&cfg, transport, RiskLatch::KilledOperator, "kill_file_present_at_start").await;
     }
-    let keep_orders_gw_hot =
-        cfg.mode == RunMode::Live && !cfg.core.enable_maker && !cfg.core.enable_pair && cfg.venues().contains(&Venue::Pmus);
+    let keep_orders_gw_hot = cfg.mode == RunMode::Live && !cfg.core.enable_maker && !cfg.core.enable_pair;
     if cfg.mode == RunMode::Live {
         // Seed initial venue cash offset and warm TLS 1.3 + HTTP/2 stream.
         // Retry up to 3 times on transient HTTP hiccups (backing off longer on HTTP 429 / Cloudflare 1015)
@@ -677,7 +764,7 @@ pub async fn run_event_loop<T: WireTransport>(
                 }
             }
             _ = gw_warm_tick.tick(), if keep_orders_gw_hot && gw_warm_fut.is_none() => {
-                let req = open_orders_request(Venue::Pmus, &cfg.ctx);
+                let req = open_orders_request(cfg.ctx.primary_venue, &cfg.ctx);
                 gw_warm_fut = Some(Box::pin(async move {
                     let _ = transport.send_request(&req).await;
                 }));
@@ -717,13 +804,24 @@ pub async fn run_event_loop<T: WireTransport>(
             match res {
                 Ok(resp) => {
                     failures = 0;
-                    if let VenueWireCommand::PmusOrder { intent, limit_c, .. } = cmd {
-                        if let Some(fill_ev) = parse_pmus_order_fill(intent, limit_c, wall_ns(), &resp) {
-                            let _ = core.on_event(fill_ev);
-                            cfg.ctx.inv_up = core.internal_pos;
-                        } else if is_opening_taker {
-                            core.on_taker_ioc_unfilled();
+                    match cmd {
+                        VenueWireCommand::PmusOrder { intent, limit_c, .. } => {
+                            if let Some(fill_ev) = parse_pmus_order_fill(intent, limit_c, wall_ns(), &resp) {
+                                let _ = core.on_event(fill_ev);
+                                cfg.ctx.inv_up = core.internal_pos;
+                            } else if is_opening_taker {
+                                core.on_taker_ioc_unfilled();
+                            }
                         }
+                        VenueWireCommand::KalshiOrder { buy, limit_c, .. } => {
+                            if let Some(fill_ev) = parse_kalshi_order_fill(buy, limit_c, wall_ns(), &resp) {
+                                let _ = core.on_event(fill_ev);
+                                cfg.ctx.inv_up = core.internal_pos;
+                            } else if is_opening_taker {
+                                core.on_taker_ioc_unfilled();
+                            }
+                        }
+                        VenueWireCommand::CancelAll { .. } => {}
                     }
                 }
                 Err(e) => {
@@ -1144,6 +1242,108 @@ mod tests {
         // Startup (1) + tick@80ms (429, no fast retry!) + tick@160ms (ok) => strictly 3 calls, never a spin storm.
         let total = t.calls.load(Ordering::SeqCst);
         assert!((3..=4).contains(&total), "429 must not trigger a fast-retry storm, got {total} calls");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    struct KalshiLiveLoopMock {
+        cash_cents: Mutex<i64>,
+        pos_fp: Mutex<f64>,
+        orders: Mutex<Vec<HttpWireRequest>>,
+    }
+
+    impl WireTransport for KalshiLiveLoopMock {
+        fn send_request<'a>(&'a self, r: &'a HttpWireRequest) -> BoxFuture<'a, Result<Value, String>> {
+            let req = r.clone();
+            Box::pin(async move {
+                if req.venue != Venue::Kalshi {
+                    return Err("unexpected non-Kalshi request".into());
+                }
+                if req.method == "POST" && req.path == "/trade-api/v2/portfolio/events/orders" {
+                    self.orders.lock().unwrap().push(req);
+                    // Fill 25 YES @ $0.70, fee = ceil(0.07 * 25 * 0.70 * 0.30 * 100)/100 = $0.37 ($17.87 total debit).
+                    *self.pos_fp.lock().unwrap() = 25.0;
+                    *self.cash_cents.lock().unwrap() = 48_213;
+                    return Ok(json!({
+                        "order_id": "k-ord-1",
+                        "fill_count": "25.00",
+                        "remaining_count": "0.00",
+                        "average_fill_price": "0.7000",
+                        "average_fee_paid": "0.0148"
+                    }));
+                }
+                if req.method == "DELETE" && req.path == "/trade-api/v2/portfolio/events/orders" {
+                    return Ok(json!({}));
+                }
+                if req.path.starts_with("/trade-api/v2/portfolio/orders") {
+                    return Ok(json!({"orders": []}));
+                }
+                if req.path.starts_with("/trade-api/v2/portfolio/positions") {
+                    let p = *self.pos_fp.lock().unwrap();
+                    return Ok(json!({"market_positions": [{"ticker": "KXBTC15M-MOCK", "position_fp": format!("{p:.2}")}]}));
+                }
+                if req.path.starts_with("/trade-api/v2/portfolio/balance") {
+                    return Ok(json!({"balance": *self.cash_cents.lock().unwrap()}));
+                }
+                Ok(json!({}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn kalshi_event_loop_executes_and_reconciles_cleanly() {
+        let d = tmp("kalshi-loop");
+        let mut c = cfg(&d);
+        c.mode = RunMode::Live;
+        c.ctx.primary_venue = Venue::Kalshi;
+        c.ctx.kalshi_ticker = Some("KXBTC15M-MOCK".into());
+        c.core.primary_venue = Venue::Kalshi;
+        c.core.enable_taker = true;
+        c.core.taker.use_kalshi_fees = true;
+        c.core.taker.adverse_buffer_c = 4.0;
+        c.core.taker.max_qty = 25.0;
+        c.core.taker.max_inventory = 25.0;
+        c.core.taker.min_entry_c = 52.0;
+        c.core.taker.max_entry_c = 88.0;
+        c.reconcile_interval = Duration::from_millis(30);
+        c.max_run = Some(Duration::from_millis(180));
+
+        let t = std::sync::Arc::new(KalshiLiveLoopMock {
+            cash_cents: Mutex::new(50_000),
+            pos_fp: Mutex::new(0.0),
+            orders: Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = mpsc::channel::<MarketEvent>(8);
+        let c_run = c.clone();
+        let t_run = t.clone();
+        let h = tokio::spawn(async move { run_event_loop(c_run, t_run.as_ref(), rx, wall_ns()).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = wall_ns();
+        tx.send(MarketEvent::KalshiPrimaryBook {
+            ts_ns: now,
+            seq: 1,
+            book: BookTop { best_bid_c: 68.0, best_ask_c: 70.0, bid_size: 40.0, ask_size: 40.0 },
+        })
+        .await
+        .unwrap();
+        tx.send(MarketEvent::DirectedFairTick {
+            ts_ns: now + 1000,
+            spine: SpineInput {
+                brti_fair_up: 0.78,
+                delta_meta_logit: 0.0,
+                delta_kalshi_logit: 0.0,
+                delta_perp_logit: 0.0,
+                tte_s: 200.0,
+                oracle_basis_abs_c: 0.0,
+            },
+            allowed_side: crate::engines::Side::BuyUp,
+            impulse_delta_c: 8.0,
+        })
+        .await
+        .unwrap();
+        let res = h.await.unwrap();
+        assert_eq!(res, HaltReason::ChannelClosed);
+        assert_eq!(t.orders.lock().unwrap().len(), 1);
+        assert!(!c.kill_file.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

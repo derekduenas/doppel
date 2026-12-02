@@ -33,7 +33,13 @@ use tokio::sync::mpsc;
 
 fn self_test() -> Result<(), String> {
     let t0 = REBATE_CUTOFF_NS - 10_000_000_000;
-    let ctx = WireCtx { pmus_slug: "btc-updown-5m-selftest".into(), kalshi_ticker: None, inv_up: 0.0, quote_ttl_s: 20 };
+    let ctx = WireCtx {
+        primary_venue: Venue::Pmus,
+        pmus_slug: "btc-updown-5m-selftest".into(),
+        kalshi_ticker: None,
+        inv_up: 0.0,
+        quote_ttl_s: 20,
+    };
     let default = ExecutionCore::new(CoreConfig::default(), t0);
     if default.config().enable_taker || default.config().enable_maker || default.config().enable_tactics || default.config().enable_pair {
         return Err("an engine is enabled by default".into());
@@ -152,14 +158,33 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some(slug) = flag(&args, "--slug") else {
-        eprintln!("--slug is required");
-        return ExitCode::from(2);
+    let primary_venue = match flag(&args, "--venue").as_deref().unwrap_or("pmus") {
+        "pmus" => Venue::Pmus,
+        "kalshi" => Venue::Kalshi,
+        other => {
+            eprintln!("invalid --venue {other:?}");
+            return ExitCode::from(2);
+        }
+    };
+    let kalshi_ticker = flag(&args, "--kalshi-ticker");
+    let slug = match (flag(&args, "--slug"), primary_venue, &kalshi_ticker) {
+        (Some(s), _, _) => s,
+        (None, Venue::Kalshi, Some(t)) => t.clone(),
+        _ => {
+            eprintln!("--slug is required (or pass --venue kalshi --kalshi-ticker TICKER)");
+            return ExitCode::from(2);
+        }
     };
     let kill_file = flag(&args, "--kill-file").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/var/lib/doppel-core/KILL"));
     let mut cfg = RuntimeConfig::shadow_default(slug.clone(), kill_file);
     cfg.mode = mode;
-    cfg.ctx.kalshi_ticker = flag(&args, "--kalshi-ticker");
+    cfg.ctx.primary_venue = primary_venue;
+    cfg.ctx.kalshi_ticker = kalshi_ticker;
+    cfg.core.primary_venue = primary_venue;
+    if primary_venue == Venue::Kalshi {
+        cfg.core.taker.use_kalshi_fees = true;
+        cfg.core.theta_sweep.use_kalshi_fees = true;
+    }
     cfg.journal_path = flag(&args, "--journal").map(PathBuf::from);
     cfg.shock_lock_file = flag(&args, "--shock-lock-file").map(PathBuf::from);
     if args.iter().any(|a| a == "--enable-maker") {
@@ -341,6 +366,13 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let brti_bias_bps = match flag_f64(&args, "--brti-bias-bps") {
+                Ok(v) => v.unwrap_or(0.0),
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(2);
+                }
+            };
             if flag(&args, "--taker-min-entry-c").is_none() {
                 cfg.core.taker.min_entry_c = 20.0;
             }
@@ -365,6 +397,10 @@ async fn main() -> ExitCode {
                 theta_max_tte_s,
                 theta_min_dist_bps,
                 theta_sigma_scale,
+                kalshi_twap_mode: args.iter().any(|a| a == "--kalshi-twap-mode"),
+                dip_hunter_only: args.iter().any(|a| a == "--kalshi-dip-hunter"),
+                perp_only_trigger: args.iter().any(|a| a == "--perp-only-trigger"),
+                brti_bias_bps,
             })
         }
         (Ok(None), Ok(None)) => None,
@@ -377,6 +413,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let kalshi_signer_sock = flag(&args, "--kalshi-signer-sock").map(PathBuf::from);
+    let kalshi_cred_file = flag(&args, "--kalshi-cred-file").map(PathBuf::from).or_else(|| {
+        std::env::var_os("CREDENTIALS_DIRECTORY").map(|d| PathBuf::from(d).join("kalshi-profile.json")).filter(|p| p.is_file())
+    });
+
     let (tx, rx) = mpsc::channel::<MarketEvent>(1024);
     let mut _feed_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     if args.iter().any(|a| a == "--live-ws") {
@@ -387,11 +428,40 @@ async fn main() -> ExitCode {
         }
         #[cfg(feature = "live")]
         {
-            let mkt_sock = flag(&args, "--pmus-market-signer-sock")
-                .unwrap_or_else(|| doppel_core::feed_producer::live_ws::DEFAULT_MARKET_SIGNER_SOCK.into());
-            _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_pmus_ws_producer(slug.clone(), mkt_sock, tx.clone()));
-            if let Some(sc) = spot_cfg.clone() {
-                _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_coinbase_ws_producer(sc, tx.clone()));
+            if primary_venue == Venue::Kalshi {
+                let Some(ref k_ticker) = cfg.ctx.kalshi_ticker else {
+                    eprintln!("refused: --venue kalshi --live-ws requires --kalshi-ticker");
+                    return ExitCode::from(2);
+                };
+                let auth = if let Some(ref sock) = kalshi_signer_sock {
+                    doppel_core::feed_producer::live_ws::KalshiAuthSource::SignerSock(sock.clone())
+                } else if let Some(ref cred_p) = kalshi_cred_file {
+                    doppel_core::feed_producer::live_ws::KalshiAuthSource::CredFile(cred_p.clone())
+                } else {
+                    eprintln!(
+                        "refused: Kalshi --live-ws requires --kalshi-signer-sock, --kalshi-cred-file, or kalshi-profile.json credential"
+                    );
+                    return ExitCode::from(2);
+                };
+                _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_kalshi_ws_producer(
+                    k_ticker.clone(),
+                    auth.clone(),
+                    tx.clone(),
+                ));
+                if let Some(sc) = spot_cfg.clone() {
+                    _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_coinbase_ws_producer_with_brti(
+                        sc,
+                        Some(auth),
+                        tx.clone(),
+                    ));
+                }
+            } else {
+                let mkt_sock = flag(&args, "--pmus-market-signer-sock")
+                    .unwrap_or_else(|| doppel_core::feed_producer::live_ws::DEFAULT_MARKET_SIGNER_SOCK.into());
+                _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_pmus_ws_producer(slug.clone(), mkt_sock, tx.clone()));
+                if let Some(sc) = spot_cfg.clone() {
+                    _feed_handles.push(doppel_core::feed_producer::live_ws::spawn_coinbase_ws_producer(sc, tx.clone()));
+                }
             }
         }
     } else if let Some(feed_path) = flag(&args, "--feed-jsonl").map(PathBuf::from) {
@@ -420,10 +490,7 @@ async fn main() -> ExitCode {
             }
             #[cfg(feature = "live")]
             {
-                let mut venues = vec![Venue::Pmus];
-                if cfg.ctx.kalshi_ticker.is_some() {
-                    venues.push(Venue::Kalshi);
-                }
+                let venues = cfg.venues();
                 let Some(receipt) = flag(&args, "--arming") else {
                     eprintln!("refused: live mode needs --arming RECEIPT signed by the owner");
                     return ExitCode::from(2);
@@ -433,9 +500,25 @@ async fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 let pmus_signer_sock = flag(&args, "--pmus-signer-sock").map(PathBuf::from);
-                match doppel_core::live_runtime::http::HttpVenueTransport::new_with_journal(
+                let kalshi_cred = if venues.contains(&Venue::Kalshi) && kalshi_signer_sock.is_none() {
+                    let Some(ref p) = kalshi_cred_file else {
+                        eprintln!("refused: Kalshi live mode needs --kalshi-signer-sock or --kalshi-cred-file");
+                        return ExitCode::from(2);
+                    };
+                    match doppel_core::auth_feeds::signing::load_kalshi_credential_file(p) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    None
+                };
+                match doppel_core::live_runtime::http::HttpVenueTransport::new_with_signers(
                     &venues,
-                    None,
+                    kalshi_cred,
+                    kalshi_signer_sock,
                     pmus_signer_sock,
                     cfg.journal_path.as_ref(),
                 ) {

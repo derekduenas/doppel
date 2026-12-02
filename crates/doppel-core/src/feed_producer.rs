@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::auth_feeds::{decode_pmus_book_frame, json_f64_after, json_str_after};
+use crate::auth_feeds::{decode_pmus_book_frame, json_f64_after, json_str_after, KalshiBookUpdate, KalshiOrderBook};
 use crate::engines::Side;
 use crate::fair_spine::SpineInput;
 use crate::live_runtime::wall_ns;
@@ -54,6 +54,14 @@ pub struct SpotImpulseConfig {
     /// Diffusive volatility calibration scale applied to `current_sigma()` inside `ThetaLeaderTick`
     /// (`0.65` corrects `1s` microstructure bid-ask bounce to true `65s–180s` diffusive volatility).
     pub theta_sigma_scale: f64,
+    /// When true, prices `60s` CF-BRTI Asian-TWAP (`[window_end_s - 60 ..= window_end_s - 1]`) for Kalshi.
+    pub kalshi_twap_mode: bool,
+    /// When true alongside `kalshi_twap_mode`, `ThetaLeaderTick` only fires inside the final `60s` on ITM pullbacks (`K1d`).
+    pub dip_hunter_only: bool,
+    /// When true, ONLY agreeing global perpetuals (`>= 2` of Binance FAPI/DAPI, Gate, Bybit, OKX) fire `DirectedFairTick`.
+    pub perp_only_trigger: bool,
+    /// Conservative spot-to-BRTI tracking buffer (bps) applied when unconfirmed fallback spot closes estimate BRTI.
+    pub brti_bias_bps: f64,
 }
 
 impl Default for SpotImpulseConfig {
@@ -76,8 +84,17 @@ impl Default for SpotImpulseConfig {
             theta_max_tte_s: 0.0,
             theta_min_dist_bps: 3.0,
             theta_sigma_scale: 1.0,
+            kalshi_twap_mode: false,
+            dip_hunter_only: false,
+            perp_only_trigger: false,
+            brti_bias_bps: 0.0,
         }
     }
+}
+
+#[inline]
+const fn is_perp_lead(venue: LeadVenue) -> bool {
+    matches!(venue, LeadVenue::BybitPerp | LeadVenue::OkxSwap | LeadVenue::BinanceFapi | LeadVenue::BinanceDapi | LeadVenue::GatePerp)
 }
 
 /// Instantaneous normal-CDF Up probability from live spot vs window opening price.
@@ -160,6 +177,8 @@ pub struct SpotImpulseTracker {
     cur_sec: Option<(i64, f64)>,
     live_var_sum: f64,
     live_var_n: u32,
+    official_brti: [Option<(i64, f64)>; 64],
+    fallback_sec_closes: [Option<(i64, f64)>; 64],
 }
 
 impl SpotImpulseTracker {
@@ -178,11 +197,26 @@ impl SpotImpulseTracker {
             cur_sec: None,
             live_var_sum: 0.0,
             live_var_n: 0,
+            official_brti: [None; 64],
+            fallback_sec_closes: [None; 64],
         }
     }
 
     pub fn product_id(&self) -> &str {
         &self.cfg.product_id
+    }
+
+    pub fn on_official_brti(&mut self, sec_s: i64, val_usd: f64) {
+        if sec_s > 0 && val_usd.is_finite() && val_usd > 0.0 {
+            self.official_brti[sec_s.rem_euclid(64) as usize] = Some((sec_s, val_usd));
+        }
+    }
+
+    #[inline]
+    fn record_fallback_sec(&mut self, sec_s: i64, px: f64) {
+        if sec_s > 0 && px.is_finite() && px > 0.0 {
+            self.fallback_sec_closes[sec_s.rem_euclid(64) as usize] = Some((sec_s, px));
+        }
     }
 
     #[inline]
@@ -194,17 +228,31 @@ impl SpotImpulseTracker {
         let prior_var = base * base;
         let blended_var = (60.0 * prior_var + self.live_var_sum) / (60.0 + f64::from(self.live_var_n));
         let sig = libm::sqrt(blended_var.max(1e-12));
-        let (min_sig, max_sig) =
-            if self.cfg.product_id == "BTC-USD" { (0.00015, 0.00060) } else { ((0.55 * base).max(0.00015), (2.4 * base).max(0.00060)) };
+        let (min_sig, max_sig) = if self.cfg.product_id == "BTC-USD" {
+            let floor = if self.cfg.kalshi_twap_mode { 0.00018 } else { 0.00015 };
+            (floor, 0.00060)
+        } else {
+            ((0.55 * base).max(0.00015), (2.4 * base).max(0.00060))
+        };
         sig.clamp(min_sig, max_sig)
     }
 
     fn update_sec_close(&mut self, ts_ns: i64, price: f64) {
         let sec = ts_ns.div_euclid(NS);
         match self.cur_sec {
-            None => self.cur_sec = Some((sec, price)),
-            Some((s, _)) if sec == s => self.cur_sec = Some((sec, price)),
+            None => {
+                self.cur_sec = Some((sec, price));
+                self.record_fallback_sec(sec, price);
+            }
+            Some((s, _)) if sec == s => {
+                self.cur_sec = Some((sec, price));
+                self.record_fallback_sec(sec, price);
+            }
             Some((s, prev_px)) if sec > s => {
+                for gap_s in s..sec.min(s + 6) {
+                    self.record_fallback_sec(gap_s, prev_px);
+                }
+                self.record_fallback_sec(sec, price);
                 if let Some((old_s, old_px)) = self.prev_closed_sec {
                     let dt = s - old_s;
                     if (1..=5).contains(&dt) && old_px > 0.0 && prev_px > 0.0 {
@@ -218,6 +266,78 @@ impl SpotImpulseTracker {
             }
             _ => {}
         }
+    }
+
+    /// Exact Kalshi 60-second CF-BRTI Asian-TWAP pricing (`[window_end_s - 60 ..= window_end_s - 1]`).
+    /// Returns `(p_yes, n_elapsed_secs, avg_elapsed_usd)`.
+    pub fn kalshi_fair_up(&self, ts_ns: i64, p_cur: f64, sigma_cal: f64) -> (f64, usize, f64) {
+        let strike = self.cfg.window_open_usd;
+        if !p_cur.is_finite() || !strike.is_finite() || p_cur <= 0.0 || strike <= 0.0 {
+            return (0.5, 0, p_cur);
+        }
+        let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
+        let bias_frac = self.cfg.brti_bias_bps.max(0.0) / 10_000.0;
+        let sig = sigma_cal.max(1e-6);
+
+        if tte_s <= 60.0 {
+            let now_s = ts_ns.div_euclid(NS);
+            let w_start = self.cfg.window_end_s - 60;
+            let done_end = (self.cfg.window_end_s - 1).min(now_s - 1);
+            let mut sum_off = 0.0f64;
+            let mut sum_fb = 0.0f64;
+            let mut n_off = 0usize;
+            let mut n_fb = 0usize;
+            let mut last_seen: Option<f64> = None;
+            if done_end >= w_start {
+                for s in w_start..=done_end {
+                    let idx = s.rem_euclid(64) as usize;
+                    if let Some((t, p)) = self.official_brti[idx] {
+                        if t == s {
+                            sum_off += p;
+                            n_off += 1;
+                            last_seen = Some(p);
+                            continue;
+                        }
+                    }
+                    if let Some((t, p)) = self.fallback_sec_closes[idx] {
+                        if t == s {
+                            sum_fb += p;
+                            n_fb += 1;
+                            last_seen = Some(p);
+                            continue;
+                        }
+                    }
+                    if let Some(p) = last_seen {
+                        sum_fb += p;
+                        n_fb += 1;
+                    }
+                }
+            }
+            let n_done = n_off + n_fb;
+            if n_done > 0 {
+                let tau = (60 - n_done).max(1) as f64;
+                let mu_raw = (sum_off + sum_fb + tau * p_cur) / 60.0;
+                let mult = if mu_raw >= strike { 1.0 - bias_frac } else { 1.0 + bias_frac };
+                let mu_eff = (sum_off + (sum_fb + tau * p_cur) * mult) / 60.0;
+                let avg_done = (sum_off + sum_fb * mult) / (n_done as f64);
+                let fb_weight = ((n_fb as f64) + tau) / 60.0;
+                let basis_std = 0.00012 * fb_weight;
+                let var_rem = sig * sig * (tau * (tau + 1.0) * (2.0 * tau + 1.0) / 21_600.0) + basis_std * basis_std;
+                let denom = (p_cur * libm::sqrt(var_rem.max(1e-16))).max(1e-8);
+                let z = (mu_eff - strike) / denom;
+                let p_yes = (0.5 * libm::erfc(-z / SQRT_2)).clamp(0.001, 0.999);
+                return (p_yes, n_done, avg_done);
+            }
+        }
+
+        let mult = if p_cur >= strike { 1.0 - bias_frac } else { 1.0 + bias_frac };
+        let p_eff = p_cur * mult;
+        let eff_t = (tte_s - 39.5).max(1.0);
+        let var = sig * sig * eff_t + 0.00012 * 0.00012;
+        let sd = libm::sqrt(var.max(1e-16)).max(1e-6);
+        let z = libm::log(p_eff / strike) / sd;
+        let p_yes = (0.5 * libm::erfc(-z / SQRT_2)).clamp(0.001, 0.999);
+        (p_yes, 0, p_eff)
     }
 
     fn refresh_venue_basis(&mut self, idx: usize, ts_ns: i64) {
@@ -293,11 +413,41 @@ impl SpotImpulseTracker {
         }
     }
 
+    fn emit_theta_tick(&mut self, ts_ns: i64, fair_up: f64, tte_s: f64, allowed_side: Side) -> Option<MarketEvent> {
+        let fair_side_c = 100.0 * if allowed_side == Side::BuyUp { fair_up } else { 1.0 - fair_up };
+        let dt_emit = ts_ns.saturating_sub(self.last_theta_emit_ns);
+        // Emit at 40 Hz (25ms) OR immediately (0 us wait) on any >= +0.4c fair-value jump!
+        if dt_emit >= 25_000_000 || (fair_side_c - self.last_theta_fair_side_c) >= 0.4 {
+            self.last_theta_emit_ns = ts_ns;
+            self.last_theta_fair_side_c = fair_side_c;
+            return Some(MarketEvent::ThetaLeaderTick { ts_ns, fair_up, tte_s, allowed_side });
+        }
+        None
+    }
+
     fn maybe_theta_or_passive_fair(&mut self, ts_ns: i64, fallback_px: f64, sigma: f64, tte_s: f64) -> Option<MarketEvent> {
         let price = if self.cfg.enable_binance_lead { self.composite_usd(ts_ns).unwrap_or(fallback_px) } else { fallback_px };
         if self.cfg.theta_max_tte_s > 0.0 && (6.0..=self.cfg.theta_max_tte_s).contains(&tte_s) {
             let open_px = self.cfg.window_open_usd;
             if open_px > 0.0 {
+                let scale = if self.cfg.theta_sigma_scale > 0.0 { self.cfg.theta_sigma_scale.clamp(0.1, 2.0) } else { 1.0 };
+                let theta_sigma = (sigma * scale).max(1e-6);
+                if self.cfg.kalshi_twap_mode && self.cfg.dip_hunter_only {
+                    if tte_s >= 8.0 {
+                        let (fair_up, n_done, avg_done) = self.kalshi_fair_up(ts_ns, price, theta_sigma);
+                        if n_done >= 8 {
+                            let avg_dist_bps = 10_000.0 * (avg_done - open_px) / open_px;
+                            let min_bps = self.cfg.theta_min_dist_bps.max(0.0);
+                            if avg_dist_bps >= min_bps && price <= avg_done {
+                                return self.emit_theta_tick(ts_ns, fair_up, tte_s, Side::BuyUp);
+                            }
+                            if -avg_dist_bps >= min_bps && price >= avg_done {
+                                return self.emit_theta_tick(ts_ns, fair_up, tte_s, Side::SellUp);
+                            }
+                        }
+                    }
+                    return None;
+                }
                 let dist_bps = 10_000.0 * (price - open_px).abs() / open_px;
                 if dist_bps >= self.cfg.theta_min_dist_bps.max(0.0) {
                     let allowed_side = if price > open_px { Side::BuyUp } else { Side::SellUp };
@@ -307,16 +457,13 @@ impl SpotImpulseTracker {
                         _ => true,
                     };
                     if non_reversing {
-                        let scale = if self.cfg.theta_sigma_scale > 0.0 { self.cfg.theta_sigma_scale.clamp(0.1, 2.0) } else { 1.0 };
-                        let theta_sigma = (sigma * scale).max(1e-6);
-                        let fair_up = instant_fair_up(price, open_px, theta_sigma, tte_s);
-                        let fair_side_c = 100.0 * if allowed_side == Side::BuyUp { fair_up } else { 1.0 - fair_up };
-                        let dt_emit = ts_ns.saturating_sub(self.last_theta_emit_ns);
-                        // Emit at 40 Hz (25ms) OR immediately (0 us wait) on any >= +0.4c fair-value jump!
-                        if dt_emit >= 25_000_000 || (fair_side_c - self.last_theta_fair_side_c) >= 0.4 {
-                            self.last_theta_emit_ns = ts_ns;
-                            self.last_theta_fair_side_c = fair_side_c;
-                            return Some(MarketEvent::ThetaLeaderTick { ts_ns, fair_up, tte_s, allowed_side });
+                        let fair_up = if self.cfg.kalshi_twap_mode {
+                            self.kalshi_fair_up(ts_ns, price, theta_sigma).0
+                        } else {
+                            instant_fair_up(price, open_px, theta_sigma, tte_s)
+                        };
+                        if let Some(ev) = self.emit_theta_tick(ts_ns, fair_up, tte_s, allowed_side) {
+                            return Some(ev);
                         }
                     }
                 }
@@ -326,16 +473,29 @@ impl SpotImpulseTracker {
             return None;
         }
         self.last_fair_emit_ns = ts_ns;
-        let fair_up = instant_fair_up(price, self.cfg.window_open_usd, sigma, tte_s.max(1.0));
+        let fair_up = if self.cfg.kalshi_twap_mode {
+            self.kalshi_fair_up(ts_ns, price, sigma).0
+        } else {
+            instant_fair_up(price, self.cfg.window_open_usd, sigma, tte_s.max(1.0))
+        };
         Some(MarketEvent::SpotFairUpdate { ts_ns, fair_up })
     }
 
     fn build_directed_tick(&mut self, ts_ns: i64, price_usd: f64, base_px_usd: f64, sigma: f64, tte_s: f64) -> MarketEvent {
         self.last_trigger_ns = ts_ns;
         self.last_fair_emit_ns = ts_ns;
-        let brti_fair_up = instant_fair_up(price_usd, self.cfg.window_open_usd, sigma, tte_s);
-        let base_tte_s = tte_s + (self.cfg.lookback_ns.max(0) as f64 / NS as f64);
-        let base_fair_up = instant_fair_up(base_px_usd, self.cfg.window_open_usd, sigma, base_tte_s);
+        let lookback = self.cfg.lookback_ns.max(0);
+        let (brti_fair_up, base_fair_up) = if self.cfg.kalshi_twap_mode {
+            let sig_cal =
+                (sigma * if self.cfg.theta_sigma_scale > 0.0 { self.cfg.theta_sigma_scale.clamp(0.1, 2.0) } else { 0.80 }).max(1e-6);
+            (self.kalshi_fair_up(ts_ns, price_usd, sig_cal).0, self.kalshi_fair_up(ts_ns.saturating_sub(lookback), base_px_usd, sig_cal).0)
+        } else {
+            let base_tte_s = tte_s + (lookback as f64 / NS as f64);
+            (
+                instant_fair_up(price_usd, self.cfg.window_open_usd, sigma, tte_s),
+                instant_fair_up(base_px_usd, self.cfg.window_open_usd, sigma, base_tte_s),
+            )
+        };
         let allowed_side = if price_usd >= base_px_usd { Side::BuyUp } else { Side::SellUp };
         let impulse_delta_c = 100.0
             * if allowed_side == Side::BuyUp { (brti_fair_up - base_fair_up).max(0.0) } else { (base_fair_up - brti_fair_up).max(0.0) };
@@ -354,7 +514,7 @@ impl SpotImpulseTracker {
         }
     }
 
-    /// Process a real-time BBO update from any external lead venue (`GeminiUsd`, `BybitPerp`, `OkxSwap`, `BinanceSpot`).
+    /// Process a real-time BBO update from any external lead venue (`GeminiUsd`, `BybitPerp`, `OkxSwap`, `Binance*`, `GatePerp`).
     pub fn on_lead_venue_bbo(&mut self, venue: LeadVenue, ts_ns: i64, bid: f64, ask: f64) -> Option<MarketEvent> {
         if !self.cfg.enable_binance_lead || !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || ask <= bid || (ask - bid) / bid > 0.0015 {
             return None;
@@ -397,7 +557,7 @@ impl SpotImpulseTracker {
         }
         let sigma = self.current_sigma();
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
-        if self.leads[idx].ticks.len() < 2 {
+        if self.leads[idx].ticks.len() < 2 || (self.cfg.perp_only_trigger && !is_perp_lead(venue)) {
             return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
         }
         let base_mid = self.leads[idx].ticks.front()?.1;
@@ -414,12 +574,26 @@ impl SpotImpulseTracker {
         {
             return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
         }
+        let ret = dpx / base_mid;
         let side_sign = if dpx > 0.0 { 1.0 } else { -1.0 };
         if self.cfg.require_trend_align && self.leads[idx].ticks_2500.len() >= 2 {
             let b25 = self.leads[idx].ticks_2500.front()?.1;
-            let ret = dpx / base_mid;
             let ret25 = (mid - b25) / b25;
             if ret25 * side_sign < 0.5 * ret.abs() {
+                return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
+            }
+        }
+        if self.cfg.perp_only_trigger {
+            let mut agree_perps = 0usize;
+            for v_idx in 1..NUM_LEAD_VENUES {
+                let st = &self.leads[v_idx];
+                if let (Some((t_v, cur_v)), Some(&(_, base_v))) = (st.last_mid, st.ticks.front()) {
+                    if ts_ns.saturating_sub(t_v) <= NS && base_v > 0.0 && ((cur_v - base_v) / base_v) * side_sign >= 0.35 * ret.abs() {
+                        agree_perps += 1;
+                    }
+                }
+            }
+            if agree_perps < 2 {
                 return self.maybe_theta_or_passive_fair(ts_ns, synth_usd, sigma, tte_s);
             }
         }
@@ -469,7 +643,7 @@ impl SpotImpulseTracker {
         }
         let sigma = self.current_sigma();
         let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
-        if self.ticks.len() < 2 {
+        if self.cfg.perp_only_trigger || self.ticks.len() < 2 {
             self.refresh_all_bases(ts_ns);
             return self.maybe_theta_or_passive_fair(ts_ns, price, sigma, tte_s);
         }
@@ -541,22 +715,60 @@ fn frame_slug(v: &Value) -> Option<&str> {
 
 /// Decode one NDJSON line into a [`MarketEvent`] for `target_slug`, advancing `seq` on PM US books.
 pub fn decode_feed_line(line: &str, target_slug: &str, seq: &mut u64) -> Option<MarketEvent> {
-    decode_feed_line_with_spot(line, target_slug, seq, None)
+    decode_feed_line_with_book_and_spot(line, target_slug, seq, None, None)
 }
 
-/// Decode one NDJSON line with optional Coinbase spot-impulse tracking.
+/// Decode one NDJSON line with optional spot-impulse tracking.
 pub fn decode_feed_line_with_spot(
     line: &str,
     target_slug: &str,
     seq: &mut u64,
     spot: Option<&mut SpotImpulseTracker>,
 ) -> Option<MarketEvent> {
+    decode_feed_line_with_book_and_spot(line, target_slug, seq, None, spot)
+}
+
+fn lead_venue_from_name(name: &str) -> Option<LeadVenue> {
+    match name {
+        "gemini_usd" => Some(LeadVenue::GeminiUsd),
+        "bybit_perp" => Some(LeadVenue::BybitPerp),
+        "okx_swap" => Some(LeadVenue::OkxSwap),
+        "binance_fapi" => Some(LeadVenue::BinanceFapi),
+        "binance_dapi" => Some(LeadVenue::BinanceDapi),
+        "gate_perp" => Some(LeadVenue::GatePerp),
+        _ => None,
+    }
+}
+
+/// Decode one NDJSON line with optional Kalshi L2 WS orderbook + multi-venue spot/perp/BRTI tracker.
+pub fn decode_feed_line_with_book_and_spot(
+    line: &str,
+    target_slug: &str,
+    seq: &mut u64,
+    kalshi_book: Option<&mut KalshiOrderBook>,
+    spot: Option<&mut SpotImpulseTracker>,
+) -> Option<MarketEvent> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let ts_ns = json_i64(v.get("ts_ns").or_else(|| v.get("tw")).or_else(|| v.get("received_ns"))).unwrap_or_else(wall_ns);
+    let kind = v.get("kind").or_else(|| v.get("ctl")).and_then(|k| k.as_str()).unwrap_or("");
+    let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
-    // Support Coinbase match frames directly or wrapped inside a tape envelope's `raw` JSON string.
     if let Some(tracker) = spot {
-        let candidate = if v.get("type").and_then(|t| t.as_str()) == Some("match") {
+        if kind == "official_brti" {
+            let sec_s = json_i64(v.get("sec_s"))?;
+            let px = json_f64(v.get("price"))?;
+            tracker.on_official_brti(sec_s, px);
+            return None;
+        }
+        if kind == "perp_bbo" {
+            let venue_name = v.get("venue").and_then(|s| s.as_str())?;
+            let venue = lead_venue_from_name(venue_name)?;
+            let bid = json_f64(v.get("bid"))?;
+            let ask = json_f64(v.get("ask"))?;
+            return tracker.on_lead_venue_bbo(venue, ts_ns, bid, ask);
+        }
+        // Support Coinbase match frames directly or wrapped inside a tape envelope's `raw` JSON string.
+        let candidate = if typ == "match" {
             Some(v.clone())
         } else if let Some(raw_str) = v.get("raw").and_then(|r| r.as_str()) {
             serde_json::from_str::<Value>(raw_str).ok().filter(|r| r.get("type").and_then(|t| t.as_str()) == Some("match"))
@@ -572,16 +784,31 @@ pub fn decode_feed_line_with_spot(
         }
     }
 
+    if matches!(typ, "orderbook_snapshot" | "orderbook_delta") {
+        if let Some(kb) = kalshi_book {
+            return match kb.apply_frame(target_slug, ts_ns, &v) {
+                KalshiBookUpdate::Book(ev) => Some(ev),
+                KalshiBookUpdate::GapReset => Some(MarketEvent::KalshiFeedReset { ts_ns }),
+                KalshiBookUpdate::Ignored => None,
+            };
+        }
+    }
+
     if let Some(slug) = frame_slug(&v) {
         if slug != target_slug {
             return None;
         }
     }
 
-    let kind = v.get("kind").or_else(|| v.get("ctl")).and_then(|k| k.as_str()).unwrap_or("");
     if matches!(kind, "feed_reset" | "reconnect") {
         *seq = 0;
         return Some(MarketEvent::PmusFeedReset { ts_ns });
+    }
+    if kind == "kalshi_feed_reset" {
+        if let Some(kb) = kalshi_book {
+            kb.reset();
+        }
+        return Some(MarketEvent::KalshiFeedReset { ts_ns });
     }
 
     if kind == "fair_tick" || v.get("brti_fair_up").is_some() {
@@ -643,6 +870,7 @@ pub fn spawn_jsonl_feed_tailer(
         let mut seq = 0u64;
         let mut offset = 0u64;
         let mut buf = String::new();
+        let mut kalshi_book = KalshiOrderBook::default();
         let mut spot = spot_cfg.map(SpotImpulseTracker::new);
 
         loop {
@@ -653,6 +881,7 @@ pub fn spawn_jsonl_feed_tailer(
                             // File truncated/rotated: reset offset and notify core of feed reset.
                             offset = 0;
                             seq = 0;
+                            kalshi_book.reset();
                             let _ = tx.send(MarketEvent::PmusFeedReset { ts_ns: wall_ns() }).await;
                         }
                     }
@@ -668,7 +897,13 @@ pub fn spawn_jsonl_feed_tailer(
                                         break;
                                     }
                                     offset += n as u64;
-                                    if let Some(ev) = decode_feed_line_with_spot(&buf, &target_slug, &mut seq, spot.as_mut()) {
+                                    if let Some(ev) = decode_feed_line_with_book_and_spot(
+                                        &buf,
+                                        &target_slug,
+                                        &mut seq,
+                                        Some(&mut kalshi_book),
+                                        spot.as_mut(),
+                                    ) {
                                         if tx.send(ev).await.is_err() {
                                             return;
                                         }
@@ -916,9 +1151,31 @@ pub mod live_ws {
         }
     }
 
-    enum RawSpotTick {
+    pub const KALSHI_WS_URL: &str = "wss://api.elections.kalshi.com/trade-api/ws/v2";
+    pub const KALSHI_BRTI_URL: &str = "https://external-api.kalshi.com/trade-api/v2/cfbenchmarks/values?id=BRTI";
+
+    #[derive(Clone, Debug)]
+    pub enum KalshiAuthSource {
+        SignerSock(PathBuf),
+        CredFile(PathBuf),
+    }
+
+    async fn fetch_kalshi_auth_headers(auth: &KalshiAuthSource, method: &str, path: &str) -> Result<Vec<(String, String)>, String> {
+        match auth {
+            KalshiAuthSource::SignerSock(sock) => {
+                crate::auth_feeds::signing::fetch_kalshi_rest_headers(sock, method, path, Duration::from_secs(2)).await
+            }
+            KalshiAuthSource::CredFile(path_buf) => {
+                let cred = crate::auth_feeds::signing::load_kalshi_credential_file(path_buf)?;
+                Ok(crate::auth_feeds::signing::sign_kalshi_http_headers(&cred, method, path, wall_ns() / 1_000_000))
+            }
+        }
+    }
+
+    pub enum RawSpotTick {
         Coinbase { ts_ns: i64, px_usd: f64 },
         LeadBbo { venue: LeadVenue, ts_ns: i64, bid: f64, ask: f64 },
+        OfficialBrti { sec_s: i64, px_usd: f64 },
     }
 
     async fn forward_spot_event(mut ev: MarketEvent, impulse_delay_ns: i64, tx: &mpsc::Sender<MarketEvent>) -> bool {
@@ -934,18 +1191,27 @@ pub mod live_ws {
         tx.send(ev).await.is_ok()
     }
 
-    /// Spawns a 7-venue `TCP_NODELAY` WebSocket mesh into one lock-free `SpotImpulseTracker`:
-    ///   1. Coinbase Exchange (`ticker` BBO + `matches`, primary USD basis anchor)
-    ///   2. Gemini NY4 `top_of_book` (`USD` BRTI constituent, `7.6ms` p10)
-    ///   3. Bybit `v5` `orderbook.1` (`USDT` linear perp, `72.8ms` p10, `-56ms` vs Coinbase)
-    ///   4. OKX `v5` `bbo-tbt` (`USDT` `10ms` tick-by-tick swap on port `443`, `-38ms` vs Coinbase)
-    ///   5. Binance USD-M Futures `fstream.binance.com` `@bookTicker` (`USDT`, `629/s`, `-40ms` vs Coinbase)
-    ///   6. Binance Coin-M Futures `dstream.binance.com` `@bookTicker` (`USD`, `82.6ms` p10, `-67.8ms` vs Coinbase)
-    ///   7. Gate.io USDT Perpetual `fx-ws.gateio.ws` `futures.book_ticker` (`USDT`, `85.6ms` p10, `+60ms` XCorr lead)
+    /// Spawns a 7-venue `TCP_NODELAY` WebSocket mesh into one lock-free `SpotImpulseTracker`.
     pub fn spawn_coinbase_ws_producer(spot_cfg: SpotImpulseConfig, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
+        spawn_coinbase_ws_producer_with_brti(spot_cfg, None, tx)
+    }
+
+    /// 7-venue global perp/spot mesh plus optional authenticated Kalshi `BRTI_URL` `1s` polling
+    /// when `kalshi_twap_mode` is enabled.
+    pub fn spawn_coinbase_ws_producer_with_brti(
+        spot_cfg: SpotImpulseConfig,
+        kalshi_auth: Option<KalshiAuthSource>,
+        tx: mpsc::Sender<MarketEvent>,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let (raw_tx, mut raw_rx) = mpsc::channel::<RawSpotTick>(2048);
-            let mut handles = Vec::with_capacity(7);
+            let mut handles = Vec::with_capacity(8);
+
+            if spot_cfg.kalshi_twap_mode {
+                if let Some(auth) = kalshi_auth {
+                    handles.push(spawn_kalshi_brti_poller(auth, raw_tx.clone()));
+                }
+            }
 
             // 1. Primary Coinbase Exchange (`ticker` BBO + `matches` on one socket, zero-alloc decode)
             {
@@ -1263,6 +1529,10 @@ pub mod live_ws {
                 let maybe_ev = match tick {
                     RawSpotTick::Coinbase { ts_ns, px_usd } => tracker.on_spot_match(ts_ns, px_usd),
                     RawSpotTick::LeadBbo { venue, ts_ns, bid, ask } => tracker.on_lead_venue_bbo(venue, ts_ns, bid, ask),
+                    RawSpotTick::OfficialBrti { sec_s, px_usd } => {
+                        tracker.on_official_brti(sec_s, px_usd);
+                        None
+                    }
                 };
                 if let Some(ev) = maybe_ev {
                     if !forward_spot_event(ev, delay_ns, &tx).await {
@@ -1331,6 +1601,156 @@ pub mod live_ws {
                     }
                     Err(e) => {
                         eprintln!("pmus ws connect error: {e}");
+                    }
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        })
+    }
+
+    /// Polls Kalshi's official CF Benchmarks BRTI `1s` feed every 1.5s (respecting 429 backoff),
+    /// feeding exact official settlement ticks into `SpotImpulseTracker`.
+    pub fn spawn_kalshi_brti_poller(auth: KalshiAuthSource, raw_tx: mpsc::Sender<RawSpotTick>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let Ok(client) =
+                reqwest::Client::builder().timeout(Duration::from_secs(4)).tcp_nodelay(true).user_agent("doppel-core-exec/0.4").build()
+            else {
+                return;
+            };
+            let mut last_pushed_sec = 0i64;
+            let mut backoff_429_s = 4u64;
+            let mut iv = tokio::time::interval(Duration::from_millis(1500));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                iv.tick().await;
+                if raw_tx.is_closed() {
+                    return;
+                }
+                let Ok(hdrs) = fetch_kalshi_auth_headers(&auth, "GET", "/trade-api/v2/cfbenchmarks/values").await else {
+                    continue;
+                };
+                let mut req = client.get(KALSHI_BRTI_URL);
+                for (k, v) in hdrs {
+                    req = req.header(k, v);
+                }
+                let Ok(resp) = req.send().await else {
+                    continue;
+                };
+                let status = resp.status().as_u16();
+                if status == 429 {
+                    tokio::time::sleep(Duration::from_secs(backoff_429_s)).await;
+                    backoff_429_s = (backoff_429_s * 2).min(30);
+                    continue;
+                }
+                if status != 200 {
+                    continue;
+                }
+                backoff_429_s = 4;
+                let Ok(text) = resp.text().await else { continue };
+                let Ok(doc) = serde_json::from_str::<Value>(&text) else { continue };
+                let Some(arr) = doc.get("data").and_then(|d| d.get("payload")).or_else(|| doc.get("payload")).and_then(|p| p.as_array())
+                else {
+                    continue;
+                };
+                for item in arr {
+                    let Some(t_ms) = json_i64(item.get("time")) else { continue };
+                    let Some(px_usd) = json_f64(item.get("value")) else { continue };
+                    let sec_s = t_ms.div_euclid(1000);
+                    if sec_s >= last_pushed_sec && px_usd > 0.0 {
+                        last_pushed_sec = sec_s;
+                        if raw_tx.send(RawSpotTick::OfficialBrti { sec_s, px_usd }).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Connects directly to authenticated Kalshi Trade API WS v2 (`orderbook_delta`) with `TCP_NODELAY`,
+    /// emitting `KalshiFeedReset` on connect or `seq` gap and `KalshiPrimaryBook` on every BBO update.
+    pub fn spawn_kalshi_ws_producer(ticker: String, auth: KalshiAuthSource, tx: mpsc::Sender<MarketEvent>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                let headers = match fetch_kalshi_auth_headers(&auth, "GET", "/trade-api/ws/v2").await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("kalshi ws auth error: {e}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        continue;
+                    }
+                };
+                let Ok(mut req) = KALSHI_WS_URL.into_client_request() else {
+                    return;
+                };
+                for (k, v) in headers {
+                    if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                        req.headers_mut().insert(hn, hv);
+                    }
+                }
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
+                    Ok((mut ws, _)) => {
+                        backoff = Duration::from_millis(250);
+                        let mut book = KalshiOrderBook::default();
+                        if tx.send(MarketEvent::KalshiFeedReset { ts_ns: wall_ns() }).await.is_err() {
+                            return;
+                        }
+                        let sub = json!({
+                            "id": 1,
+                            "cmd": "subscribe",
+                            "params": {
+                                "channels": ["orderbook_delta"],
+                                "market_tickers": [ticker]
+                            }
+                        })
+                        .to_string();
+                        if ws.send(Message::Text(sub.into())).await.is_err() {
+                            tokio::time::sleep(backoff).await;
+                            continue;
+                        }
+                        while let Some(msg) = ws.next().await {
+                            match msg {
+                                Ok(Message::Text(txt)) => {
+                                    let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                                    let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    match typ {
+                                        "subscribed" => eprintln!("kalshi_ws subscribed ticker={ticker}"),
+                                        "error" => eprintln!(
+                                            "kalshi_ws server_error ticker={ticker} raw={}",
+                                            txt.chars().take(240).collect::<String>()
+                                        ),
+                                        "orderbook_snapshot" | "orderbook_delta" => match book.apply_frame(&ticker, wall_ns(), &v) {
+                                            KalshiBookUpdate::Book(ev) => {
+                                                if tx.send(ev).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            KalshiBookUpdate::GapReset => {
+                                                eprintln!("kalshi_ws seq_gap ticker={ticker}, reconnecting");
+                                                let _ = tx.send(MarketEvent::KalshiFeedReset { ts_ns: wall_ns() }).await;
+                                                break;
+                                            }
+                                            KalshiBookUpdate::Ignored => {}
+                                        },
+                                        _ => {}
+                                    }
+                                }
+                                Ok(Message::Ping(payload)) => {
+                                    let _ = ws.send(Message::Pong(payload)).await;
+                                }
+                                Ok(Message::Close(_)) | Err(_) => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("kalshi ws connect error: {e}");
                     }
                 }
                 if tx.is_closed() {
@@ -1642,5 +2062,90 @@ mod tests {
         let ev = tracker.on_lead_venue_bbo(LeadVenue::BybitPerp, t0 + 6_000_000, 60_029.9, 60_030.1);
         assert!((tracker.composite_usd(t0 + 6_000_000).unwrap() - 60_030.0).abs() < 1e-6);
         assert!(matches!(ev, Some(MarketEvent::ThetaLeaderTick { allowed_side: Side::BuyUp, .. })));
+    }
+
+    #[test]
+    fn kalshi_twap_official_brti_perp_quorum_and_dip_hunter_work() {
+        let end_s = 1_796_000_900i64;
+        let t_early = (end_s - 200) * NS;
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            product_id: "BTC-USD".into(),
+            lookback_ns: 500_000_000,
+            cooldown_ns: NS,
+            window_open_usd: 60_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00020,
+            max_tte_s: 840.0,
+            min_thresh_bps: 3.5,
+            sigma_mult: 1.4,
+            require_trend_align: true,
+            enable_binance_lead: true,
+            theta_max_tte_s: 52.0,
+            theta_min_dist_bps: 1.5,
+            theta_sigma_scale: 0.75,
+            kalshi_twap_mode: true,
+            dip_hunter_only: true,
+            perp_only_trigger: true,
+            brti_bias_bps: 0.6,
+            ..SpotImpulseConfig::default()
+        });
+
+        // Seed Coinbase, Gemini, and 3 global perpetuals at $60,000.
+        let _ = tracker.on_spot_match(t_early, 60_000.0);
+        for v in [LeadVenue::GeminiUsd, LeadVenue::BinanceFapi, LeadVenue::GatePerp, LeadVenue::BybitPerp] {
+            let _ = tracker.on_lead_venue_bbo(v, t_early + 1_000_000, 59_999.9, 60_000.1);
+        }
+
+        // 1) Coinbase-only jump MUST NOT fire when `perp_only_trigger = true`!
+        assert!(tracker.on_spot_match(t_early + 100_000_000, 60_030.0).is_none());
+        let _ = tracker.on_spot_match(t_early + 2_000_000_000, 60_000.0);
+        for v in [LeadVenue::BinanceFapi, LeadVenue::GatePerp, LeadVenue::BybitPerp] {
+            let _ = tracker.on_lead_venue_bbo(v, t_early + 2_000_000_000, 59_999.9, 60_000.1);
+        }
+
+        // 2) Single perp jump (GatePerp alone) stays suppressed until a 2nd perp confirms (`>= 2` perp quorum)!
+        assert!(tracker.on_lead_venue_bbo(LeadVenue::GatePerp, t_early + 2_100_000_000, 60_029.9, 60_030.1).is_none());
+        match tracker.on_lead_venue_bbo(LeadVenue::BinanceFapi, t_early + 2_110_000_000, 60_029.9, 60_030.1) {
+            Some(MarketEvent::DirectedFairTick { allowed_side: Side::BuyUp, spine, impulse_delta_c, .. }) => {
+                assert!(spine.brti_fair_up > 0.56);
+                assert!(impulse_delta_c > 3.0);
+            }
+            other => panic!("expected BuyUp DirectedFairTick on 2nd perp confirmation, got {other:?}"),
+        }
+
+        // 3) Inside final 60s (`tte = 40s`): inject 20 exact official CF-BRTI seconds averaging $60,020 (+3.33 bps > 1.5 bps).
+        for k in 0..20 {
+            tracker.on_official_brti((end_s - 60) + k, 60_020.0);
+        }
+        // Spot sits ABOVE avg_done ($60,024 > $60,020) -> NOT a dip yet (`dip_hunter_only` holds fire)!
+        let t_late = (end_s - 40) * NS;
+        assert!(tracker.on_spot_match(t_late - NS, 60_024.0).is_none());
+        assert!(tracker.on_lead_venue_bbo(LeadVenue::GatePerp, t_late - 900_000_000, 60_023.9, 60_024.1).is_none());
+
+        // Spot pulls back briefly to $60,014 (<= avg_done $60,020, while official TWAP lock-in still > strike) -> Dip-Hunter FIRES on composite median <= avg_done!
+        assert!(tracker.on_lead_venue_bbo(LeadVenue::BinanceFapi, t_late, 60_013.9, 60_014.1).is_none());
+        let ev_dip = tracker.on_lead_venue_bbo(LeadVenue::BybitPerp, t_late + 1_000_000, 60_013.9, 60_014.1);
+        match ev_dip {
+            Some(MarketEvent::ThetaLeaderTick { allowed_side: Side::BuyUp, fair_up, tte_s, .. }) => {
+                assert!(fair_up > 0.72, "locked-in official BRTI TWAP keeps fair_up high on pullback: {fair_up}");
+                assert!((tte_s - 40.0).abs() < 0.05);
+            }
+            other => panic!("expected K1d Dip-Hunter ThetaLeaderTick, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ndjson_tailer_decodes_kalshi_snapshot_and_perp_bbo() {
+        let mut seq = 0;
+        let mut kb = KalshiOrderBook::default();
+        let snap = r#"{"type":"orderbook_snapshot","sid":1,"seq":1,"msg":{"market_ticker":"KXBTC15M-TEST","yes_dollars_fp":[["0.6100","25.00"]],"no_dollars_fp":[["0.3600","30.00"]]}}"#;
+        match decode_feed_line_with_book_and_spot(snap, "KXBTC15M-TEST", &mut seq, Some(&mut kb), None).expect("kalshi snap") {
+            MarketEvent::KalshiPrimaryBook { seq: s, book, .. } => {
+                assert_eq!(s, 1);
+                assert!((book.best_bid_c - 61.0).abs() < 1e-9);
+                assert!((book.best_ask_c - 64.0).abs() < 1e-9);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

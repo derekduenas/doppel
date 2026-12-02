@@ -1,0 +1,28 @@
+[Unit]
+Description=DOPPEL host-isolated Kalshi REST/WS order signer (allowlisted trading & reconcile paths only)
+ConditionPathExists=/etc/doppel/riskd/kalshi-trading.json
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=kalshi-riskd-order-signer
+Group=doppel
+RuntimeDirectory=kalshi-riskd-order-signer
+RuntimeDirectoryMode=0750
+LoadCredential=kalshi-trading-key:/etc/doppel/riskd/kalshi-trading.json
+ExecStart=/opt/doppel/.venv/bin/python /opt/doppel/ops/kalshi_order_signer.py --socket /run/kalshi-riskd-order-signer/orders.sock
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+LimitCORE=0
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

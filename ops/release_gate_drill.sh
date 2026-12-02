@@ -19,7 +19,7 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/doppel-drill.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/5] Binary checksum & --self-test"
+echo "[1/6] Binary checksum & --self-test"
 if command -v sha256sum >/dev/null 2>&1; then
   sha256sum "$BIN"
 else
@@ -27,7 +27,7 @@ else
 fi
 "$BIN" --self-test
 
-echo "[2/4] Refuse --mode live without --arming (expect exit 2)"
+echo "[2/6] Refuse --mode live without --arming (expect exit 2)"
 set +e
 "$BIN" --mode live --slug cpc-btc-updown-5m-drill >/dev/null 2>&1
 rc=$?
@@ -37,7 +37,7 @@ if [[ "$rc" -ne 2 ]]; then
   exit 1
 fi
 
-echo "[3/4] Shadow feed replay with --enable-maker -> post-only quote + confirmed halt on EOF (expect exit 10)"
+echo "[3/6] Shadow feed replay with --enable-maker -> post-only quote + confirmed halt on EOF (expect exit 10)"
 FEED="$TMP/feed.jsonl"
 JOURNAL="$TMP/shadow.jsonl"
 KILL_FILE="$TMP/KILL"
@@ -69,7 +69,7 @@ grep -q '"/v1/orders"' "$JOURNAL" || { echo "FAIL: no maker order recorded in sh
 grep -q '"/v1/orders/open/cancel"' "$JOURNAL" || { echo "FAIL: no cancel-all recorded in shadow journal" >&2; exit 1; }
 [[ -f "$KILL_FILE" ]] || { echo "FAIL: kill latch file was not written" >&2; exit 1; }
 
-echo "[4/4] Shadow start with pre-existing KILL file -> zero orders placed, confirmed halt (expect exit 10)"
+echo "[4/6] Shadow start with pre-existing KILL file -> zero orders placed, confirmed halt (expect exit 10)"
 JOURNAL2="$TMP/shadow2.jsonl"
 set +e
 "$BIN" --mode shadow \
@@ -90,7 +90,7 @@ if grep -q '"/v1/orders"' "$JOURNAL2"; then
   exit 1
 fi
 
-echo "[5/5] Shadow Coinbase spot-impulse replay with --enable-taker -> IOC snipe journaled (expect exit 0)"
+echo "[5/6] Shadow Coinbase spot-impulse replay with --enable-taker -> IOC snipe journaled (expect exit 0)"
 SPOT_FEED="$TMP/spot_feed.jsonl"
 JOURNAL3="$TMP/shadow3.jsonl"
 KILL_FILE3="$TMP/KILL3"
@@ -118,4 +118,78 @@ EOF
 
 grep -q 'TIME_IN_FORCE_IMMEDIATE_OR_CANCEL' "$JOURNAL3" || { echo "FAIL: no IOC taker order recorded in spot-impulse shadow journal" >&2; exit 1; }
 
-echo "RELEASE GATE DRILL PASS (5/5)"
+echo "[6/6] Shadow Kalshi K3 perpetual consensus breakout + pre-existing KILL gate (expect exit 0 then 10)"
+KFEED="$TMP/kalshi_feed.jsonl"
+KJOURNAL="$TMP/kalshi_shadow.jsonl"
+KKILL="$TMP/KILL_KALSHI"
+KKILL_ACTIVE="$TMP/KILL_KALSHI_ACTIVE"
+KEND_S="$(( (NOW_NS / 1000000000) + 200 ))"
+cat >"$KFEED" <<EOF
+{"ts_ns":$((NOW_NS + 1000)),"type":"orderbook_snapshot","msg":{"market_ticker":"KXBTC15M-DRILL","yes_dollars_fp":[["0.5400","40.00"]],"no_dollars_fp":[["0.4400","40.00"]]},"seq":1}
+{"ts_ns":$((NOW_NS + 2000)),"type":"match","product_id":"BTC-USD","price":"60000.00"}
+{"ts_ns":$((NOW_NS + 3000)),"kind":"perp_bbo","venue":"binance_fapi","bid":59999.5,"ask":60000.5}
+{"ts_ns":$((NOW_NS + 4000)),"kind":"perp_bbo","venue":"gate_perp","bid":59999.5,"ask":60000.5}
+{"ts_ns":$((NOW_NS + 200000000)),"kind":"perp_bbo","venue":"binance_fapi","bid":60119.5,"ask":60120.5}
+{"ts_ns":$((NOW_NS + 200001000)),"kind":"perp_bbo","venue":"gate_perp","bid":60119.5,"ask":60120.5}
+EOF
+set +e
+"$BIN" \
+  --venue kalshi \
+  --kalshi-ticker KXBTC15M-DRILL \
+  --mode shadow \
+  --replay-once \
+  --kalshi-twap-mode \
+  --perp-only-trigger \
+  --enable-taker \
+  --enable-binance-lead \
+  --spot-trend-align \
+  --spot-min-thresh-bps 3.5 \
+  --spot-sigma-mult 1.4 \
+  --taker-adverse-buffer-c 4.0 \
+  --taker-min-entry-c 52 \
+  --taker-max-entry-c 88 \
+  --taker-slippage-c 0 \
+  --taker-max-qty 25 \
+  --taker-max-inventory 25 \
+  --window-open-usd 59990 \
+  --window-end-s "$KEND_S" \
+  --feed-jsonl "$KFEED" \
+  --journal "$KJOURNAL" \
+  --kill-file "$KKILL" \
+  --max-run-ms 5000
+RC=$?
+set -e
+if [ "$RC" -ne 0 ]; then
+  echo "FAIL: Kalshi K3 shadow replay exited $RC, expected 0" >&2
+  exit 1
+fi
+grep -q '/trade-api/v2/portfolio/events/orders' "$KJOURNAL" || { echo "FAIL: no Kalshi order route recorded in shadow journal" >&2; exit 1; }
+grep -q 'immediate_or_cancel' "$KJOURNAL" || { echo "FAIL: no Kalshi immediate_or_cancel taker order recorded in shadow journal" >&2; exit 1; }
+
+touch "$KKILL_ACTIVE"
+KJOURNAL_KILL="$TMP/kalshi_killed.jsonl"
+set +e
+"$BIN" \
+  --venue kalshi \
+  --kalshi-ticker KXBTC15M-DRILL \
+  --mode shadow \
+  --replay-once \
+  --enable-taker \
+  --window-open-usd 59950 \
+  --window-end-s "$KEND_S" \
+  --feed-jsonl "$KFEED" \
+  --journal "$KJOURNAL_KILL" \
+  --kill-file "$KKILL_ACTIVE" \
+  --max-run-ms 5000
+RC=$?
+set -e
+if [ "$RC" -ne 10 ]; then
+  echo "FAIL: Kalshi pre-killed start exited $RC, expected 10" >&2
+  exit 1
+fi
+if grep -q '"kind":"OrderRequest"' "$KJOURNAL_KILL"; then
+  echo "FAIL: Kalshi order emitted when KILL file pre-existed" >&2
+  exit 1
+fi
+
+echo "RELEASE GATE DRILL PASS (6/6)"

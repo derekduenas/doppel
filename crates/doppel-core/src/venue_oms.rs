@@ -94,9 +94,10 @@ pub enum VenueWireCommand {
 /// What the adapter needs to know besides the action.
 #[derive(Clone, Debug)]
 pub struct WireCtx {
+    pub primary_venue: Venue,
     pub pmus_slug: String,
     pub kalshi_ticker: Option<String>,
-    /// Filled PM US Up inventory before this action (negative = holding No).
+    /// Filled primary-venue Up inventory before this action (negative = holding No).
     pub inv_up: f64,
     pub quote_ttl_s: u32,
 }
@@ -165,39 +166,50 @@ fn push_pmus(batch: &mut WireBatch, ids: &mut ClientOrderIdGen, side: Side, up_c
     }
 }
 
+fn push_primary(batch: &mut WireBatch, ids: &mut ClientOrderIdGen, ctx: &WireCtx, leg: (Side, f64, f64), inv: f64, tif: TimeInForce) {
+    let (side, up_c, qty) = leg;
+    match ctx.primary_venue {
+        Venue::Pmus => push_pmus(batch, ids, side, up_c, qty, inv, tif),
+        Venue::Kalshi if ctx.kalshi_ticker.is_some() => {
+            batch.push(VenueWireCommand::KalshiOrder { client_order_id: ids.next_id(), buy: side == Side::BuyUp, limit_c: up_c, qty, tif })
+        }
+        Venue::Kalshi => {}
+    }
+}
+
 /// Translate one core action into wire commands.
 pub fn translate_action(action: CoreAction, ids: &mut ClientOrderIdGen, ctx: &WireCtx) -> WireBatch {
     let mut b = WireBatch::empty();
     let rest = TimeInForce::PostOnlyTtl { ttl_s: ctx.quote_ttl_s };
     match action {
         CoreAction::None => {}
-        CoreAction::CancelAll { .. } => b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus }),
+        CoreAction::CancelAll { .. } => b.push(VenueWireCommand::CancelAll { venue: ctx.primary_venue }),
         CoreAction::EmergencyKill { .. } => {
-            b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus });
-            if ctx.kalshi_ticker.is_some() {
+            b.push(VenueWireCommand::CancelAll { venue: ctx.primary_venue });
+            if ctx.primary_venue == Venue::Pmus && ctx.kalshi_ticker.is_some() {
                 b.push(VenueWireCommand::CancelAll { venue: Venue::Kalshi });
             }
         }
         CoreAction::PlaceTaker(t) | CoreAction::PlaceRatchetLock(t) | CoreAction::FlattenPmus(t) => {
-            push_pmus(&mut b, ids, t.side, t.limit_c, t.qty, ctx.inv_up, TimeInForce::Ioc);
+            push_primary(&mut b, ids, ctx, (t.side, t.limit_c, t.qty), ctx.inv_up, TimeInForce::Ioc);
         }
         CoreAction::PlaceSweepReload(sr) => {
-            b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus });
-            push_pmus(&mut b, ids, sr.sweep.side, sr.sweep.limit_c, sr.sweep.qty, ctx.inv_up, TimeInForce::Ioc);
+            b.push(VenueWireCommand::CancelAll { venue: ctx.primary_venue });
+            push_primary(&mut b, ids, ctx, (sr.sweep.side, sr.sweep.limit_c, sr.sweep.qty), ctx.inv_up, TimeInForce::Ioc);
             if sr.reload_qty >= 1.0 {
                 let after = ctx.inv_up + if sr.sweep.side == Side::BuyUp { sr.sweep.qty } else { -sr.sweep.qty };
-                push_pmus(&mut b, ids, sr.reload_side, sr.reload_limit_c, sr.reload_qty, after, rest);
+                push_primary(&mut b, ids, ctx, (sr.reload_side, sr.reload_limit_c, sr.reload_qty), after, rest);
             }
         }
         CoreAction::PlaceMaker { quote, replace } => {
             if replace {
-                b.push(VenueWireCommand::CancelAll { venue: Venue::Pmus });
+                b.push(VenueWireCommand::CancelAll { venue: ctx.primary_venue });
             }
             if let Some(px) = quote.bid_c {
-                push_pmus(&mut b, ids, Side::BuyUp, px, quote.bid_size, ctx.inv_up, rest);
+                push_primary(&mut b, ids, ctx, (Side::BuyUp, px, quote.bid_size), ctx.inv_up, rest);
             }
             if let Some(px) = quote.ask_c {
-                push_pmus(&mut b, ids, Side::SellUp, px, quote.ask_size, ctx.inv_up, rest);
+                push_primary(&mut b, ids, ctx, (Side::SellUp, px, quote.ask_size), ctx.inv_up, rest);
             }
         }
         CoreAction::PlacePairLeg(arb) => {
@@ -225,6 +237,7 @@ mod tests {
 
     fn ctx(inv: f64) -> WireCtx {
         WireCtx {
+            primary_venue: Venue::Pmus,
             pmus_slug: "btc-updown-15m-x".into(),
             kalshi_ticker: Some("KXBTC15M-26NOV292015-15".into()),
             inv_up: inv,
@@ -271,5 +284,28 @@ mod tests {
         let mut ids = ClientOrderIdGen::new(1);
         let b = translate_action(CoreAction::EmergencyKill { latch: RiskLatch::KilledPositionDrift }, &mut ids, &ctx(0.0));
         assert_eq!(b.len(), 2);
+    }
+
+    #[test]
+    fn kalshi_primary_venue_routes_taker_and_cancel_exclusively_to_kalshi() {
+        let mut ids = ClientOrderIdGen::new(9);
+        let kctx = WireCtx {
+            primary_venue: Venue::Kalshi,
+            pmus_slug: "KXBTC15M-26DEC012130-30".into(),
+            kalshi_ticker: Some("KXBTC15M-26DEC012130-30".into()),
+            inv_up: 0.0,
+            quote_ttl_s: 20,
+        };
+        let t = TakerOrderIntent { side: Side::SellUp, limit_c: 32.0, qty: 25.0, net_edge_c: 5.1 };
+        let b = translate_action(CoreAction::PlaceTaker(t), &mut ids, &kctx);
+        assert_eq!(b.len(), 1);
+        assert!(matches!(
+            b.get(0),
+            Some(VenueWireCommand::KalshiOrder { buy: false, limit_c, qty, tif: TimeInForce::Ioc, .. })
+                if (limit_c - 32.0).abs() < 1e-9 && (qty - 25.0).abs() < 1e-9
+        ));
+        let k = translate_action(CoreAction::EmergencyKill { latch: RiskLatch::KilledOperator }, &mut ids, &kctx);
+        assert_eq!(k.len(), 1);
+        assert_eq!(k.get(0), Some(VenueWireCommand::CancelAll { venue: Venue::Kalshi }));
     }
 }
