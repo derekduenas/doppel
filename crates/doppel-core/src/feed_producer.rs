@@ -62,6 +62,9 @@ pub struct SpotImpulseConfig {
     pub perp_only_trigger: bool,
     /// Conservative spot-to-BRTI tracking buffer (bps) applied when unconfirmed fallback spot closes estimate BRTI.
     pub brti_bias_bps: f64,
+    /// When true on `BTC-USD`, runs Layer 2 local synthetic CF-BRTI v17 (`doppel-fair::brti::Replica`)
+    /// across live constituent L2 orderbooks (Coinbase, Kraken, Bitstamp, Bullish) at `25ms` cadence.
+    pub enable_synthetic_l2_brti: bool,
 }
 
 impl Default for SpotImpulseConfig {
@@ -88,6 +91,7 @@ impl Default for SpotImpulseConfig {
             dip_hunter_only: false,
             perp_only_trigger: false,
             brti_bias_bps: 0.0,
+            enable_synthetic_l2_brti: false,
         }
     }
 }
@@ -179,6 +183,12 @@ pub struct SpotImpulseTracker {
     live_var_n: u32,
     official_brti: [Option<(i64, f64)>; 64],
     fallback_sec_closes: [Option<(i64, f64)>; 64],
+    /// Layer 3 live `200ms` (`5 Hz`) official CF Benchmarks tick from Kalshi `cfbenchmarks_value_5hz`.
+    latest_brti_5hz: Option<(i64, f64)>,
+    /// Layer 3 authoritative `15m` running 60s accumulator `(ts_ns, window_size, avg_usd)` from Kalshi `cfbenchmarks_value`.
+    official_avg_60s: Option<(i64, usize, f64)>,
+    /// Layer 2 local synthetic L2 CF-BRTI v17 `(ts_ns, value_usd)` from constituent L2 books (`25ms` cadence).
+    latest_synth_l2_brti: Option<(i64, f64)>,
 }
 
 impl SpotImpulseTracker {
@@ -199,6 +209,9 @@ impl SpotImpulseTracker {
             live_var_n: 0,
             official_brti: [None; 64],
             fallback_sec_closes: [None; 64],
+            latest_brti_5hz: None,
+            official_avg_60s: None,
+            latest_synth_l2_brti: None,
         }
     }
 
@@ -210,6 +223,53 @@ impl SpotImpulseTracker {
         if sec_s > 0 && val_usd.is_finite() && val_usd > 0.0 {
             self.official_brti[sec_s.rem_euclid(64) as usize] = Some((sec_s, val_usd));
         }
+    }
+
+    pub fn on_official_avg_60s(&mut self, ts_ns: i64, window_size: usize, avg_usd: f64) {
+        if (1..=60).contains(&window_size) && avg_usd.is_finite() && avg_usd > 0.0 {
+            self.official_avg_60s = Some((ts_ns, window_size, avg_usd));
+        }
+    }
+
+    pub fn on_official_brti_5hz(&mut self, ts_ns: i64, val_usd: f64) -> Option<MarketEvent> {
+        if !val_usd.is_finite() || val_usd <= 0.0 {
+            return None;
+        }
+        self.latest_brti_5hz = Some((ts_ns, val_usd));
+        if self.cfg.kalshi_twap_mode {
+            let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
+            return self.maybe_theta_or_passive_fair(ts_ns, val_usd, self.current_sigma(), tte_s);
+        }
+        None
+    }
+
+    pub fn on_synthetic_l2_brti(&mut self, ts_ns: i64, val_usd: f64) -> Option<MarketEvent> {
+        if !val_usd.is_finite() || val_usd <= 0.0 {
+            return None;
+        }
+        self.latest_synth_l2_brti = Some((ts_ns, val_usd));
+        if self.cfg.kalshi_twap_mode {
+            let tte_s = (self.cfg.window_end_s * NS - ts_ns) as f64 / NS as f64;
+            return self.maybe_theta_or_passive_fair(ts_ns, val_usd, self.current_sigma(), tte_s);
+        }
+        None
+    }
+
+    /// Best live index estimate `(px_usd, is_zero_bias)`:
+    /// Layer 2 synthetic L2 BRTI (`<= 1.2s`, sanity-checked against 5Hz/fallback) -> Layer 3 `5Hz` official BRTI (`<= 1.2s`) -> fallback.
+    #[inline]
+    pub fn preferred_brti_spot(&self, ts_ns: i64, fallback_px: f64) -> (f64, bool) {
+        let fresh_5hz = self.latest_brti_5hz.filter(|(t, p)| ts_ns.saturating_sub(*t) <= 1_200_000_000 && *p > 0.0).map(|(_, p)| p);
+        let anchor = fresh_5hz.unwrap_or(fallback_px);
+        if let Some((t_l2, p_l2)) = self.latest_synth_l2_brti {
+            if ts_ns.saturating_sub(t_l2) <= 1_200_000_000 && p_l2 > 0.0 && (anchor <= 0.0 || (p_l2 - anchor).abs() <= 0.005 * anchor) {
+                return (p_l2, true);
+            }
+        }
+        if let Some(p5) = fresh_5hz {
+            return (p5, true);
+        }
+        (fallback_px, false)
     }
 
     #[inline]
@@ -285,6 +345,7 @@ impl SpotImpulseTracker {
         let bias_frac = self.cfg.brti_bias_bps.max(0.0) / 10_000.0;
         let sig = sigma_cal.max(1e-6);
 
+        let (live_px, zero_bias_live) = self.preferred_brti_spot(ts_ns, p_cur);
         if tte_s <= 60.0 {
             let now_s = ts_ns.div_euclid(NS);
             let w_start = self.cfg.window_end_s - 60;
@@ -319,27 +380,41 @@ impl SpotImpulseTracker {
                     }
                 }
             }
+            // Prefer Kalshi's authoritative `last_60s_windowed_average_15min` accumulator when fresh and >= local official ticks.
+            if let Some((t_avg, w_size, w_avg)) = self.official_avg_60s {
+                if ts_ns.saturating_sub(t_avg) <= 3 * NS && w_size >= n_off && w_size <= 60 {
+                    sum_off = w_avg * (w_size as f64);
+                    n_off = w_size;
+                    sum_fb = 0.0;
+                    n_fb = 0;
+                }
+            }
             let n_done = n_off + n_fb;
             if n_done > 0 {
                 let tau = (60 - n_done).max(1) as f64;
-                let mu_raw = (sum_off + sum_fb + tau * p_cur) / 60.0;
+                let mu_raw = (sum_off + sum_fb + tau * live_px) / 60.0;
                 let mult = if mu_raw >= strike { 1.0 - bias_frac } else { 1.0 + bias_frac };
-                let mu_eff = (sum_off + (sum_fb + tau * p_cur) * mult) / 60.0;
+                let live_eff = if zero_bias_live { live_px } else { live_px * mult };
+                let mu_eff = (sum_off + sum_fb * mult + tau * live_eff) / 60.0;
                 let avg_done = (sum_off + sum_fb * mult) / (n_done as f64);
-                let fb_weight = ((n_fb as f64) + tau) / 60.0;
-                let basis_std = 0.00012 * fb_weight;
+                let basis_std = if zero_bias_live {
+                    0.00012 * (n_fb as f64 / 60.0) + 0.00002 * (tau / 60.0)
+                } else {
+                    0.00012 * (((n_fb as f64) + tau) / 60.0)
+                };
                 let var_rem = sig * sig * (tau * (tau + 1.0) * (2.0 * tau + 1.0) / 21_600.0) + basis_std * basis_std;
-                let denom = (p_cur * libm::sqrt(var_rem.max(1e-16))).max(1e-8);
+                let denom = (live_px * libm::sqrt(var_rem.max(1e-16))).max(1e-8);
                 let z = (mu_eff - strike) / denom;
                 let p_yes = (0.5 * libm::erfc(-z / SQRT_2)).clamp(0.001, 0.999);
                 return (p_yes, n_done, avg_done);
             }
         }
 
-        let mult = if p_cur >= strike { 1.0 - bias_frac } else { 1.0 + bias_frac };
-        let p_eff = p_cur * mult;
+        let mult = if live_px >= strike { 1.0 - bias_frac } else { 1.0 + bias_frac };
+        let p_eff = if zero_bias_live { live_px } else { live_px * mult };
         let eff_t = (tte_s - 39.5).max(1.0);
-        let var = sig * sig * eff_t + 0.00012 * 0.00012;
+        let b_std = if zero_bias_live { 0.00003 } else { 0.00012 };
+        let var = sig * sig * eff_t + b_std * b_std;
         let sd = libm::sqrt(var.max(1e-16)).max(1e-6);
         let z = libm::log(p_eff / strike) / sd;
         let p_yes = (0.5 * libm::erfc(-z / SQRT_2)).clamp(0.001, 0.999);
@@ -440,14 +515,15 @@ impl SpotImpulseTracker {
                 let theta_sigma = (sigma * scale).max(1e-6);
                 if self.cfg.kalshi_twap_mode && self.cfg.dip_hunter_only {
                     if tte_s >= 8.0 {
-                        let (fair_up, n_done, avg_done) = self.kalshi_fair_up(ts_ns, price, theta_sigma);
+                        let (live_px, _) = self.preferred_brti_spot(ts_ns, price);
+                        let (fair_up, n_done, avg_done) = self.kalshi_fair_up(ts_ns, live_px, theta_sigma);
                         if n_done >= 8 {
                             let avg_dist_bps = 10_000.0 * (avg_done - open_px) / open_px;
                             let min_bps = self.cfg.theta_min_dist_bps.max(0.0);
-                            if avg_dist_bps >= min_bps && price <= avg_done {
+                            if avg_dist_bps >= min_bps && live_px <= avg_done {
                                 return self.emit_theta_tick(ts_ns, fair_up, tte_s, Side::BuyUp);
                             }
-                            if -avg_dist_bps >= min_bps && price >= avg_done {
+                            if -avg_dist_bps >= min_bps && live_px >= avg_done {
                                 return self.emit_theta_tick(ts_ns, fair_up, tte_s, Side::SellUp);
                             }
                         }
@@ -1193,6 +1269,62 @@ pub mod live_ws {
         Coinbase { ts_ns: i64, px_usd: f64 },
         LeadBbo { venue: LeadVenue, ts_ns: i64, bid: f64, ask: f64 },
         OfficialBrti { sec_s: i64, px_usd: f64 },
+        OfficialBrti5Hz { ts_ns: i64, px_usd: f64 },
+        OfficialAvg60s { ts_ns: i64, window_size: usize, avg_usd: f64 },
+        SyntheticL2Brti { ts_ns: i64, px_usd: f64 },
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum KalshiCfWsUpdate {
+        Tick5Hz { ts_ns: i64, px_usd: f64 },
+        Tick1Hz { sec_s: i64, px_usd: f64, avg_15m: Option<(usize, f64)> },
+    }
+
+    /// Parses live Kalshi authenticated WS `cfbenchmarks_value_5hz` (`200ms`) and `cfbenchmarks_value` (`1Hz`)
+    /// frames, extracting both exact `1s` ticks and Kalshi's authoritative `last_60s_windowed_average_15min`.
+    pub fn parse_kalshi_cfbenchmarks_ws_frame(txt: &str, target_id: &str, now_ns: i64) -> Option<KalshiCfWsUpdate> {
+        let doc: Value = serde_json::from_str(txt).ok()?;
+        let typ = doc.get("type").and_then(|v| v.as_str())?;
+        let msg = doc.get("msg")?;
+        if msg.get("index_id").and_then(|v| v.as_str()) != Some(target_id) {
+            return None;
+        }
+        if typ == "cfbenchmarks_value_5hz" {
+            let px_usd = json_f64(msg.get("value_usd"))?;
+            if px_usd <= 0.0 {
+                return None;
+            }
+            let ts_ns = json_i64(msg.get("source_ts_ms")).map(|ms| ms.saturating_mul(1_000_000)).unwrap_or(now_ns);
+            return Some(KalshiCfWsUpdate::Tick5Hz { ts_ns, px_usd });
+        }
+        if typ == "cfbenchmarks_value" {
+            let mut sec_s = now_ns.div_euclid(NS);
+            let mut px_usd = json_f64(msg.get("value_usd")).unwrap_or(0.0);
+            if let Some(data_str) = msg.get("data").and_then(|v| v.as_str()) {
+                if let Ok(inner) = serde_json::from_str::<Value>(data_str) {
+                    if let Some(t_ms) = json_i64(inner.get("time")) {
+                        sec_s = t_ms.div_euclid(1000);
+                    }
+                    if let Some(v) = json_f64(inner.get("value")) {
+                        px_usd = v;
+                    }
+                }
+            }
+            if px_usd <= 0.0 {
+                return None;
+            }
+            let avg_15m = msg.get("last_60s_windowed_average_15min").and_then(|a| {
+                let w = json_i64(a.get("window_size")).and_then(|x| usize::try_from(x).ok())?;
+                let val = json_f64(a.get("value"))?;
+                if (1..=60).contains(&w) && val > 0.0 {
+                    Some((w, val))
+                } else {
+                    None
+                }
+            });
+            return Some(KalshiCfWsUpdate::Tick1Hz { sec_s, px_usd, avg_15m });
+        }
+        None
     }
 
     async fn forward_spot_event(mut ev: MarketEvent, impulse_delay_ns: i64, tx: &mpsc::Sender<MarketEvent>) -> bool {
@@ -1227,7 +1359,10 @@ pub mod live_ws {
             if spot_cfg.kalshi_twap_mode {
                 if let Some(auth) = kalshi_auth {
                     let rti_id = cf_rti_id_for_product(&spot_cfg.product_id).to_string();
-                    handles.push(spawn_kalshi_cf_rti_poller(auth, rti_id, spot_cfg.window_end_s, raw_tx.clone()));
+                    handles.push(spawn_kalshi_cf_ws_producer(auth, rti_id, raw_tx.clone()));
+                }
+                if spot_cfg.enable_synthetic_l2_brti && spot_cfg.product_id == "BTC-USD" {
+                    handles.push(spawn_synthetic_l2_brti_producer(raw_tx.clone()));
                 }
             }
 
@@ -1551,6 +1686,12 @@ pub mod live_ws {
                         tracker.on_official_brti(sec_s, px_usd);
                         None
                     }
+                    RawSpotTick::OfficialBrti5Hz { ts_ns, px_usd } => tracker.on_official_brti_5hz(ts_ns, px_usd),
+                    RawSpotTick::OfficialAvg60s { ts_ns, window_size, avg_usd } => {
+                        tracker.on_official_avg_60s(ts_ns, window_size, avg_usd);
+                        None
+                    }
+                    RawSpotTick::SyntheticL2Brti { ts_ns, px_usd } => tracker.on_synthetic_l2_brti(ts_ns, px_usd),
                 };
                 if let Some(ev) = maybe_ev {
                     if !forward_spot_event(ev, delay_ns, &tx).await {
@@ -1630,85 +1771,253 @@ pub mod live_ws {
         })
     }
 
-    /// Polls Kalshi's official CF Benchmarks BRTI `1s` feed (defaults to `BRTI`).
+    /// Streams Kalshi's official CF Benchmarks BRTI via authenticated WS (`5Hz` + `1Hz`).
     pub fn spawn_kalshi_brti_poller(auth: KalshiAuthSource, raw_tx: mpsc::Sender<RawSpotTick>) -> tokio::task::JoinHandle<()> {
-        spawn_kalshi_cf_rti_poller(auth, "BRTI".to_string(), 0, raw_tx)
+        spawn_kalshi_cf_ws_producer(auth, "BRTI".to_string(), raw_tx)
     }
 
-    /// Polls Kalshi's official CF Benchmarks `1s` RTI feed (`BRTI`, `ETHUSD_RTI`, `SOLUSD_RTI`, `XRPUSD_RTI`)
-    /// with deterministic per-asset stagger and adaptive cadence (`10s` pre-75s, `2.5s` inside the final 75s
-    /// settlement window) so concurrent multi-asset streams stay well below rate limits while receiving 100%
-    /// of official `1s` settlement prints.
-    pub fn spawn_kalshi_cf_rti_poller(
+    async fn backfill_kalshi_cf_rest_once(
+        client: &reqwest::Client,
+        auth: &KalshiAuthSource,
+        rti_id: &str,
+        raw_tx: &mpsc::Sender<RawSpotTick>,
+    ) {
+        let Ok(hdrs) = fetch_kalshi_auth_headers(auth, "GET", "/trade-api/v2/cfbenchmarks/values").await else {
+            return;
+        };
+        let url = format!("{KALSHI_CF_BENCHMARKS_BASE}?id={rti_id}");
+        let mut req = client.get(&url);
+        for (k, v) in hdrs {
+            req = req.header(k, v);
+        }
+        let Ok(resp) = req.send().await else { return };
+        if resp.status().as_u16() != 200 {
+            return;
+        }
+        let Ok(text) = resp.text().await else { return };
+        let Ok(doc) = serde_json::from_str::<Value>(&text) else { return };
+        let Some(arr) = doc.get("data").and_then(|d| d.get("payload")).or_else(|| doc.get("payload")).and_then(|p| p.as_array()) else {
+            return;
+        };
+        for item in arr {
+            let Some(t_ms) = json_i64(item.get("time")) else { continue };
+            let Some(px_usd) = json_f64(item.get("value")) else { continue };
+            if px_usd > 0.0 && raw_tx.send(RawSpotTick::OfficialBrti { sec_s: t_ms.div_euclid(1000), px_usd }).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Layer 3 Settlement Truth: streams Kalshi's authenticated WS `cfbenchmarks_value_5hz` (`200ms`)
+    /// and `cfbenchmarks_value` (`1Hz` + authoritative `last_60s_windowed_average_15min`) with a single
+    /// one-shot REST backfill on connect/reconnect (zero continuous REST polling, zero `429` risk).
+    pub fn spawn_kalshi_cf_ws_producer(
         auth: KalshiAuthSource,
         rti_id: String,
-        window_end_s: i64,
         raw_tx: mpsc::Sender<RawSpotTick>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let Ok(client) =
-                reqwest::Client::builder().timeout(Duration::from_secs(4)).tcp_nodelay(true).user_agent("doppel-core-exec/0.4").build()
-            else {
-                return;
-            };
-            let url = format!("{KALSHI_CF_BENCHMARKS_BASE}?id={rti_id}");
-            let stagger_ms = match rti_id.as_str() {
-                "BRTI" => 0u64,
-                "SOLUSD_RTI" => 650,
-                "ETHUSD_RTI" => 1300,
-                "XRPUSD_RTI" => 1950,
-                _ => 300,
-            };
-            if stagger_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
-            }
-            let mut last_pushed_sec = 0i64;
-            let mut backoff_429_s = 4u64;
+            let rest_client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .tcp_nodelay(true)
+                .user_agent("doppel-core-exec/0.4")
+                .build()
+                .ok();
+            let mut backoff = Duration::from_millis(250);
             loop {
                 if raw_tx.is_closed() {
                     return;
                 }
-                let Ok(hdrs) = fetch_kalshi_auth_headers(&auth, "GET", "/trade-api/v2/cfbenchmarks/values").await else {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    continue;
-                };
-                let mut req = client.get(&url);
-                for (k, v) in hdrs {
-                    req = req.header(k, v);
+                if let Some(ref c) = rest_client {
+                    backfill_kalshi_cf_rest_once(c, &auth, &rti_id, &raw_tx).await;
                 }
-                if let Ok(resp) = req.send().await {
-                    let status = resp.status().as_u16();
-                    if status == 429 {
-                        tokio::time::sleep(Duration::from_secs(backoff_429_s)).await;
-                        backoff_429_s = (backoff_429_s * 2).min(30);
+                let headers = match fetch_kalshi_auth_headers(&auth, "GET", "/trade-api/ws/v2").await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("kalshi cf_ws auth error ({rti_id}): {e}");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
                         continue;
                     }
-                    if status == 200 {
-                        backoff_429_s = 4;
-                        if let Ok(text) = resp.text().await {
-                            if let Ok(doc) = serde_json::from_str::<Value>(&text) {
-                                if let Some(arr) =
-                                    doc.get("data").and_then(|d| d.get("payload")).or_else(|| doc.get("payload")).and_then(|p| p.as_array())
-                                {
-                                    for item in arr {
-                                        let Some(t_ms) = json_i64(item.get("time")) else { continue };
-                                        let Some(px_usd) = json_f64(item.get("value")) else { continue };
-                                        let sec_s = t_ms.div_euclid(1000);
-                                        if sec_s >= last_pushed_sec && px_usd > 0.0 {
-                                            last_pushed_sec = sec_s;
-                                            if raw_tx.send(RawSpotTick::OfficialBrti { sec_s, px_usd }).await.is_err() {
-                                                return;
-                                            }
+                };
+                let Ok(mut req) = KALSHI_WS_URL.into_client_request() else {
+                    return;
+                };
+                for (k, v) in headers {
+                    if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                        req.headers_mut().insert(hn, hv);
+                    }
+                }
+                match tokio_tungstenite::connect_async_with_config(req, None, true).await {
+                    Ok((mut ws, _)) => {
+                        backoff = Duration::from_millis(250);
+                        let sub = json!({
+                            "id": 1,
+                            "cmd": "subscribe",
+                            "params": {
+                                "channels": ["cfbenchmarks_value_5hz", "cfbenchmarks_value"],
+                                "index_ids": [rti_id]
+                            }
+                        })
+                        .to_string();
+                        if ws.send(Message::Text(sub.into())).await.is_err() {
+                            tokio::time::sleep(backoff).await;
+                            continue;
+                        }
+                        eprintln!("kalshi_cf_ws subscribed id={rti_id} channels=5hz+1hz");
+                        while let Some(msg) = ws.next().await {
+                            let Ok(Message::Text(txt)) = msg else { continue };
+                            let now_ns = wall_ns();
+                            match parse_kalshi_cfbenchmarks_ws_frame(&txt, &rti_id, now_ns) {
+                                Some(KalshiCfWsUpdate::Tick5Hz { ts_ns, px_usd }) => {
+                                    if raw_tx.send(RawSpotTick::OfficialBrti5Hz { ts_ns, px_usd }).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Some(KalshiCfWsUpdate::Tick1Hz { sec_s, px_usd, avg_15m }) => {
+                                    if raw_tx.send(RawSpotTick::OfficialBrti { sec_s, px_usd }).await.is_err() {
+                                        return;
+                                    }
+                                    if let Some((window_size, avg_usd)) = avg_15m {
+                                        if raw_tx.send(RawSpotTick::OfficialAvg60s { ts_ns: now_ns, window_size, avg_usd }).await.is_err() {
+                                            return;
                                         }
                                     }
                                 }
+                                None => {}
                             }
                         }
                     }
+                    Err(e) => eprintln!("kalshi cf_ws connect error ({rti_id}): {e}"),
                 }
-                let now_s = wall_ns() / NS;
-                let sleep_ms = if window_end_s > 0 && window_end_s - now_s > 75 { 10_000 } else { 2_500 };
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                if raw_tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
+        })
+    }
+
+    /// Layer 2 Pre-Index Shadow: computes deterministic CF Benchmarks BRTI v17 (`doppel-fair::brti::Replica`)
+    /// at up to `40 Hz` (`25ms` cadence) from live constituent BTC-USD L2 WebSocket orderbooks
+    /// (Coinbase Advanced Trade, Kraken v2, Bitstamp, Bullish) for `100–800ms` pre-publication BRTI visibility.
+    pub fn spawn_synthetic_l2_brti_producer(raw_tx: mpsc::Sender<RawSpotTick>) -> tokio::task::JoinHandle<()> {
+        use doppel_fair::brti::Replica;
+        use doppel_fair::venue::{Venue as FairVenue, VenueBook};
+
+        tokio::spawn(async move {
+            let (l2_tx, mut l2_rx) = mpsc::channel::<(FairVenue, String, i64)>(512);
+            let mut l2_handles = Vec::with_capacity(4);
+
+            let feeds: [(FairVenue, &'static str, Vec<String>); 4] = [
+                (
+                    FairVenue::Coinbase,
+                    "wss://advanced-trade-ws.coinbase.com",
+                    vec![
+                        json!({"type": "subscribe", "product_ids": ["BTC-USD"], "channel": "level2"}).to_string(),
+                        json!({"type": "subscribe", "product_ids": ["BTC-USD"], "channel": "heartbeats"}).to_string(),
+                    ],
+                ),
+                (
+                    FairVenue::Kraken,
+                    "wss://ws.kraken.com/v2",
+                    vec![json!({"method": "subscribe", "params": {"channel": "book", "symbol": ["BTC/USD"], "depth": 1000}}).to_string()],
+                ),
+                (
+                    FairVenue::Bitstamp,
+                    "wss://ws.bitstamp.net",
+                    vec![json!({"event": "bts:subscribe", "data": {"channel": "order_book_btcusd"}}).to_string()],
+                ),
+                (
+                    FairVenue::Bullish,
+                    "wss://api.exchange.bullish.com/trading-api/v1/market-data/orderbook",
+                    vec![json!({"jsonrpc": "2.0", "type": "command", "method": "subscribe", "params": {"topic": "l2Orderbook", "symbol": "BTCUSD"}, "id": "1"}).to_string()],
+                ),
+            ];
+
+            for (venue, url, subs) in feeds {
+                let tx_v = l2_tx.clone();
+                l2_handles.push(tokio::spawn(async move {
+                    let mut backoff = Duration::from_millis(500);
+                    loop {
+                        if tx_v.is_closed() {
+                            return;
+                        }
+                        if let Ok((mut ws, _)) = tokio_tungstenite::connect_async_with_config(url, None, true).await {
+                            backoff = Duration::from_millis(500);
+                            let mut sub_ok = true;
+                            for s in &subs {
+                                if ws.send(Message::Text(s.clone().into())).await.is_err() {
+                                    sub_ok = false;
+                                    break;
+                                }
+                            }
+                            if !sub_ok {
+                                tokio::time::sleep(backoff).await;
+                                continue;
+                            }
+                            while let Some(msg) = ws.next().await {
+                                let Ok(Message::Text(txt)) = msg else { continue };
+                                // Non-blocking try_send prevents slow L2 bursts from piling latency.
+                                let _ = tx_v.try_send((venue, txt.to_string(), wall_ns()));
+                            }
+                        }
+                        if tx_v.is_closed() {
+                            return;
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(8));
+                    }
+                }));
+            }
+            drop(l2_tx);
+
+            let mut books = [
+                VenueBook::new(FairVenue::Coinbase),
+                VenueBook::new(FairVenue::Kraken),
+                VenueBook::new(FairVenue::Bitstamp),
+                VenueBook::new(FairVenue::Bullish),
+            ];
+            let mut replica = Replica::default();
+            let mut last_calc_ns = 0i64;
+            let mut logged_live = false;
+
+            while let Some((venue, raw, ts_ns)) = l2_rx.recv().await {
+                let slot = match venue {
+                    FairVenue::Coinbase => 0,
+                    FairVenue::Kraken => 1,
+                    FairVenue::Bitstamp => 2,
+                    FairVenue::Bullish => 3,
+                    _ => continue,
+                };
+                if books[slot].apply(&raw, ts_ns).is_err() {
+                    books[slot].reset();
+                    continue;
+                }
+                if !books[slot].book.valid || ts_ns.saturating_sub(last_calc_ns) < 25_000_000 {
+                    continue;
+                }
+                let valid_count = books.iter().filter(|b| b.book.valid && ts_ns.saturating_sub(b.book.last_update_ns) <= 8 * NS).count();
+                if valid_count < 2 {
+                    continue;
+                }
+                last_calc_ns = ts_ns;
+                let snap = books[slot].book.snapshot_depth(250);
+                if let Ok(out) = replica.apply(venue.name(), &snap, ts_ns) {
+                    if out.value.is_finite() && out.value > 0.0 {
+                        if !logged_live {
+                            logged_live = true;
+                            eprintln!("synthetic_l2_brti live venues={:?} value={:.2}", out.venues, out.value);
+                        }
+                        if raw_tx.send(RawSpotTick::SyntheticL2Brti { ts_ns, px_usd: out.value }).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            for h in l2_handles {
+                h.abort();
             }
         })
     }
@@ -2206,5 +2515,51 @@ mod tests {
             ..SpotImpulseConfig::default()
         });
         assert!((sol.current_sigma() - 0.00035).abs() < 1e-9);
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn parses_live_kalshi_5hz_and_1hz_avg60s_and_fuses_synthetic_l2_brti() {
+        let f5 = r#"{"type":"cfbenchmarks_value_5hz","sid":1,"seq":1,"msg":{"index_id":"BRTI","value_usd":"59828.64000000","source_ts_ms":1796191468200}}"#;
+        assert_eq!(
+            live_ws::parse_kalshi_cfbenchmarks_ws_frame(f5, "BRTI", 1_796_191_468_220_000_000),
+            Some(live_ws::KalshiCfWsUpdate::Tick5Hz { ts_ns: 1_796_191_468_200_000_000, px_usd: 59828.64 })
+        );
+        assert!(live_ws::parse_kalshi_cfbenchmarks_ws_frame(f5, "SOLUSD_RTI", 0).is_none());
+
+        let f1 = r#"{"type":"cfbenchmarks_value","sid":2,"seq":5,"msg":{"index_id":"BRTI","data":"{\"type\":\"value\",\"time\":1796191502000,\"id\":\"BRTI\",\"value\":\"59822.36\"}","last_60s_windowed_average_15min":{"value":"59840.63000000","window_size":22}}}"#;
+        assert_eq!(
+            live_ws::parse_kalshi_cfbenchmarks_ws_frame(f1, "BRTI", 1_796_191_502_050_000_000),
+            Some(live_ws::KalshiCfWsUpdate::Tick1Hz { sec_s: 1_796_191_502, px_usd: 59822.36, avg_15m: Some((22, 59840.63)) })
+        );
+
+        let end_s = 1_700_000_900i64;
+        let t_late = (end_s - 35) * NS;
+        let mut tracker = SpotImpulseTracker::new(SpotImpulseConfig {
+            window_open_usd: 60_000.0,
+            window_end_s: end_s,
+            sigma_per_sqrt_s: 0.00022,
+            theta_max_tte_s: 52.0,
+            theta_min_dist_bps: 1.5,
+            theta_sigma_scale: 0.75,
+            kalshi_twap_mode: true,
+            dip_hunter_only: true,
+            brti_bias_bps: 0.6,
+            ..SpotImpulseConfig::default()
+        });
+        // Feed authoritative 25s accumulator ($60,022 > strike) with ZERO local ring entries!
+        tracker.on_official_avg_60s(t_late - 200_000_000, 25, 60_022.0);
+        // Official 5Hz sits above avg_done ($60,026 > $60,022) -> holds fire
+        assert!(tracker.on_official_brti_5hz(t_late - 100_000_000, 60_026.0).is_none());
+        // Corrupt Layer 2 outlier (>0.5% away from 5Hz) is ignored and falls back to 5Hz
+        let _ = tracker.on_synthetic_l2_brti(t_late - 50_000_000, 59_000.0);
+        assert_eq!(tracker.preferred_brti_spot(t_late, 60_026.0), (60_026.0, true));
+        // Clean Layer 2 L2-BRTI dip ($60,016 <= $60,022) fires K1d Dip-Hunter immediately!
+        match tracker.on_synthetic_l2_brti(t_late, 60_016.0) {
+            Some(MarketEvent::ThetaLeaderTick { allowed_side: Side::BuyUp, fair_up, .. }) => {
+                assert!(fair_up > 0.78, "authoritative avg60s + Layer 2 L2 BRTI keeps fair high: {fair_up}");
+            }
+            other => panic!("expected K1d ThetaLeaderTick from Layer 2 synthetic L2 BRTI, got {other:?}"),
+        }
     }
 }
