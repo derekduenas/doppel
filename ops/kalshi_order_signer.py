@@ -5,6 +5,7 @@ Listens on a root/group-restricted Unix domain socket (/run/kalshi-riskd-order-s
 and signs ONLY allowlisted Kalshi V2 trading, reconciliation, BRTI, and market-data WS endpoints:
   - POST   /trade-api/v2/portfolio/events/orders
   - DELETE /trade-api/v2/portfolio/events/orders
+  - GET    /trade-api/v2/portfolio/events/orders
   - GET    /trade-api/v2/portfolio/orders
   - GET    /trade-api/v2/portfolio/positions
   - GET    /trade-api/v2/portfolio/balance
@@ -38,6 +39,7 @@ SigningPrivKey = ed25519.Ed25519PrivateKey | rsa.RSAPrivateKey
 ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     ("POST", "/trade-api/v2/portfolio/events/orders"),
     ("DELETE", "/trade-api/v2/portfolio/events/orders"),
+    ("GET", "/trade-api/v2/portfolio/events/orders"),
     ("GET", "/trade-api/v2/portfolio/orders"),
     ("GET", "/trade-api/v2/portfolio/positions"),
     ("GET", "/trade-api/v2/portfolio/balance"),

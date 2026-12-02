@@ -14,8 +14,9 @@
 //!   orders carry an expiry instead (`TimeInForce::PostOnlyTtl`).
 //!
 //! UNVERIFIED (documented field, format not shown in the docs; must be checked against the venue before
-//! any live use): the PM US `goodTillTime` string format, Kalshi `expiration_time` on a
-//! `good_till_canceled` order, and the Kalshi open-order listing `GET /trade-api/v2/portfolio/orders?status=resting`.
+//! any live maker use): the PM US `goodTillTime` string format and Kalshi `expiration_time` on a
+//! `good_till_canceled` order. (`GET /trade-api/v2/portfolio/orders?status=resting` verified live
+//! 2026-12-02 returning `200 {"cursor":"","orders":[]}`.)
 
 use serde_json::{json, Value};
 
@@ -158,7 +159,7 @@ pub fn reconcile_requests(venue: Venue) -> (HttpWireRequest, HttpWireRequest) {
 }
 
 /// The request whose answer says how many orders still rest, used to confirm a kill.
-/// PM US: cancel again; an empty `canceledOrderIds` means nothing was left. Kalshi: list resting orders (UNVERIFIED path).
+/// PM US: cancel again; an empty `canceledOrderIds` means nothing was left. Kalshi: list resting orders (verified live 2026-12-02).
 pub fn open_orders_request(venue: Venue, ctx: &WireCtx) -> HttpWireRequest {
     match venue {
         Venue::Pmus => HttpWireRequest {
