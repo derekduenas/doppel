@@ -130,7 +130,7 @@ def policy_prune(policy: dict, audit_path: Path, floor_gib: int = 12, *, max_fil
         rec = audit.get(name, {})
         paths = rec.get("verified_paths")
         keys = rec.get("remote_keys") if storage.archive_owns(cls) else None
-        if (root.is_symlink() or not 7 <= cls["local_days"] <= 14 or not isinstance(paths, list)
+        if (root.is_symlink() or not 3 <= cls["local_days"] <= 14 or not isinstance(paths, list)
                 or not all(isinstance(path, str) for path in paths) or len(set(paths)) != len(paths)
                 or rec.get("verified") != len(paths) or rec.get("local_days") != cls["local_days"]):
             raise ValueError(f"missing or invalid size-audit scope: {name}")

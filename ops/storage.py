@@ -192,7 +192,8 @@ def summarize_verify(policy: dict, cls: dict, *, dry_run: bool, inventory: list[
 
 
 def remote_files(policy: dict, cls: dict) -> dict[str, int]:
-    r = rclone(policy, "lsjson", "-R", "--files-only", f"{policy['r2']['remote']}/{cls['r2']}")
+    r = rclone(policy, "lsjson", "-R", "--fast-list", "--no-mimetype", "--no-modtime", "--files-only",
+               f"{policy['r2']['remote']}/{cls['r2']}")
     if r.returncode != 0:
         if "directory not found" in r.stderr.lower():
             return {}
@@ -260,10 +261,14 @@ def cmd_audit(policy: dict, as_json: bool, name: str | None) -> int:
     report: dict = {"schema": AUDIT_SCHEMA, "t": int(now), "policy_sha256": policy_sha256(policy),
                     "classes": {}, "unclassified": unclassified(policy)}
     bad = bool(report["unclassified"])
+    remote_cache: dict[str, dict[str, int]] = {}
     for c in classes(policy, name):
         local = local_files(c, policy["do_only"]["skip_names"], now)
         mtimes = {k: (Path(c["local"]) / k).stat().st_mtime for k in local}
-        remote = remote_files(policy, c)
+        r2_prefix = c["r2"]
+        if r2_prefix not in remote_cache:
+            remote_cache[r2_prefix] = remote_files(policy, c)
+        remote = remote_cache[r2_prefix]
         keys = {}
         if archive_owns(c):
             seals = local_seals(Path(c["local"]))
