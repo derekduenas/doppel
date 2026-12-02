@@ -208,3 +208,24 @@ def test_archive_cutover_keeps_flat_only_hours_and_checks_immutable_manifest(tmp
     monkeypatch.setattr(janitor.storage, "remote_digest", digest)
     assert janitor.policy_prune(policy, audit_path, 0, now=NOW)["deleted"] == [f"tape/{active_key}"]
     assert flat.exists() and not active.exists()
+
+
+def test_policy_allows_four_day_retention_and_rejects_below_three(tmp_path, monkeypatch):
+    root = tmp_path / "tape"
+    old = write_segment(root, "clob_btc_5m", "20261122", data=b"old")
+    keep = write_segment(root, "clob_btc_5m", "20261125", data=b"keep")
+    listed = [f.relative_to(root).as_posix() for f in (old, keep)]
+    for days, ok in ((4, True), (2, False)):
+        cls = {"name": "tape", "local": str(root), "local_days": days}
+        policy = {"class": [cls], "audit": {"grace": "3h"}}
+        audit = {"schema": janitor.storage.AUDIT_SCHEMA, "policy_sha256": janitor.storage.policy_sha256(policy),
+                 "t": int(NOW.timestamp()), "unclassified": [],
+                 "classes": {"tape": {"verified": len(listed), "verified_paths": listed, "local_days": days}}}
+        path = tmp_path / f"audit_{days}.json"
+        path.write_text(json.dumps(audit))
+        if ok:
+            preview = janitor.policy_prune(policy, path, 0, dry_run=True, now=NOW)
+            assert preview["ready"] == [f"tape/{listed[0]}"]
+        else:
+            with pytest.raises(ValueError, match="size-audit scope"):
+                janitor.policy_prune(policy, path, 0, dry_run=True, now=NOW)
