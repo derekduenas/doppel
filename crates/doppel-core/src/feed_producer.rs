@@ -228,9 +228,15 @@ impl SpotImpulseTracker {
         let prior_var = base * base;
         let blended_var = (60.0 * prior_var + self.live_var_sum) / (60.0 + f64::from(self.live_var_n));
         let sig = libm::sqrt(blended_var.max(1e-12));
-        let (min_sig, max_sig) = if self.cfg.product_id == "BTC-USD" {
-            let floor = if self.cfg.kalshi_twap_mode { 0.00018 } else { 0.00015 };
-            (floor, 0.00060)
+        let (min_sig, max_sig) = if self.cfg.kalshi_twap_mode {
+            match self.cfg.product_id.as_str() {
+                "BTC-USD" => (0.00018, 0.00060),
+                "ETH-USD" => (0.000252, 0.00084),
+                "SOL-USD" | "XRP-USD" => (0.00035, 0.00120),
+                _ => ((0.55 * base).max(0.00018), (2.4 * base).max(0.00060)),
+            }
+        } else if self.cfg.product_id == "BTC-USD" {
+            (0.00015, 0.00060)
         } else {
             ((0.55 * base).max(0.00015), (2.4 * base).max(0.00060))
         };
@@ -1151,8 +1157,19 @@ pub mod live_ws {
         }
     }
 
+    pub fn cf_rti_id_for_product(product_id: &str) -> &'static str {
+        match product_id {
+            "BTC-USD" => "BRTI",
+            "ETH-USD" => "ETHUSD_RTI",
+            "SOL-USD" => "SOLUSD_RTI",
+            "XRP-USD" => "XRPUSD_RTI",
+            _ => "BRTI",
+        }
+    }
+
     pub const KALSHI_WS_URL: &str = "wss://api.elections.kalshi.com/trade-api/ws/v2";
-    pub const KALSHI_BRTI_URL: &str = "https://external-api.kalshi.com/trade-api/v2/cfbenchmarks/values?id=BRTI";
+    pub const KALSHI_CF_BENCHMARKS_BASE: &str = "https://api.elections.kalshi.com/trade-api/v2/cfbenchmarks/values";
+    pub const KALSHI_BRTI_URL: &str = "https://api.elections.kalshi.com/trade-api/v2/cfbenchmarks/values?id=BRTI";
 
     #[derive(Clone, Debug)]
     pub enum KalshiAuthSource {
@@ -1209,7 +1226,8 @@ pub mod live_ws {
 
             if spot_cfg.kalshi_twap_mode {
                 if let Some(auth) = kalshi_auth {
-                    handles.push(spawn_kalshi_brti_poller(auth, raw_tx.clone()));
+                    let rti_id = cf_rti_id_for_product(&spot_cfg.product_id).to_string();
+                    handles.push(spawn_kalshi_cf_rti_poller(auth, rti_id, spot_cfg.window_end_s, raw_tx.clone()));
                 }
             }
 
@@ -1612,61 +1630,85 @@ pub mod live_ws {
         })
     }
 
-    /// Polls Kalshi's official CF Benchmarks BRTI `1s` feed every 1.5s (respecting 429 backoff),
-    /// feeding exact official settlement ticks into `SpotImpulseTracker`.
+    /// Polls Kalshi's official CF Benchmarks BRTI `1s` feed (defaults to `BRTI`).
     pub fn spawn_kalshi_brti_poller(auth: KalshiAuthSource, raw_tx: mpsc::Sender<RawSpotTick>) -> tokio::task::JoinHandle<()> {
+        spawn_kalshi_cf_rti_poller(auth, "BRTI".to_string(), 0, raw_tx)
+    }
+
+    /// Polls Kalshi's official CF Benchmarks `1s` RTI feed (`BRTI`, `ETHUSD_RTI`, `SOLUSD_RTI`, `XRPUSD_RTI`)
+    /// with deterministic per-asset stagger and adaptive cadence (`10s` pre-75s, `2.5s` inside the final 75s
+    /// settlement window) so concurrent multi-asset streams stay well below rate limits while receiving 100%
+    /// of official `1s` settlement prints.
+    pub fn spawn_kalshi_cf_rti_poller(
+        auth: KalshiAuthSource,
+        rti_id: String,
+        window_end_s: i64,
+        raw_tx: mpsc::Sender<RawSpotTick>,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let Ok(client) =
                 reqwest::Client::builder().timeout(Duration::from_secs(4)).tcp_nodelay(true).user_agent("doppel-core-exec/0.4").build()
             else {
                 return;
             };
+            let url = format!("{KALSHI_CF_BENCHMARKS_BASE}?id={rti_id}");
+            let stagger_ms = match rti_id.as_str() {
+                "BRTI" => 0u64,
+                "SOLUSD_RTI" => 650,
+                "ETHUSD_RTI" => 1300,
+                "XRPUSD_RTI" => 1950,
+                _ => 300,
+            };
+            if stagger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+            }
             let mut last_pushed_sec = 0i64;
             let mut backoff_429_s = 4u64;
-            let mut iv = tokio::time::interval(Duration::from_millis(1500));
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                iv.tick().await;
                 if raw_tx.is_closed() {
                     return;
                 }
                 let Ok(hdrs) = fetch_kalshi_auth_headers(&auth, "GET", "/trade-api/v2/cfbenchmarks/values").await else {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                     continue;
                 };
-                let mut req = client.get(KALSHI_BRTI_URL);
+                let mut req = client.get(&url);
                 for (k, v) in hdrs {
                     req = req.header(k, v);
                 }
-                let Ok(resp) = req.send().await else {
-                    continue;
-                };
-                let status = resp.status().as_u16();
-                if status == 429 {
-                    tokio::time::sleep(Duration::from_secs(backoff_429_s)).await;
-                    backoff_429_s = (backoff_429_s * 2).min(30);
-                    continue;
-                }
-                if status != 200 {
-                    continue;
-                }
-                backoff_429_s = 4;
-                let Ok(text) = resp.text().await else { continue };
-                let Ok(doc) = serde_json::from_str::<Value>(&text) else { continue };
-                let Some(arr) = doc.get("data").and_then(|d| d.get("payload")).or_else(|| doc.get("payload")).and_then(|p| p.as_array())
-                else {
-                    continue;
-                };
-                for item in arr {
-                    let Some(t_ms) = json_i64(item.get("time")) else { continue };
-                    let Some(px_usd) = json_f64(item.get("value")) else { continue };
-                    let sec_s = t_ms.div_euclid(1000);
-                    if sec_s >= last_pushed_sec && px_usd > 0.0 {
-                        last_pushed_sec = sec_s;
-                        if raw_tx.send(RawSpotTick::OfficialBrti { sec_s, px_usd }).await.is_err() {
-                            return;
+                if let Ok(resp) = req.send().await {
+                    let status = resp.status().as_u16();
+                    if status == 429 {
+                        tokio::time::sleep(Duration::from_secs(backoff_429_s)).await;
+                        backoff_429_s = (backoff_429_s * 2).min(30);
+                        continue;
+                    }
+                    if status == 200 {
+                        backoff_429_s = 4;
+                        if let Ok(text) = resp.text().await {
+                            if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                                if let Some(arr) =
+                                    doc.get("data").and_then(|d| d.get("payload")).or_else(|| doc.get("payload")).and_then(|p| p.as_array())
+                                {
+                                    for item in arr {
+                                        let Some(t_ms) = json_i64(item.get("time")) else { continue };
+                                        let Some(px_usd) = json_f64(item.get("value")) else { continue };
+                                        let sec_s = t_ms.div_euclid(1000);
+                                        if sec_s >= last_pushed_sec && px_usd > 0.0 {
+                                            last_pushed_sec = sec_s;
+                                            if raw_tx.send(RawSpotTick::OfficialBrti { sec_s, px_usd }).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                let now_s = wall_ns() / NS;
+                let sleep_ms = if window_end_s > 0 && window_end_s - now_s > 75 { 10_000 } else { 2_500 };
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
         })
     }
@@ -2147,5 +2189,22 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn maps_all_four_assets_to_official_cf_rti_ids_and_sigma_floors() {
+        assert_eq!(live_ws::cf_rti_id_for_product("BTC-USD"), "BRTI");
+        assert_eq!(live_ws::cf_rti_id_for_product("ETH-USD"), "ETHUSD_RTI");
+        assert_eq!(live_ws::cf_rti_id_for_product("SOL-USD"), "SOLUSD_RTI");
+        assert_eq!(live_ws::cf_rti_id_for_product("XRP-USD"), "XRPUSD_RTI");
+        let sol = SpotImpulseTracker::new(SpotImpulseConfig {
+            product_id: "SOL-USD".into(),
+            sigma_per_sqrt_s: 0.00010,
+            sigma_mult: 1.2,
+            kalshi_twap_mode: true,
+            ..SpotImpulseConfig::default()
+        });
+        assert!((sol.current_sigma() - 0.00035).abs() < 1e-9);
     }
 }

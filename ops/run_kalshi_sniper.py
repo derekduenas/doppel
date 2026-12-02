@@ -40,16 +40,16 @@ class KalshiPreset:
     sigma_floor_bps: float
     sigma_ceil_bps: float
     spot_lb_ms: int = 500
-    spot_min_thresh_bps: float = 3.5
-    spot_sigma_mult: float = 1.4
+    spot_min_thresh_bps: float = 2.5
+    spot_sigma_mult: float = 1.15
     spot_cooldown_ms: int = 20
     spot_max_tte_s: float = 840.0
-    taker_adverse_buffer_c: float = 5.0
+    taker_adverse_buffer_c: float = 3.5
     taker_min_entry_c: float = 52.0
-    taker_max_entry_c: float = 88.0
+    taker_max_entry_c: float = 90.0
     taker_max_spread_c: float = 5.0
     taker_cooldown_ms: int = 300_000
-    taker_min_unpriced_imp_c: float = 2.0
+    taker_min_unpriced_imp_c: float = 1.5
     theta_max_tte_s: float = 52.0
     theta_min_dist_bps: float = 1.5
     theta_min_entry_c: float = 50.0
@@ -58,9 +58,10 @@ class KalshiPreset:
     theta_max_spread_c: float = 5.0
     theta_sigma_scale: float = 0.75
     brti_bias_bps: float = 0.6
-    reconcile_interval_ms: int = 6_000
-    reconcile_timeout_ms: int = 30_000
-    default_qty: float = 25.0
+    reconcile_interval_ms: int = 10_000
+    reconcile_timeout_ms: int = 35_000
+    impulse_delay_ms: int = 0
+    default_qty: float = 10.0
 
 
 KALSHI_PRESETS: dict[str, KalshiPreset] = {
@@ -71,6 +72,49 @@ KALSHI_PRESETS: dict[str, KalshiPreset] = {
         sigma_bps=2.2,
         sigma_floor_bps=1.80,
         sigma_ceil_bps=6.00,
+        impulse_delay_ms=0,
+    ),
+    "kxsol15m": KalshiPreset(
+        name="kxsol15m",
+        series_ticker="KXSOL15M",
+        spot_product="SOL-USD",
+        sigma_bps=4.2,
+        sigma_floor_bps=3.50,
+        sigma_ceil_bps=12.00,
+        spot_min_thresh_bps=4.5,
+        spot_sigma_mult=1.25,
+        taker_adverse_buffer_c=4.0,
+        theta_min_dist_bps=2.5,
+        brti_bias_bps=1.2,
+        impulse_delay_ms=25,
+    ),
+    "kxeth15m": KalshiPreset(
+        name="kxeth15m",
+        series_ticker="KXETH15M",
+        spot_product="ETH-USD",
+        sigma_bps=3.2,
+        sigma_floor_bps=2.52,
+        sigma_ceil_bps=8.40,
+        spot_min_thresh_bps=3.8,
+        spot_sigma_mult=1.25,
+        taker_adverse_buffer_c=4.0,
+        theta_min_dist_bps=3.5,
+        brti_bias_bps=1.2,
+        impulse_delay_ms=35,
+    ),
+    "kxxrp15m": KalshiPreset(
+        name="kxxrp15m",
+        series_ticker="KXXRP15M",
+        spot_product="XRP-USD",
+        sigma_bps=4.2,
+        sigma_floor_bps=3.50,
+        sigma_ceil_bps=12.00,
+        spot_min_thresh_bps=5.0,
+        spot_sigma_mult=1.30,
+        taker_adverse_buffer_c=4.5,
+        theta_min_dist_bps=4.5,
+        brti_bias_bps=1.5,
+        impulse_delay_ms=45,
     ),
 }
 
@@ -311,6 +355,8 @@ def build_exec_command(
     arming_receipt: Path | None = None,
     kalshi_signer_sock: Path | None = None,
     kalshi_cred_file: Path | None = None,
+    shock_lock_file: Path | None = None,
+    shock_lock_cooldown_ms: int = 15_000,
     sigma_bps: float | None = None,
     max_cash_drift_usd: float = 35.0,
     live_ws: bool = True,
@@ -403,6 +449,10 @@ def build_exec_command(
     ]
     if live_ws:
         cmd.append("--live-ws")
+    if preset.impulse_delay_ms > 0:
+        cmd += ["--spot-impulse-delay-ms", str(preset.impulse_delay_ms)]
+    if shock_lock_file is not None:
+        cmd += ["--shock-lock-file", str(shock_lock_file), "--shock-lock-cooldown-ms", str(shock_lock_cooldown_ms)]
     if kalshi_signer_sock is not None:
         cmd += ["--kalshi-signer-sock", str(kalshi_signer_sock)]
     if kalshi_cred_file is not None:
@@ -432,6 +482,9 @@ def run_supervisor(
 
     signer_sock = Path(args.kalshi_signer_sock) if args.kalshi_signer_sock else None
     cred_file = Path(args.kalshi_cred_file) if args.kalshi_cred_file else None
+    raw_shock = getattr(args, "shock_lock_file", None)
+    shock_lock = Path(raw_shock) if (raw_shock and str(raw_shock).lower() != "none") else None
+    shock_cd_ms = int(getattr(args, "shock_lock_cooldown_ms", 15_000))
     if args.mode == "live" and (not args.arming or (signer_sock is None and cred_file is None)):
         print("refused: --mode live requires --arming and (--kalshi-signer-sock or --kalshi-cred-file)", file=sys.stderr)
         return 2
@@ -495,6 +548,8 @@ def run_supervisor(
             arming_receipt=Path(args.arming) if args.arming else None,
             kalshi_signer_sock=signer_sock,
             kalshi_cred_file=cred_file,
+            shock_lock_file=shock_lock,
+            shock_lock_cooldown_ms=shock_cd_ms,
             sigma_bps=live_sigma_bps,
             max_cash_drift_usd=args.max_cash_drift_usd,
         )
@@ -565,11 +620,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--preset", choices=sorted(KALSHI_PRESETS.keys()), default="kxbtc15m")
     ap.add_argument("--mode", choices=("shadow", "live"), default="shadow")
     ap.add_argument("--qty", type=float, default=None)
-    ap.add_argument("--daily-loss-stop-usd", type=float, default=60.0)
+    ap.add_argument("--daily-loss-stop-usd", type=float, default=20.0)
     ap.add_argument("--max-cash-drift-usd", type=float, default=35.0)
     ap.add_argument("--binary", default="/opt/doppel-bin/doppel-core-exec")
     ap.add_argument("--state-dir", default="/var/lib/doppel/kalshi")
     ap.add_argument("--kill-file", default="/var/lib/doppel/kalshi/KILL")
+    ap.add_argument("--shock-lock-file", default="/var/lib/doppel/kalshi/shock.lock")
+    ap.add_argument("--shock-lock-cooldown-ms", type=int, default=15_000)
     ap.add_argument("--arming", default=None)
     ap.add_argument("--kalshi-signer-sock", default=None)
     ap.add_argument("--kalshi-cred-file", default=None)
