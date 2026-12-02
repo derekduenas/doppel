@@ -138,8 +138,8 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
     assert shadow_cmd[shadow_cmd.index("--brti-bias-bps") + 1] == "0"
     assert "--enable-synthetic-l2-brti" in shadow_cmd
     assert "--live-ws" in shadow_cmd
-    assert shadow_cmd[shadow_cmd.index("--reconcile-interval-ms") + 1] == "11300"
-    assert shadow_cmd[shadow_cmd.index("--reconcile-timeout-ms") + 1] == "45000"
+    assert shadow_cmd[shadow_cmd.index("--reconcile-interval-ms") + 1] == "17300"
+    assert shadow_cmd[shadow_cmd.index("--reconcile-timeout-ms") + 1] == "60000"
 
     sol_preset = sniper.KALSHI_PRESETS["kxsol15m"]
     sol_win = sniper.KalshiMarketWindow(ticker="KXSOL15M-26DEC02-B72", floor_strike=72.5, open_s=1000, close_s=1900)
@@ -156,8 +156,8 @@ def test_build_exec_command_and_live_mode_guards(tmp_path: Path) -> None:
         shock_lock_cooldown_ms=15000,
     )
     assert sol_cmd[sol_cmd.index("--spot-product") + 1] == "SOL-USD"
-    assert sol_cmd[sol_cmd.index("--reconcile-interval-ms") + 1] == "13700"
-    assert sol_cmd[sol_cmd.index("--reconcile-timeout-ms") + 1] == "45000"
+    assert sol_cmd[sol_cmd.index("--reconcile-interval-ms") + 1] == "23900"
+    assert sol_cmd[sol_cmd.index("--reconcile-timeout-ms") + 1] == "75000"
     assert "--enable-synthetic-l2-brti" not in sol_cmd
     assert sol_cmd[sol_cmd.index("--spot-impulse-delay-ms") + 1] == "25"
     assert sol_cmd[sol_cmd.index("--shock-lock-file") + 1] == str(tmp_path / "shock.lock")
