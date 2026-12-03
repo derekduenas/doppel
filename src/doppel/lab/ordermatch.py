@@ -70,9 +70,11 @@ from __future__ import annotations
 import argparse
 from array import array
 import math
+import os
 import sys
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,8 +83,9 @@ import numpy as np
 import orjson
 import pyarrow.parquet as pq
 
+from . import ordermatch_native
 from .flow import _ts
-from .intlbook import NS, IntlBook, Item, LevelEvent, Print, px, replay
+from .intlbook import NS, IntlBook, Item, LevelEvent, PackedReplay, Print, Reset, px, replay
 from .ordertape import STATE_DIR, committed_parts
 from .tradeallocation import Allocation, load_allocations
 
@@ -337,10 +340,17 @@ def build_tape(root: Path, streams: list[str], t_from: int, t_to: int, tokens: s
 def _fill_prints(o: Order, tape: LevelTape) -> dict[str, Print | None]:
     """Bind a fill time to a unique venue instant with compatible transaction evidence."""
     out: dict[str, Print | None] = {}
+    native = ordermatch_native.matcher()
     for tx, (shares, block_ts) in o.fills.items():
         allocation = tape.allocations.get(tx)
         compatible = []
         records = tape.prints_tx.get(tx, ())
+        if native is not None:
+            selected = ordermatch_native.fill_print(native, records, o, block_ts, shares, allocation,
+                                                      tape.mate, PRINT_BLOCK_TOL_MS)
+            if selected is not NotImplemented:
+                out[tx] = selected
+                continue
         for q in records:
             if block_ts is None or abs(q.venue_ms - block_ts * 1000) > PRINT_BLOCK_TOL_MS:
                 continue
@@ -402,19 +412,46 @@ def _canonical(k: Key, tape: LevelTape) -> Key:
 
 def _order_pairs(o: Order, k: Key, indexed: Iterable[tuple[int, LevelEvent]], canonical: Key, p: Params,
                  shift_ms: int, prints: dict[str, Print | None], pairs: list, counts: Counter,
-                 rejected: Counter, owners: dict[tuple, set[str]]) -> None:
+                 rejected: Counter, owners: dict[tuple, set[str]], *,
+                 native_window: tuple[ordermatch_native.PlacementWindow, int, _Window] | None = None) -> None:
     """Candidate adds of one order among (index, event) of its key, appended to ``pairs``."""
     anchor = o.created_ms + shift_ms
     located = [q for q in prints.values() if q]
     cutoff_ms = min((q.venue_ms + shift_ms for q in located), default=None)
     cutoff_tw = min((q.tw_ns + shift_ms * 1_000_000 for q in located), default=None)
+    native = ordermatch_native.matcher()
+    if native is not None:
+        if native_window is not None:
+            window, i0, pinned = native_window
+            scan = window.scan(native, i0 - pinned.base, anchor + p.lo_ms, anchor + p.hi_ms,
+                               cutoff_ms, cutoff_tw, o.size, p.tol(o.size))
+            if scan is not None:
+                matches, rejected_count = scan
+                if rejected_count:
+                    rejected[o.order_id] += rejected_count
+                indexed = ((pinned.base + j, pinned.buf[j]) for j in matches)
+        else:
+            entries = list(indexed)
+            scan = ordermatch_native.PlacementWindow([e for _, e in entries]).scan(
+                native, 0, anchor + p.lo_ms, anchor + p.hi_ms, cutoff_ms, cutoff_tw, o.size, p.tol(o.size))
+            if scan is not None:
+                matches, rejected_count = scan
+                if rejected_count:
+                    rejected[o.order_id] += rejected_count
+                indexed = (entries[j] for j in matches)
+            else:
+                indexed = entries
+    else:
+        scan = None
+
     for i, e in indexed:
         ms = e.venue_ms
-        if not anchor + p.lo_ms <= ms <= anchor + p.hi_ms or e.delta <= 0 or not p.near(e.delta, o.size):
-            continue
-        if (cutoff_ms is not None and ms > cutoff_ms) or (cutoff_tw is not None and e.tw_ns >= cutoff_tw):
-            rejected[o.order_id] += 1
-            continue
+        if scan is None:
+            if not anchor + p.lo_ms <= ms <= anchor + p.hi_ms or e.delta <= 0 or not p.near(e.delta, o.size):
+                continue
+            if (cutoff_ms is not None and ms > cutoff_ms) or (cutoff_tw is not None and e.tw_ns >= cutoff_tw):
+                rejected[o.order_id] += 1
+                continue
         physical = (canonical, ms, round(e.delta, 6))
         pairs.append((abs(ms - anchor), o.order_id, k, i, physical))
         counts[o.order_id] += 1
@@ -424,6 +461,14 @@ def _order_pairs(o: Order, k: Key, indexed: Iterable[tuple[int, LevelEvent]], ca
 def _greedy(pairs: list, owners: dict[tuple, set[str]], selected: dict[str, tuple[Key, int]],
             contenders: dict[str, int]) -> None:
     """Nearest pair first: one physical add per order and one order per physical add."""
+    native = ordermatch_native.matcher()
+    if native is not None:
+        accepted = ordermatch_native.greedy(native, pairs)
+        if accepted is not None:
+            for _, oid, k, i, physical in accepted:
+                selected[oid] = (k, i)
+                contenders[oid] = len(owners[physical])
+            return
     used = set()
     for _, oid, k, i, physical in sorted(pairs):
         if oid not in selected and physical not in used:
@@ -563,17 +608,20 @@ class _Follow:
         if e.new_size == 0:
             if not self.tape.known_over(key[0], self.start.venue_ms, e.venue_ms):
                 return {"outcome": "unknown", "reason": "censored", "end_ms": None}
-            # There is no resting size left by this observation. A level total does not
-            # identify the owner who withdrew it or the instant their own order ended.
-            vol, n = self.tape.printed(key[0], key[1], e.venue_ms, p.print_win_ms)
-            return {"outcome": "unknown", "reason": "level_zero", "end_ms": e.venue_ms,
-                    "end_src": e.src, "alone": p.near(e.old_size, r), "prints_near": n,
-                    "cancel_compatible": p.near(-e.delta, r) and vol < -e.delta - p.tol(r)}
+            return _zero_level(self.tape, key, r, e, p)
         self.below |= e.new_size < r - p.tol(r)
         return None
 
     def end(self) -> dict:
         return {"outcome": "unknown", "reason": "level_below" if self.below else "censored", "end_ms": None}
+
+
+def _zero_level(tape: LevelTape, key: Key, remaining: float, event: LevelEvent, p: Params) -> dict:
+    # A level total does not identify who withdrew size or when their order ended.
+    vol, n = tape.printed(key[0], key[1], event.venue_ms, p.print_win_ms)
+    return {"outcome": "unknown", "reason": "level_zero", "end_ms": event.venue_ms,
+            "end_src": event.src, "alone": p.near(event.old_size, remaining), "prints_near": n,
+            "cancel_compatible": p.near(-event.delta, remaining) and vol < -event.delta - p.tol(remaining)}
 
 
 def classify(o: Order, key: Key, i0: int, tape: LevelTape, claimed: set[tuple[Key, int]],
@@ -986,6 +1034,53 @@ def _survey(root: Path, stream: str, t_from: int, t_to: int, tokens: set[str], f
     return tape
 
 
+def _packed_survey(packed: PackedReplay, t_from: int, t_to: int, slice_s: int,
+                   txs: set[str]) -> _SlicedTape:
+    """Summarize the compact native scan without rebuilding its depth event objects."""
+    tape = _SlicedTape(-(-(t_to - t_from) // slice_s))
+    keys: set[int] = set()
+    labels = packed.labels
+    for block, rows, slices in packed.sliced_blocks(t_from, slice_s):
+        depth = rows["kind"] == 0
+        keys.update(np.unique(packed.level_keys(rows)[depth]).tolist())
+        first, stop = int(slices[0]), min(len(tape.vmin), int(slices[-1]) + 1)
+        boundaries = slices.searchsorted(np.arange(first, stop + 1))
+        for index, start, end in zip(range(first, stop), boundaries[:-1], boundaries[1:], strict=True):
+            levels = rows[start:end]
+            selected = depth[start:end]
+            assets, indices = np.unique(levels["asset"][selected], return_inverse=True)
+            stamps = levels["venue"][selected]
+            lo = np.full(len(assets), np.iinfo("int64").max, dtype="int64")
+            hi = np.full(len(assets), np.iinfo("int64").min, dtype="int64")
+            np.minimum.at(lo, indices, stamps)
+            np.maximum.at(hi, indices, stamps)
+            minimum, maximum = tape.vmin[index], tape.vmax[index]
+            for asset, first_ms, last_ms in zip(assets, lo, hi, strict=True):
+                name = labels[int(asset)]
+                first_ms, last_ms = int(first_ms), int(last_ms)
+                minimum[name] = min(minimum.get(name, first_ms), first_ms)
+                maximum[name] = max(maximum.get(name, last_ms), last_ms)
+        for off in np.flatnonzero(~depth):
+            ev = packed.unpack(packed.RECORD.unpack_from(block, int(off) * packed.RECORD.size))
+            if isinstance(ev, Print):
+                tape.n_prints += 1
+                vs, ss = tape.level_prints.setdefault((ev.asset, ev.price), (array("q"), array("d")))
+                vs.append(ev.venue_ms)
+                ss.append(ev.size)
+                if ev.tx and ev.tx in txs:
+                    tape.prints_tx[ev.tx].append(ev)
+            elif isinstance(ev, Reset):
+                tape.counts[f"reset:{ev.why}"] += 1
+    tape.level_keys = len(keys)
+    tape.counts["price_change_unknown_state"] += packed.dropped
+    tape.counts.update(packed.clock_counts)
+    tape.spans.update(packed.spans)
+    book = IntlBook(strict_clocks=True)
+    book.market_of = packed.market_of
+    tape.mate.update(book.mates())
+    return tape
+
+
 class _Task:
     """One forward scan of an order (evidence, placebo evidence or follow) on its key."""
     __slots__ = ("oid", "name", "scan", "result")
@@ -996,7 +1091,8 @@ class _Task:
 
 
 def _match_sliced(orders: list[Order], tape: _SlicedTape, p: Params, prints: dict[str, dict[str, Print | None]],
-                  events: Iterator[LevelEvent | Print], at: Callable[[int], int]
+                  events: Iterator[LevelEvent | Print], at: Callable[[int], int],
+                  *, positioned: Iterator[tuple[int, Item]] | None = None
                   ) -> tuple[list[dict], dict[str, str], dict[str, str]]:
     """Pass 2: (rows, placement evidence, placebo evidence), as ``run`` computes them."""
     shifts = (0, p.placebo_ms)
@@ -1144,14 +1240,20 @@ def _match_sliced(orders: list[Order], tape: _SlicedTape, p: Params, prints: dic
             if not pins[k]:
                 tape.windows[k] = _Window(count[k])
             pins[k][o.order_id] = count[k]
+        native = ordermatch_native.matcher()
+        native_windows: dict[Key, ordermatch_native.PlacementWindow] = {}
         for o in done_at.pop(b, ()):
             oid, k = o.order_id, o.key
             complete.add(oid)
             w, i0 = tape.windows[k], pins[k][oid]
+            if native is not None and k not in native_windows:
+                native_windows[k] = ordermatch_native.PlacementWindow(w.buf)
+            native_window = (native_windows[k], i0, w) if native is not None else None
             for si, shift in enumerate(shifts):
                 pairs: list = []
                 _order_pairs(o, k, ((i, w[i]) for i in range(i0, len(w))), canon[oid], p, shift, prints[oid],
-                             pairs, searches[si].candidates, searches[si].rejected_chronology, owners[si])
+                             pairs, searches[si].candidates, searches[si].rejected_chronology, owners[si],
+                             native_window=native_window)
                 if pairs:
                     pending[si][oid] = pairs
                 else:
@@ -1171,8 +1273,8 @@ def _match_sliced(orders: list[Order], tape: _SlicedTape, p: Params, prints: dic
 
     b = 0
     boundary(0)
-    for e in events:
-        sl = at(e.tw_ns)  # prints too, as in the survey
+    scans = positioned if positioned is not None else ((at(e.tw_ns), e) for e in events)
+    for sl, e in scans:
         if not isinstance(e, LevelEvent):
             continue
         while b < sl:
@@ -1206,7 +1308,8 @@ def _match_sliced(orders: list[Order], tape: _SlicedTape, p: Params, prints: dic
 
 def _attribute_sliced(wallets: list[tuple[str, list[float], set[str]]], orders: list[Order],
                       placed: dict[str, tuple[Key, int]], tape: _SlicedTape, p: Params,
-                      events: Iterator[LevelEvent | Print], emit: Callable[[int, tuple, dict], object]
+                      events: Iterator[LevelEvent | Print], emit: Callable[[int, tuple, dict], object],
+                      *, packed: PackedReplay | None = None
                       ) -> list[dict]:
     """Pass 3: ``attribute`` for every fingerprinted wallet in one replay; rows go to ``emit``
     (wallet index, (key, index), row) as their follow ends."""
@@ -1225,6 +1328,26 @@ def _attribute_sliced(wallets: list[tuple[str, list[float], set[str]]], orders: 
             first, n = outs.get(label, (pos, 0))
             outs[label] = (min(first, pos), n + 1)
             emit(wi, pos, _candidate_row(state[wi][0], pos[0], e, s, res))
+
+    def report() -> list[dict]:
+        return [_fp_doc(sizes, per, {lb: n for lb, (_, n) in sorted(outs.items(), key=lambda kv: kv[1][0])}, act, tape)
+                for _, sizes, act, _, per, outs in state]
+
+    native = ordermatch_native.matcher() if packed is not None else None
+    if native is not None and packed is not None:
+        reasons = ("censored", "venue_time_inversion", "level_below")
+
+        def consume(offset: int, index: int, end: int, wi: int, size_index: int, reason: int) -> None:
+            event = ordermatch_native.packed_depth(packed, offset)
+            key = (event.asset, event.price, event.side)
+            if reason == 3:
+                res = _zero_level(tape, key, event.delta, ordermatch_native.packed_depth(packed, end), p)
+            else:
+                res = {"outcome": "unknown", "reason": reasons[reason], "end_ms": None}
+            done(event, (key, index), [(wi, state[wi][1][size_index])], res)
+
+        ordermatch_native.attribute(native, packed, state, tape.spans, p, consume)
+        return report()
 
     for e in events:
         if not isinstance(e, LevelEvent):
@@ -1273,8 +1396,7 @@ def _attribute_sliced(wallets: list[tuple[str, list[float], set[str]]], orders: 
     for entries in live.values():
         for f, e0, pos, waiting in entries:
             done(e0, pos, waiting, f.end())
-    return [_fp_doc(sizes, per, {lb: n for lb, (_, n) in sorted(outs.items(), key=lambda kv: kv[1][0])}, act, tape)
-            for _, sizes, act, _, per, outs in state]
+    return report()
 
 
 def run_sliced(root: Path, orders_path: Path, t_from: int, t_to: int, wallets: list[str] | None = None,
@@ -1301,26 +1423,39 @@ def run_sliced(root: Path, orders_path: Path, t_from: int, t_to: int, wallets: l
         batches = replay(root, streams[0], t_from, t_to, book, strict=True, book_cache=book_cache)
         return _kept(batches, tokens, fp_sizes, p, set(), Counter())
 
-    tape = _survey(root, streams[0], t_from, t_to, tokens, fp_sizes, p, {tx for o in orders for tx in o.fills},
-                   slice_s, book_cache=book_cache)
-    if not orders_path.is_dir() or (orders_path / STATE_DIR).is_dir():
-        tape.allocations = load_allocations(orders_path, {tx for o in orders for tx in o.fills})
-    prints = {o.order_id: _fill_prints(o, tape) for o in orders}
-    rows, candidates, placebo = _match_sliced(orders, tape, p, prints, events(), _slicer(t_from, slice_s))
-    placed = {r["order_id"]: ((r["token_id"], r["price"], r["side"]), r["placed_venue_ms"])
-              for r in rows if qualified_placement(r)}
-    fp_wallets = [w for w in chosen if fps[w]]
-    quotes: list[tuple[int, tuple, dict]] = []
-    fp_docs = {}
-    if fp_wallets:
-        emit = ((lambda wi, pos, row: quote_sink(row)) if quote_sink else
-                (lambda wi, pos, row: quotes.append((wi, pos, row))))
-        docs = _attribute_sliced([(w, fps[w], active.get(w, set())) for w in fp_wallets], orders, placed, tape, p,
-                                 events(), emit)
-        fp_docs = dict(zip(fp_wallets, docs))
-    doc = _report(orders, by_maker, chosen, stats, tape, p, t_from, t_to, streams, prints, rows, candidates,
-                  placebo, fp_docs, tape.level_keys, tape.n_prints)
-    return doc, rows, [row for _, _, row in sorted(quotes, key=lambda q: (q[0], q[1]))]
+    txs = {tx for o in orders for tx in o.fills}
+    source = nullcontext(None)
+    if os.environ.get("DOPPEL_ENGINE") == "rust":
+        directory = os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR")
+        if not directory or book_cache is not None:
+            raise ValueError("packed Rust matching requires DOPPEL_RUST_BOOKMATCH_DIR and raw tape")
+        source = PackedReplay.open(Path(directory).resolve() / "intlbook_native", root, streams[0],
+                                   t_from, t_to, tokens, fp_sizes, p.size_tol, p.size_tol_rel)
+    with source as packed:
+        if packed is not None:
+            tape = _packed_survey(packed, t_from, t_to, slice_s, txs)
+        else:
+            tape = _survey(root, streams[0], t_from, t_to, tokens, fp_sizes, p, txs, slice_s, book_cache=book_cache)
+        if not orders_path.is_dir() or (orders_path / STATE_DIR).is_dir():
+            tape.allocations = load_allocations(orders_path, {tx for o in orders for tx in o.fills})
+        prints = {o.order_id: _fill_prints(o, tape) for o in orders}
+        positioned = packed.match_events({o.key for o in orders}, t_from, slice_s) if packed is not None else None
+        rows, candidates, placebo = _match_sliced(orders, tape, p, prints, events(), _slicer(t_from, slice_s),
+                                                 positioned=positioned)
+        placed = {r["order_id"]: ((r["token_id"], r["price"], r["side"]), r["placed_venue_ms"])
+                  for r in rows if qualified_placement(r)}
+        fp_wallets = [w for w in chosen if fps[w]]
+        quotes: list[tuple[int, tuple, dict]] = []
+        fp_docs = {}
+        if fp_wallets:
+            emit = ((lambda wi, pos, row: quote_sink(row)) if quote_sink else
+                    (lambda wi, pos, row: quotes.append((wi, pos, row))))
+            docs = _attribute_sliced([(w, fps[w], active.get(w, set())) for w in fp_wallets], orders, placed, tape, p,
+                                     packed.events() if packed is not None else events(), emit, packed=packed)
+            fp_docs = dict(zip(fp_wallets, docs))
+        doc = _report(orders, by_maker, chosen, stats, tape, p, t_from, t_to, streams, prints, rows, candidates,
+                      placebo, fp_docs, tape.level_keys, tape.n_prints)
+        return doc, rows, [row for _, _, row in sorted(quotes, key=lambda q: (q[0], q[1]))]
 
 
 def card(doc: dict) -> str:
@@ -1359,6 +1494,7 @@ def card(doc: dict) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="doppel-ordermatch")
     ap.add_argument("--data", type=Path, required=True, help="tape root")
+    ap.add_argument("--engine", choices=("python", "rust"), help="override DOPPEL_ENGINE for this command")
     ap.add_argument("--book-cache", type=Path, help="verified lossless CLOB Parquet cache root")
     ap.add_argument("--orders", type=Path, required=True,
                     help="doppel-ordertape output: JSONL sample, or the cohort parquet directory "
@@ -1379,6 +1515,30 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.slice_s < 0:
         ap.error("--slice-s must be >= 0")
+    engine = a.engine or os.environ.get("DOPPEL_ENGINE")
+    if engine not in (None, "python", "rust"):
+        ap.error("DOPPEL_ENGINE must be python or rust")
+    if engine == "rust":
+        if not a.slice_s or len(_streams(a.data)) != 1 or a.book_cache is not None:
+            ap.error("the packed engine needs one raw tape stream and positive --slice-s")
+        if not os.environ.get("DOPPEL_RUST_BOOKMATCH_DIR"):
+            ap.error("the packed engine needs DOPPEL_RUST_BOOKMATCH_DIR")
+    previous = {key: os.environ.get(key) for key in ("DOPPEL_ENGINE", "DOPPEL_RUST_BOOKMATCH_DIR")}
+    try:
+        if engine is not None:
+            os.environ["DOPPEL_ENGINE"] = engine
+        if engine == "python":
+            os.environ.pop("DOPPEL_RUST_BOOKMATCH_DIR", None)
+        return _write_match(a)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _write_match(a: argparse.Namespace) -> int:
     p = Params(lo_ms=a.lo_ms, hi_ms=a.hi_ms, size_tol=a.size_tol, size_tol_rel=a.size_tol_rel)
     a.out.mkdir(parents=True, exist_ok=True)
     with open(a.out / "quotes.jsonl", "wb") as qf:

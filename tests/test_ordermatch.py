@@ -459,3 +459,121 @@ def test_cli_end_to_end(tmp_path, capsys):
     # same answers as the in-memory tape
     doc2, rows2, _ = run(tmp_path / "tape", op, T0, T0 + 3600, [W])
     assert doc2["tape"]["reset:connect"] == 1 and {r["order_id"]: r["outcome"] for r in rows2} == got
+
+
+@pytest.mark.parametrize("slice_s", [0, 2])
+def test_native_matcher_tool_output_byte_parity(tmp_path, monkeypatch, slice_s):
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from doppel.lab import ordermatch_native, orderreplay
+
+    # Isolate the matcher kernels from the optional native book reader. The
+    # cross-language book-reader test exercises the combined path separately.
+    monkeypatch.delenv("DOPPEL_RUST_BOOKMATCH_DIR", raising=False)
+    rustc = shutil.which("rustc")
+    if not rustc:
+        local = Path.home() / ".cargo" / "bin" / "rustc"
+        rustc = str(local) if local.is_file() else None
+    if not rustc:
+        pytest.skip("rustc is required to check native matcher parity")
+    name = "libordermatch_native.dylib" if sys.platform == "darwin" else "libordermatch_native.so"
+    source = Path(__file__).resolve().parents[1] / "crates/doppel-tape/src/ordermatch_native.rs"
+    subprocess.run([rustc, "--edition=2021", "--crate-type=cdylib", "-O", str(source), "-o", str(tmp_path / name)],
+                   check=True)
+    native = ordermatch_native._library(str(tmp_path))
+
+    tape = tmp_path / "tape"
+    writer = SegmentWriter(tape, "clob_btc_5m")
+    for ms, msg in FRAMES:
+        writer.append(orjson.dumps(msg).decode(), tw=(MS + ms) * 1_000_000)
+    writer.close()
+    decoded = tmp_path / "decoded.jsonl"
+    decoded.write_bytes(b"".join(orjson.dumps(row | {"verified": True}) + b"\n"
+                                for o in CASES for row in orow(o)))
+    for t_to in (T0 + 9, T0 + 3600):
+        artifacts = []
+        for mode in (None, native):
+            monkeypatch.setattr(ordermatch_native, "matcher", lambda: mode)
+            args = ["--data", str(tape), "--orders", str(decoded), "--from", str(T0), "--to", str(t_to)]
+            out = tmp_path / ("native" if mode else "python")
+            assert main([*args, "--out", str(out), "--min-orders", "1", "--slice-s", str(slice_s)]) == 0
+            assert orderreplay.main([*args, "--out", str(out), "--ordermatch-dir", str(out)]) == 0
+            artifacts.append({path.name: path.read_bytes() for path in out.iterdir()})
+        assert artifacts[0] == artifacts[1]
+        assert artifacts[0]["orders.jsonl"]
+
+
+def test_native_packed_attribution_preserves_follow_completion_and_eof_order(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    import sys
+    from array import array
+    from io import BytesIO
+    from pathlib import Path
+
+    import zstandard
+
+    from doppel.lab import ordermatch_native
+    from doppel.lab.intlbook import PackedReplay
+    from doppel.lab.ordermatch import _SlicedTape, _attribute_sliced
+
+    rustc = shutil.which("rustc")
+    if not rustc:
+        local = Path.home() / ".cargo" / "bin" / "rustc"
+        rustc = str(local) if local.is_file() else None
+    if not rustc:
+        pytest.skip("rustc is required to check native attribution parity")
+    name = "libordermatch_native.dylib" if sys.platform == "darwin" else "libordermatch_native.so"
+    source = Path(__file__).resolve().parents[1] / "crates/doppel-tape/src/ordermatch_native.rs"
+    subprocess.run([rustc, "--edition=2021", "--crate-type=cdylib", "-O", str(source), "-o", str(tmp_path / name)],
+                   check=True)
+    native = ordermatch_native._library(str(tmp_path))
+
+    class SmallBlocks(PackedReplay):
+        BLOCK_ROWS = 3
+        CACHE_BLOCKS = 2
+
+    depth = [
+        (0, 0.40, 10, 0.0, 10.0),  # known own/other
+        (0, 0.50, 20, 0.0, 10.0),  # resolves first
+        (0, 0.41, 21, 0.0, 10.0),  # pending at EOF
+        (0, 0.50, 30, 10.0, 0.0),
+        (0, 0.50, 31, 0.0, 10.0),  # reinsertion follows 0.41 at EOF
+        (0, 0.42, 40, 0.0, 10.0),
+        (0, 0.42, 39, 10.0, 0.0),  # venue reversal
+        (0, 0.41, 41, 10.0, 1.0),  # EOF reports level_below
+        (1, 0.38, 45, 0.0, 10.0),  # two spans contain the placement
+        (2, 0.43, 46, 0.0, 10.0),  # control
+    ]
+    records = [PackedReplay.RECORD.pack(0, 0, 0, 0, token, 3, 0, MS + ms,
+                                        (MS + (3000 if i == 2 else i)) * 1_000_000, price, old, new)
+               for i, (token, price, ms, old, new) in enumerate(depth)]
+    spool = BytesIO()
+    for start in range(0, len(records), SmallBlocks.BLOCK_ROWS):
+        data = zstandard.compress(b"".join(records[start:start + SmallBlocks.BLOCK_ROWS]))
+        spool.write(len(data).to_bytes(4, "little") + data)
+    footer = orjson.dumps([0, {}, {}, {}, ["A", "B", "C", "market"], len(records)])
+    spool.write(footer + len(footer).to_bytes(8, "little") + PackedReplay.MAGIC)
+    packed = SmallBlocks(spool, BytesIO())
+    assert [i for _, _, slices in packed.sliced_blocks(T0, 1) for i in slices] == [0, 0] + [3] * 8
+    tape = _SlicedTape(1)
+    tape.spans = {"A": [[MS, MS + 100]], "B": [[MS, MS + 80], [MS + 37, MS + 86]],
+                  "C": [[MS, MS + 98]]}
+    tape.level_prints[("A", 0.50)] = (array("q", [MS + 30]), array("d", [2.0]))
+    decoded = [order("one", "A", "BUY", 0.40, 10, 9)]
+    placed = {"one": (("A", 0.40, "BUY"), MS + 10)}
+    wallets = [(W, [10.0, 10.005], {"A"}), (X, [10.0], {"A", "B"})]
+    output = []
+    for view in (None, packed):
+        monkeypatch.setattr(ordermatch_native, "matcher", lambda: native)
+        rows = []
+        doc = _attribute_sliced(wallets, decoded, placed, tape, P, packed.events(),
+                                lambda wi, pos, row: rows.append((wi, pos, row)), packed=view)
+        output.append(orjson.dumps((doc, rows)))
+        assert [row["price"] for wi, _, row in rows if wi == 1] == [0.50, 0.42, 0.38, 0.41, 0.50]
+        assert rows[0][2]["prints_near"] == 1
+    assert output[0] == output[1]
+    assert len(packed.cache) == SmallBlocks.CACHE_BLOCKS < packed.nblocks
