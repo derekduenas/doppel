@@ -1,0 +1,67 @@
+{
+ "quote_params": {
+  "anchor": "mid",
+  "beta": 0.5,
+  "h_min_c": 2.0,
+  "k_vol": 2.5,
+  "horizon_s": 2.0,
+  "skew_c": 0.2,
+  "size": 10.0,
+  "stop_s": 30.0,
+  "start_s": 0.0,
+  "p_lo": 10.0,
+  "p_hi": 90.0,
+  "jump_usd": 1000000000.0,
+  "jump_hold_ms": 1000.0,
+  "improve": 1,
+  "min_spread_c": 0
+ },
+ "sim_params": {
+  "latency_ms": 100.0,
+  "stale_ms": 1500.0,
+  "maker_fee_c": 0.0,
+  "max_inv": 50,
+  "cross_needs_print": false
+ },
+ "range": [
+  "2026-11-26T10:00",
+  "2026-11-26T20:00"
+ ],
+ "summary": {
+  "windows": 160,
+  "excluded": 0,
+  "traded_windows": 132,
+  "pnl_usd": -97.01039999999999,
+  "volume": 8424.75,
+  "c_per_contract": -1.1514929226386539,
+  "pnl_ci90_usd": [
+   -190.757595,
+   -5.908925
+  ],
+  "cpc_ci90": [
+   -2.2774708158723427,
+   -0.07366984368065117
+  ],
+  "by_source": {
+   "print_at": {
+    "qty": 1314.73,
+    "edge_c": 0.40558137412244333
+   },
+   "print_through": {
+    "qty": 2899.16,
+    "edge_c": -1.5430883428303368
+   },
+   "cross": {
+    "qty": 4210.86,
+    "edge_c": -1.3680364581106947
+   }
+  },
+  "markout_c": {
+   "mk1": -0.12403513457372621,
+   "mk5": -0.0015181675034909021,
+   "mk30": -0.5014537194775696
+  },
+  "edge_c": -1.1514929226386539,
+  "max_abs_inv_end": 40.0
+ }
+}

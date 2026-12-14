@@ -44,3 +44,9 @@ repo's venue notes (not reconciled to statements); stresses at 0.5 and 1 c/contr
 python -m mmx.extract <tape_dir> <cache_dir> 20261126/10     # hours before the cutoff only
 python -m mmx.run --cache <cache_dir> --tracks dev-tracks.pkl --from 2026-11-25T22:00 --to 2026-11-26T10:00
 ```
+
+## Status
+
+v1 was preregistered and **killed** on its one holdout look: -$97 on 160 windows, 90% CI
+[-$191, -$6]. See `evidence/2026-12-14-mm-fresh-v1/RESULT.md`. The data layer, settlement rule,
+simulator and scoring stand; the quoting policy does not.
