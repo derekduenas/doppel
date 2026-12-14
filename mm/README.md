@@ -20,9 +20,11 @@ cancels or signs orders, or reads credentials.
 - **Settlement.** Up iff mean index over [E-60, E-1] >= mean index over [S-60, S-1]. This matches
   the venue's settlementPx on 160/160 windows with a clean 0/100 settlement. A single-second
   opening price A(S-1) gets 7 of the 160 wrong.
-- **Index timing.** The recorded `ref_brti_raw` stream is keyed by value time, not receive time,
-  so it is used only for settlement. The live feed (`ref_brti_live`) delivers seconds about 4 s
-  late, and is fresh (<= 10 s) 80-98% of each hour.
+- **Index timing.** `ref_brti_raw` is keyed by value time, and each record also carries the
+  recorder's receive time (p50 0.64 s after the second). That makes it the causal feed used now.
+  The 5 s live poller (`ref_brti_live`) runs about 4 s behind.
+- **Print timing.** PM US delivers some prints late (doppel E33). The simulator and `pie.py`
+  place prints at min(tradeTime, receive).
 - **Spot vs index.** Index 1-s changes line up with Coinbase at lag 0 (corr 0.66; Kraken 0.39 at
   +250 ms; Bitstamp 0.26). Coinbase minus index has sd ~$10 and decays with a time scale of ~40 s.
 - **Model vs market.** The model fair does not predict outcomes better than the book mid (logit
@@ -46,6 +48,10 @@ python -m mmx.run --cache <cache_dir> --tracks dev-tracks.pkl --from 2026-11-25T
 ```
 
 ## Status
+
+- **v2 design round:** no candidate. The maker pie is real but goes to faster, better-informed quoters
+  (`evidence/2026-12-14-mm-maker-pie`, `evidence/2026-12-14-mm-v2-design`). The next step needs new
+  recordings (`FORWARD-TAPE.md`).
 
 v1 was preregistered and **killed** on its one holdout look: -$97 on 160 windows, 90% CI
 [-$191, -$6]. See `evidence/2026-12-14-mm-fresh-v1/RESULT.md`. The data layer, settlement rule,

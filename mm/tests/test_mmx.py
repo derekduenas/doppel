@@ -207,3 +207,52 @@ def test_cross_needs_print_stress() -> None:
     w2 = win(book, mk_trades([(S0 + 2.5, 40, 1.0, False)]))
     r2 = run_window(w2, Fixed(bid=(40, 10.0)), sp, 100, S0 * NS, (S0 + 3) * NS, 100.0)
     assert r2.fills and r2.fills[0].source == "cross"
+
+
+def test_late_print_fills_by_execution_time() -> None:
+    # print executed at S0+0.05 (before our order arrives at S0+0.1) but received at S0+3:
+    # it must not fill us; the same print executed after arrival does
+    book = mk_book([(S0 - 1, 40, 0.0, 45, 10.0)])
+    late = Trades(
+        np.array([(S0 + 3) * NS]),
+        np.array([int((S0 + 0.05) * NS)]),
+        np.array([39]),
+        np.array([5.0]),
+        np.array([False]),
+    )
+    r = run(book, late, Fixed(bid=(40, 10.0)), t_to=S0 + 4)
+    assert r.fills == []
+    ok = Trades(
+        np.array([(S0 + 3) * NS]),
+        np.array([int((S0 + 0.5) * NS)]),
+        np.array([39]),
+        np.array([5.0]),
+        np.array([False]),
+    )
+    r2 = run(book, ok, Fixed(bid=(40, 10.0)), t_to=S0 + 4)
+    assert len(r2.fills) == 1 and r2.fills[0].t == int((S0 + 0.5) * NS)
+
+
+def test_ladder_keeps_queue_place_and_never_crosses() -> None:
+    from mmx.ladder import Ladder, LadderParams
+
+    g = np.arange(S0 * NS, (S0 + 300) * NS, NS // 10)
+    ft = FairTrack(
+        g,
+        np.full(len(g), 50.0),
+        np.zeros(len(g)),
+        np.full(len(g), 1.0),
+        np.zeros(len(g)),
+    )
+    lad = Ladder(
+        LadderParams(d_near=2.0, n_levels=2, tol_in=0.5, tol_out=1.0), ft, S0, S0 + 300
+    )
+    mv = MarketView(S0 * NS + 10 * NS, 49, 51, 10.0, 10.0, 0.0, None, None)
+    bids, asks = lad.decide(mv)
+    assert [p for p, _ in bids] == [48, 47] and [p for p, _ in asks] == [52, 53]
+    # mid moves up one tick: the 48 bid (now 2.5 from mid) is kept, not re-placed
+    mv2 = MarketView(
+        S0 * NS + 11 * NS, 50, 52, 10.0, 10.0, 0.0, 48, 52, (48, 47), (52, 53)
+    )
+    bids2, asks2 = lad.decide(mv2)
+    assert 48 in [p for p, _ in bids2] and all(p >= 53 for p, _ in asks2)

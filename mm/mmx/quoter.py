@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .sim import MarketView
+from .sim import MarketView, Quote
 
 NS = 1_000_000_000
 
@@ -64,7 +64,7 @@ class Quoter:
         self.end = end
         self.hold_until = -1
 
-    def decide(self, mv: MarketView):
+    def decide(self, mv: MarketView) -> tuple[Quote, Quote]:
         q = self.q
         tte = self.end - mv.t / NS
         if tte < q.stop_s or mv.t / NS - self.start < q.start_s:

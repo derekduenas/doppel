@@ -18,6 +18,7 @@ import numpy as np
 
 from .data import Cache, settle_from_index
 from .fair import FairParams, IndexKnowledge, SpotClock, fair_path
+from .ladder import Ladder, LadderParams
 from .quoter import FairTrack, QuoteParams, Quoter
 from .sim import NS, SimParams, run_window
 
@@ -47,7 +48,11 @@ def fair_tracks(
             return pickle.load(fh)
     sp = cache.spot("spot_coinbase", t0 - 3600, t1 + 600)
     spot = SpotClock(sp["tw"], sp["te"], sp["px"], fp.max_spot_delay_s)
-    bl = cache.brti_live(t0 - 7200, t1 + 600)
+    bl = (
+        cache.brti_received(t0 - 7200, t1 + 600)
+        if fp.index_feed == "received"
+        else cache.brti_live(t0 - 7200, t1 + 600)
+    )
     idx = IndexKnowledge(bl["tw"], bl["sec"], bl["v"])
     tracks: dict[str, FairTrack] = {}
     for slug in cache.slugs(t0, t1):
@@ -83,7 +88,11 @@ def run(
         if y is None or slug not in tracks or len(w.book.tw) == 0:
             rows.append({"slug": slug, "excluded": "no_settle_or_book"})
             continue
-        strat = Quoter(qp, tracks[slug], w.start, w.end)
+        strat = (
+            Ladder(qp, tracks[slug], w.start, w.end)
+            if isinstance(qp, LadderParams)
+            else Quoter(qp, tracks[slug], w.start, w.end)
+        )
         r = run_window(w, strat, sp, y, w.start * NS, w.end * NS, GRID_MS)
         bt = w.book.tw
         fills = []

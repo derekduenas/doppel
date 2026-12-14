@@ -150,6 +150,13 @@ class Cache:
         d = self.concat("ref_brti_raw", t0, t1, ("sec", "v"))
         return {int(a): float(b) for a, b in zip(d["sec"], d["v"], strict=True)}
 
+    def brti_received(self, t0: int, t1: int) -> dict[str, np.ndarray]:
+        """Raw index seconds as a causal feed: tw = recorder receive time (drops unknown rcv)."""
+        d = self.concat("ref_brti_raw", t0, t1, ("sec", "v", "rcv"))
+        ok = d["rcv"] > 0
+        o = np.argsort(d["rcv"][ok], kind="stable")
+        return {"tw": d["rcv"][ok][o], "sec": d["sec"][ok][o], "v": d["v"][ok][o]}
+
     def brti_live(self, t0: int, t1: int) -> dict[str, np.ndarray]:
         d = self.concat("ref_brti_live", t0, t1, ("tw", "sec", "v"))
         o = np.argsort(d["tw"], kind="stable")

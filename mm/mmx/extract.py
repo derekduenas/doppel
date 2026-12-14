@@ -152,14 +152,27 @@ def extract_spot(path: Path, stream: str) -> dict[str, np.ndarray]:
 
 
 def extract_brti_raw(path: Path) -> dict[str, np.ndarray]:
-    """Settlement truth: index value per second (keyed by value time, not receive time)."""
-    s, v = [], []
+    """Index value per second, keyed by value time, plus when the recorder received it.
+
+    `rcv` (ns) is the recorder's receive time of that second (p50 ~0.64 s after the second on
+    DEV), so the same stream is both settlement truth and a causal live feed.
+    """
+    s, v, rcv = [], [], []
     for rec in iter_file(path):
         if rec["raw"]:
             j = orjson.loads(rec["raw"])
             s.append(j["t_ms"] // 1000)
             v.append(float(j["v"]))
-    return {"sec": np.array(s, dtype=np.int64), "v": np.array(v)}
+            rcv.append(
+                round(float(j["received"]) * 1e9)
+                if j.get("received") is not None
+                else -1
+            )
+    return {
+        "sec": np.array(s, dtype=np.int64),
+        "v": np.array(v),
+        "rcv": np.array(rcv, dtype=np.int64),
+    }
 
 
 def extract_brti_live(path: Path) -> dict[str, np.ndarray]:

@@ -76,15 +76,21 @@ class MarketView:
     bid_qty: float
     ask_qty: float
     inv: float
-    live_bid: int | None  # px of our working bid (incl. pending), None if none
+    live_bid: int | None  # px of our first working bid (incl. pending), None if none
     live_ask: int | None
+    live_bids: tuple[int, ...] = ()  # all working bid prices
+    live_asks: tuple[int, ...] = ()
+
+
+Quote = tuple[int, float] | list[tuple[int, float]] | None
 
 
 class Strategy(Protocol):
-    def decide(
-        self, mv: MarketView
-    ) -> tuple[tuple[int, float] | None, tuple[int, float] | None]:
-        """Return desired (bid_px, size) and (ask_px, size); None = no quote on that side."""
+    def decide(self, mv: MarketView) -> tuple[Quote, Quote]:
+        """Desired bids and asks: each a (px, size), a list of them, or None for no quote.
+
+        Working orders whose price is still wanted are kept (and keep their queue place); the
+        rest are cancelled; wanted prices without an order get a new one."""
         ...
 
 
@@ -135,9 +141,12 @@ def run_window(
     lat = int(p.latency_ms * 1e6)
     # merged event stream: (t, kind, index); kind 0 = book, 1 = trade, 2 = decision tick
     bi = np.nonzero((b.tw >= t_from - 5 * NS) & (b.tw < t_to + 5 * NS))[0]
-    ti = np.nonzero((tr.tw >= t_from) & (tr.tw < t_to + 5 * NS))[0]
+    # prints are placed at their execution time min(tradeTime, receive): PM US delivers some prints
+    # seconds late (p99 > 100 s), and a late print must not fill a quote placed after the trade
+    tex = np.minimum(tr.tt, tr.tw)
+    ti = np.nonzero((tex >= t_from) & (tex < t_to + 5 * NS))[0]
     grid = np.arange(t_from, t_to, int(decision_grid_ms * 1e6))
-    ev_t = np.concatenate([b.tw[bi], tr.tw[ti], grid])
+    ev_t = np.concatenate([b.tw[bi], tex[ti], grid])
     ev_k = np.concatenate(
         [np.zeros(len(bi), int), np.ones(len(ti), int), np.full(len(grid), 2)]
     )
@@ -186,11 +195,14 @@ def run_window(
                         else _level_qty(b.ask_px[cur], b.ask_qty[cur], o.px)
                     )
 
+    def working_all(side: int) -> list[Order]:
+        return [
+            o for o in orders if not o.dead and o.side == side and o.t_cancel is None
+        ]
+
     def working(side: int) -> Order | None:
-        for o in orders:
-            if not o.dead and o.side == side and o.t_cancel is None:
-                return o
-        return None
+        w_ = working_all(side)
+        return w_[0] if w_ else None
 
     def cancel(o: Order, t: int) -> None:
         if o.t_cancel is None:
@@ -256,11 +268,10 @@ def run_window(
         if t >= t_to:
             continue
         stale = (t - last_book_t) > p.stale_ms * 1e6 or cur < 0
-        wb, wa = working(BUY), working(SELL)
+        wbs, was = working_all(BUY), working_all(SELL)
         if stale:
-            for o in (wb, wa):
-                if o is not None:
-                    cancel(o, t)
+            for o in wbs + was:
+                cancel(o, t)
             continue
         mv = MarketView(
             t=t,
@@ -269,31 +280,38 @@ def run_window(
             bid_qty=float(b.bid_qty[cur, 0]),
             ask_qty=float(b.ask_qty[cur, 0]),
             inv=inv,
-            live_bid=wb.px if wb else None,
-            live_ask=wa.px if wa else None,
+            live_bid=wbs[0].px if wbs else None,
+            live_ask=was[0].px if was else None,
+            live_bids=tuple(o.px for o in wbs),
+            live_asks=tuple(o.px for o in was),
         )
         want_b, want_a = strat.decide(mv)
-        for side, want, wo in ((BUY, want_b, wb), (SELL, want_a, wa)):
-            if want is not None:
-                px, sz = want
-                room = p.max_inv - side * inv
-                sz = math.floor(min(sz, max(0.0, room)))
-                if sz <= 0 or not (1 <= px <= 99):
-                    want = None
+        for side, want, wos in ((BUY, want_b, wbs), (SELL, want_a, was)):
+            wl = (
+                []
+                if want is None
+                else ([want] if isinstance(want, tuple) else list(want))
+            )
+            wanted = {int(px): sz for px, sz in wl if 1 <= px <= 99}
+            kept: list[Order] = []
+            for o in wos:
+                if o.px in wanted:
+                    kept.append(o)
                 else:
-                    want = (px, float(sz))
-            if want is None:
-                if wo is not None:
-                    cancel(wo, t)
-                continue
-            if wo is not None and wo.px == want[0]:
-                continue
-            if wo is not None:
-                cancel(wo, t)
-            o = Order(next_id, side, want[0], want[1], t + lat, remaining=want[1])
-            next_id += 1
-            orders.append(o)
-            res.n_orders += 1
+                    cancel(o, t)
+            room = p.max_inv - side * inv - sum(o.remaining for o in kept)
+            have = {o.px for o in kept}
+            for px, sz in wanted.items():
+                if px in have:
+                    continue
+                sz = math.floor(min(sz, max(0.0, room)))
+                if sz <= 0:
+                    continue
+                room -= sz
+                o = Order(next_id, side, px, float(sz), t + lat, remaining=float(sz))
+                next_id += 1
+                orders.append(o)
+                res.n_orders += 1
         if len(orders) > 64:
             orders = [o for o in orders if not o.dead]
     res.inv = inv

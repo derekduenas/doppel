@@ -36,6 +36,7 @@ class FairParams:
     basis_halflife_s: float = 1800.0
     max_spot_delay_s: float = 1.0  # drop spot trades received this late (replays)
     tail_scale: float = 1.0  # multiplies sd (calibration knob, fitted on DEV only)
+    index_feed: str = "received"  # "received": raw seconds at recorder receive time; "live": 5 s poller
 
 
 class SpotClock:
