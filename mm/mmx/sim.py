@@ -36,6 +36,10 @@ class SimParams:
     stale_ms: float = 1500.0
     maker_fee_c: float = 0.0  # cents per contract
     max_inv: int = 200  # absolute contracts; orders that could exceed it are clipped
+    cross_needs_print: bool = (
+        False  # stress only: a cross fills us only if a hitting print at or
+    )
+    # through our price occurs within 1 s either side (reads 1 s ahead, so never a policy input)
 
 
 @dataclass
@@ -107,6 +111,13 @@ class WindowResult:
 def _level_qty(px_row: np.ndarray, qty_row: np.ndarray, px: int) -> float:
     hit = np.nonzero(px_row == px)[0]
     return float(qty_row[hit[0]]) if len(hit) else 0.0
+
+
+def _printed(tr, t: int, side: int, px: int) -> bool:
+    m = (tr.tw >= t - NS) & (tr.tw <= t + NS)
+    if side == BUY:
+        return bool(np.any(m & ~tr.taker_buy & (tr.px <= px)))
+    return bool(np.any(m & tr.taker_buy & (tr.px >= px)))
 
 
 def run_window(
@@ -199,6 +210,9 @@ def run_window(
                     continue
                 if o.side == BUY:
                     if ba > 0 and ba <= o.px:
+                        if p.cross_needs_print and not _printed(tr, t, BUY, o.px):
+                            o.dead = True  # assume the order was never there to be hit
+                            continue
                         fill(o, o.remaining, t, "cross")
                     else:
                         o.queue = min(
@@ -206,6 +220,9 @@ def run_window(
                         )
                 else:
                     if bb > 0 and bb >= o.px:
+                        if p.cross_needs_print and not _printed(tr, t, SELL, o.px):
+                            o.dead = True
+                            continue
                         fill(o, o.remaining, t, "cross")
                     else:
                         o.queue = min(

@@ -27,6 +27,17 @@ HOLDOUT_END = int(datetime(2026, 11, 26, 20, tzinfo=UTC).timestamp())
 GRID_MS = 100
 
 
+def code_sha256() -> str:
+    """Hash of every mmx source file (sorted by name); the prereg pins this value."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for f in sorted(Path(__file__).parent.glob("*.py")):
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
 def fair_tracks(
     cache: Cache, t0: int, t1: int, fp: FairParams, out: Path
 ) -> dict[str, FairTrack]:

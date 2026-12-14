@@ -196,3 +196,14 @@ def test_fair_is_causal_and_sane() -> None:
 
 def test_side_constants() -> None:
     assert BUY == 1 and SELL == -1
+
+
+def test_cross_needs_print_stress() -> None:
+    book = mk_book([(S0 - 1, 40, 30.0, 45, 10.0), (S0 + 2, 38, 5.0, 40, 7.0)])
+    w = win(book, mk_trades([]))
+    sp = SimParams(latency_ms=100.0, stale_ms=5000, cross_needs_print=True)
+    r = run_window(w, Fixed(bid=(40, 10.0)), sp, 100, S0 * NS, (S0 + 3) * NS, 100.0)
+    assert r.fills == []
+    w2 = win(book, mk_trades([(S0 + 2.5, 40, 1.0, False)]))
+    r2 = run_window(w2, Fixed(bid=(40, 10.0)), sp, 100, S0 * NS, (S0 + 3) * NS, 100.0)
+    assert r2.fills and r2.fills[0].source == "cross"
