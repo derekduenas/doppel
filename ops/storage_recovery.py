@@ -105,10 +105,15 @@ def sha256_file(path: Path) -> tuple[int, str]:
 def load_protected_days(root: Path, extra_protected_days: Optional[set[str]] = None) -> set[str]:
     days: set[str] = set(extra_protected_days or ())
     protect_file = root / "janitor-protect.txt"
-    if protect_file.is_file() and not protect_file.is_symlink():
+    if protect_file.is_symlink() or (protect_file.exists() and not protect_file.is_file()):
+        raise ValueError("invalid protected-day register")
+    if protect_file.is_file():
         for raw_line in protect_file.read_text(encoding="utf-8").splitlines():
             token = raw_line.strip()
             if token and not token.startswith("#"):
+                if len(token) != 8 or not token.isascii() or not token.isdigit():
+                    raise ValueError("malformed protected day")
+                datetime.strptime(token, "%Y%m%d")
                 days.add(token)
     return days
 
@@ -141,6 +146,7 @@ def reconstruct_stream_manifest(
     corrupt_tail_line_number: Optional[int] = None
     corrupt_middle_lines: list[int] = []
     last_seq = 0
+    sequence_ok = True
 
     for idx, raw_line in enumerate(lines, start=1):
         is_last = idx == len(lines)
@@ -195,7 +201,9 @@ def reconstruct_stream_manifest(
         valid_rows.append(row)
         valid_chunks.append(raw_line)
         seq = row.get("last_seq")
-        if isinstance(seq, int) and seq > last_seq:
+        if type(seq) is not int or seq < last_seq:
+            sequence_ok = False
+        else:
             last_seq = seq
 
     reconstructed_raw = b"".join(valid_chunks)
@@ -212,33 +220,50 @@ def reconstruct_stream_manifest(
     corrupt_tail_sha = sha256_bytes(corrupt_tail_raw) if corrupt_tail_raw else None
 
     if stage_dir is not None and (corrupt_tail_raw or corrupt_middle_lines):
+        if not stream or stream in {".", ".."} or Path(stream).name != stream:
+            raise ValueError("invalid stream name")
+        tape = manifest_path.resolve().parent.parent
+        if tape == stage_dir.resolve() or tape in stage_dir.resolve().parents:
+            raise ValueError("stage outside tape")
         stream_stage = stage_dir / stream
-        stream_stage.mkdir(parents=True, exist_ok=True)
+        # Never reuse a prior recovery, including a symlink or a stale partial run.
+        stream_stage.mkdir(mode=0o700, parents=True, exist_ok=False)
         rec_file = stream_stage / "manifest.reconstructed.jsonl"
         tail_file = stream_stage / "manifest.corrupt_tail.bin"
         meta_file = stream_stage / "manifest.recovery.meta.json"
         if rec_file.resolve() == manifest_path.resolve():
             raise ValueError("staging directory must be separate from live manifest path")
-        rec_file.write_bytes(reconstructed_raw)
-        tail_file.write_bytes(corrupt_tail_raw)
-        meta_file.write_text(
-            json.dumps(
-                {
-                    "schema": RECOVERY_SCHEMA,
-                    "stream": stream,
-                    "original_path": str(manifest_path),
-                    "original_sha256": orig_sha,
-                    "original_bytes": len(original_raw),
-                    "reconstructed_sha256": reconstructed_sha,
-                    "corrupt_tail_sha256": corrupt_tail_sha,
-                    "corrupt_tail_line_number": corrupt_tail_line_number,
-                    "corrupt_middle_lines": corrupt_middle_lines,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
+
+        def new_file(dest, raw):
+            with dest.open("xb") as output:
+                output.write(raw)
+                output.flush()
+                os.fsync(output.fileno())
+            if dest.read_bytes() != raw:
+                raise ValueError("staged readback mismatch")
+
+        new_file(rec_file, reconstructed_raw)
+        new_file(tail_file, corrupt_tail_raw)
+        new_file(
+            meta_file,
+            (
+                json.dumps(
+                    {
+                        "schema": RECOVERY_SCHEMA,
+                        "stream": stream,
+                        "original_path": str(manifest_path),
+                        "original_sha256": orig_sha,
+                        "original_bytes": len(original_raw),
+                        "reconstructed_sha256": reconstructed_sha,
+                        "corrupt_tail_sha256": corrupt_tail_sha,
+                        "corrupt_tail_line_number": corrupt_tail_line_number,
+                        "corrupt_middle_lines": corrupt_middle_lines,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode("utf-8"),
         )
         reconstructed_path = str(rec_file)
         quarantined_tail_path = str(tail_file)
@@ -249,6 +274,7 @@ def reconstruct_stream_manifest(
         lossless_split
         and after_size == len(original_raw)
         and after_sha == orig_sha
+        and sequence_ok
         and not corrupt_middle_lines
     )
 
@@ -298,7 +324,9 @@ def verify_rollback_and_restoration(
         row = json.loads(raw_line.decode("utf-8"))
         parsed_rows += 1
         seq = row.get("last_seq")
-        if isinstance(seq, int):
+        if type(seq) is not int or seq < 0:
+            monotonic_seq = False
+        else:
             if seq < prev_seq:
                 monotonic_seq = False
             prev_seq = seq
@@ -346,7 +374,9 @@ def _verify_hourly_receipt(
     except (UnicodeDecodeError, json.JSONDecodeError):
         return False, "CORRUPT_RECEIPT_JSON", receipt_sha
 
-    if doc.get("day") != day or doc.get("hour") != int(hour_str):
+    if not isinstance(doc, dict) or type(doc.get("schema_version")) is not int or doc["schema_version"] != 2:
+        return False, "UNSUPPORTED_RECEIPT", receipt_sha
+    if doc.get("day") != day or type(doc.get("hour")) is not int or doc["hour"] != int(hour_str):
         return False, "RECEIPT_HOUR_MISMATCH", receipt_sha
 
     streams_map = doc.get("streams")
@@ -358,7 +388,7 @@ def _verify_hourly_receipt(
             return False, "RECEIPT_CRC_NOT_OK", receipt_sha
         if att.get("bytes") != local_bytes:
             return False, "RECEIPT_BYTES_MISMATCH", receipt_sha
-        if "sha256" in att and att["sha256"] != seal_sha:
+        if att.get("sha256") != seal_sha:
             return False, "RECEIPT_SHA256_MISMATCH", receipt_sha
         return True, "RECEIPT_VERIFIED", receipt_sha
 
@@ -395,7 +425,10 @@ def build_dry_run_recovery_plan(
             raise ValueError("stage_dir must be strictly outside tape root")
 
     closed_cutoff = now_utc.replace(minute=0, second=0, microsecond=0)
-    retain_cutoff = closed_cutoff - timedelta(days=retain_days)
+    if min(retain_days, policy_local_days, min_age_seconds) < 0:
+        raise ValueError("negative retention")
+    retain_cutoff = closed_cutoff - timedelta(days=max(4, retain_days, policy_local_days))
+    min_age_seconds = max(min_age_seconds, 7200)
     mtime_cutoff_ns = int((now_utc - timedelta(seconds=min_age_seconds)).timestamp()) * 1_000_000_000
     protected = load_protected_days(root, extra_protected_days=extra_protected_days)
 
@@ -502,6 +535,14 @@ def build_dry_run_recovery_plan(
                     record_held(entry, "CORRUPT_MANIFEST_MIDDLE")
                     continue
 
+                if stream in manifest_reports and not manifest_reports[stream]["rollback_verified"]:
+                    record_held(entry, "UNVERIFIED_MANIFEST")
+                    continue
+                if remote_verifier is not None and (storage_class != "tape" or not require_receipts):
+                    # This offline review handles the Python tape layout only.
+                    record_held(entry, "INELIGIBLE_STORAGE_OR_RECEIPT_POLICY")
+                    continue
+
                 # 6. Verify native seal exists and matches exact local size + SHA-256.
                 history = seals_by_stream.get(stream, {}).get(f"{day}/{seg.name}")
                 if not history:
@@ -572,6 +613,18 @@ def build_dry_run_recovery_plan(
                     record_held(entry, "CHANGED_DURING_VERIFICATION")
                     continue
 
+                if not remote_res.remote_key or day in load_protected_days(root, extra_protected_days):
+                    record_held(entry, "MISSING_KEY_OR_NEW_PROTECTION")
+                    continue
+                if sha256_file(child / "manifest.jsonl")[1] != manifest_reports[stream]["original_sha256"]:
+                    record_held(entry, "CHANGED_MANIFEST")
+                    continue
+                ok, _, current_sha = _verify_hourly_receipt(
+                    root, stream, day, hour_str, local_bytes, seal_sha, require_receipt=True
+                )
+                if not ok or current_sha != receipt_sha:
+                    record_held(entry, "CHANGED_RECEIPT")
+                    continue
                 entry["classification"] = "PROVEN_RECOVERABLE"
                 entry["reason"] = "VERIFIED_SEAL_RECEIPT_AND_REMOTE_SHA256"
                 proven_recoverable_files.append(entry)
@@ -584,6 +637,11 @@ def build_dry_run_recovery_plan(
                     "remote_key": remote_res.remote_key,
                 }
 
+    if protected != load_protected_days(root, extra_protected_days=extra_protected_days):
+        for item in proven_recoverable_files:
+            record_held(item, "PROTECTION_REGISTER_CHANGED")
+        proven_recoverable_files.clear()
+        proven_recoverable_bytes = 0
     return {
         "schema": RECOVERY_SCHEMA,
         "dry_run": True,
@@ -619,7 +677,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--min-age-seconds", type=int, default=7200)
     ap.add_argument("--no-require-receipts", action="store_true")
     ap.add_argument("--protect-day", action="append", default=[])
-    ap.add_argument("--stage-dir", type=Path, default=None, help="separate staging dir for reconstructed manifests")
+    ap.add_argument(
+        "--stage-dir", type=Path, default=None, help="separate staging dir for reconstructed manifests"
+    )
     args = ap.parse_args(argv)
 
     plan = build_dry_run_recovery_plan(
