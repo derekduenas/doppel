@@ -53,7 +53,10 @@ def main(argv=None) -> int:
     ap.add_argument("--latency-ms", type=float, default=SimConfig().latency_ms)
     ap.add_argument("--horizons", default="5m,15m")
     for f in fields(QuoteParams):
-        ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default)
+        if isinstance(f.default, bool):
+            ap.add_argument("--" + f.name.replace("_", "-"), action="store_true", default=f.default)
+        else:
+            ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
     prm = QuoteParams(**{f.name: getattr(a, f.name) for f in fields(QuoteParams)})

@@ -92,6 +92,12 @@ def test_quotes_never_cross_the_book_and_stop_near_close():
     assert quotes(0.01, 0.0, 0.0, 200, None, None, P) == (None, None)
 
 
+def test_penny_keeps_edge_when_model_quote_is_far_inside():
+    pp = QuoteParams(h_min_c=2.0, k_vol=0.0, skew_c=0.0, stop_tte_s=60, penny=True)
+    assert quotes(0.50, 0.0, 0.0, 200, 0.40, 0.60, pp) == (41, 59)
+    assert quotes(0.50, 0.0, 0.0, 200, 0.47, 0.53, pp) == (48, 52)   # model quote already behind the touch
+
+
 # ---------------------------------------------------------------- simulator
 def _ref(raw, rcv, up=True):
     ptb = float(raw[S - 1 - T0])
