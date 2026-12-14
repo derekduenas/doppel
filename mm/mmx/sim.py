@@ -1,0 +1,283 @@
+"""Exchange simulator for one window: our post-only orders against the recorded book and prints.
+
+Assumptions (all pessimistic unless stated):
+* Our orders are tiny and do not change the recorded book or prints (no market impact).
+* An order reaches the exchange `latency_ms` after the decision; a cancel takes effect the
+  same latency later. Until then the order can still fill.
+* Post-only: an order that would cross the latest book at arrival is rejected.
+* Queue: we join behind everything displayed at our price on arrival. Queue ahead shrinks only
+  by prints at our price, and is capped by the displayed size (people ahead must have left).
+* Fills: a print at our price fills us with what exceeds the queue ahead; a print through our
+  price (a seller below our bid, a buyer above our ask) fills all our remaining size; a book
+  snapshot whose opposite best crosses our price fills all our remaining size (the book ran
+  through us, printed or not).
+* If the book feed is silent for `stale_ms`, we cancel everything (a standard kill on stale data).
+* Settlement pays 100 cents per YES contract if Up. Maker fee per contract is a parameter.
+All times are receive times (tw, ns) of the recorded feed; nothing reads ahead of the event time.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Protocol
+
+import numpy as np
+
+from .data import Window
+
+NS = 1_000_000_000
+BUY, SELL = 1, -1
+
+
+@dataclass
+class SimParams:
+    latency_ms: float = 100.0
+    stale_ms: float = 1500.0
+    maker_fee_c: float = 0.0  # cents per contract
+    max_inv: int = 200  # absolute contracts; orders that could exceed it are clipped
+
+
+@dataclass
+class Order:
+    oid: int
+    side: int
+    px: int
+    size: float
+    t_arrive: int
+    remaining: float = 0.0
+    queue: float = 0.0
+    live: bool = False
+    t_cancel: int | None = None  # cancel effective time
+    dead: bool = False
+
+
+@dataclass
+class Fill:
+    t: int
+    side: int
+    px: int
+    qty: float
+    source: str  # "print_at" | "print_through" | "cross"
+    oid: int
+
+
+@dataclass
+class MarketView:
+    """What the strategy sees at a decision time."""
+
+    t: int
+    best_bid: int  # 0 if empty
+    best_ask: int  # 0 if empty (100 means none either)
+    bid_qty: float
+    ask_qty: float
+    inv: float
+    live_bid: int | None  # px of our working bid (incl. pending), None if none
+    live_ask: int | None
+
+
+class Strategy(Protocol):
+    def decide(
+        self, mv: MarketView
+    ) -> tuple[tuple[int, float] | None, tuple[int, float] | None]:
+        """Return desired (bid_px, size) and (ask_px, size); None = no quote on that side."""
+        ...
+
+
+@dataclass
+class WindowResult:
+    slug: str
+    fills: list[Fill] = field(default_factory=list)
+    inv: float = 0.0
+    cash_c: float = 0.0  # cents
+    settle_c: int = 0
+    n_orders: int = 0
+    n_rejects: int = 0
+    n_cancels: int = 0
+
+    @property
+    def pnl_c(self) -> float:
+        return self.cash_c + self.inv * self.settle_c
+
+    @property
+    def volume(self) -> float:
+        return sum(f.qty for f in self.fills)
+
+
+def _level_qty(px_row: np.ndarray, qty_row: np.ndarray, px: int) -> float:
+    hit = np.nonzero(px_row == px)[0]
+    return float(qty_row[hit[0]]) if len(hit) else 0.0
+
+
+def run_window(
+    w: Window,
+    strat: Strategy,
+    p: SimParams,
+    settle_c: int,
+    t_from: int,
+    t_to: int,
+    decision_grid_ms: float = 100.0,
+) -> WindowResult:
+    """Simulate quoting from t_from to t_to (ns). Settlement value settle_c in {0, 100}."""
+    res = WindowResult(w.slug, settle_c=settle_c)
+    b, tr = w.book, w.trades
+    lat = int(p.latency_ms * 1e6)
+    # merged event stream: (t, kind, index); kind 0 = book, 1 = trade, 2 = decision tick
+    bi = np.nonzero((b.tw >= t_from - 5 * NS) & (b.tw < t_to + 5 * NS))[0]
+    ti = np.nonzero((tr.tw >= t_from) & (tr.tw < t_to + 5 * NS))[0]
+    grid = np.arange(t_from, t_to, int(decision_grid_ms * 1e6))
+    ev_t = np.concatenate([b.tw[bi], tr.tw[ti], grid])
+    ev_k = np.concatenate(
+        [np.zeros(len(bi), int), np.ones(len(ti), int), np.full(len(grid), 2)]
+    )
+    ev_i = np.concatenate([bi, ti, np.zeros(len(grid), int)])
+    order = np.lexsort((ev_k, ev_t))
+    orders: list[Order] = []
+    next_id = 0
+    cur = -1  # index of latest book snapshot
+    last_book_t = -(10**18)
+    inv = 0.0
+
+    def fill(o: Order, q: float, t: int, src: str) -> None:
+        nonlocal inv
+        q = min(q, o.remaining)
+        if q <= 1e-9:
+            return
+        o.remaining -= q
+        inv += o.side * q
+        res.cash_c -= o.side * q * o.px + q * p.maker_fee_c
+        res.fills.append(Fill(t, o.side, o.px, q, src, o.oid))
+        if o.remaining <= 1e-9:
+            o.dead = True
+
+    def activate(t: int) -> None:
+        """Process arrivals and cancels with effective time <= t."""
+        for o in orders:
+            if o.dead:
+                continue
+            if o.t_cancel is not None and o.t_cancel <= t:
+                o.dead = True
+                continue
+            if not o.live and o.t_arrive <= t:
+                bb = int(b.bid_px[cur, 0]) if cur >= 0 else 0
+                ba = int(b.ask_px[cur, 0]) if cur >= 0 else 0
+                if (o.side == BUY and ba > 0 and o.px >= ba) or (
+                    o.side == SELL and bb > 0 and o.px <= bb
+                ):
+                    o.dead = True
+                    res.n_rejects += 1
+                    continue
+                o.live = True
+                if cur >= 0:
+                    o.queue = (
+                        _level_qty(b.bid_px[cur], b.bid_qty[cur], o.px)
+                        if o.side == BUY
+                        else _level_qty(b.ask_px[cur], b.ask_qty[cur], o.px)
+                    )
+
+    def working(side: int) -> Order | None:
+        for o in orders:
+            if not o.dead and o.side == side and o.t_cancel is None:
+                return o
+        return None
+
+    def cancel(o: Order, t: int) -> None:
+        if o.t_cancel is None:
+            o.t_cancel = t + lat
+            res.n_cancels += 1
+
+    for k in order:
+        t = int(ev_t[k])
+        kind = int(ev_k[k])
+        activate(t)
+        if kind == 0:
+            cur = int(ev_i[k])
+            last_book_t = t
+            bb, ba = int(b.bid_px[cur, 0]), int(b.ask_px[cur, 0])
+            for o in orders:
+                if o.dead or not o.live:
+                    continue
+                if o.side == BUY:
+                    if ba > 0 and ba <= o.px:
+                        fill(o, o.remaining, t, "cross")
+                    else:
+                        o.queue = min(
+                            o.queue, _level_qty(b.bid_px[cur], b.bid_qty[cur], o.px)
+                        )
+                else:
+                    if bb > 0 and bb >= o.px:
+                        fill(o, o.remaining, t, "cross")
+                    else:
+                        o.queue = min(
+                            o.queue, _level_qty(b.ask_px[cur], b.ask_qty[cur], o.px)
+                        )
+            continue
+        if kind == 1:
+            j = int(ev_i[k])
+            px, q, tb = int(tr.px[j]), float(tr.qty[j]), bool(tr.taker_buy[j])
+            for o in orders:
+                if o.dead or not o.live:
+                    continue
+                if o.side == BUY and not tb:
+                    if px < o.px:
+                        fill(o, o.remaining, t, "print_through")
+                    elif px == o.px:
+                        take = q - o.queue
+                        o.queue = max(0.0, o.queue - q)
+                        if take > 0:
+                            fill(o, take, t, "print_at")
+                elif o.side == SELL and tb:
+                    if px > o.px:
+                        fill(o, o.remaining, t, "print_through")
+                    elif px == o.px:
+                        take = q - o.queue
+                        o.queue = max(0.0, o.queue - q)
+                        if take > 0:
+                            fill(o, take, t, "print_at")
+            continue
+        # decision tick
+        if t >= t_to:
+            continue
+        stale = (t - last_book_t) > p.stale_ms * 1e6 or cur < 0
+        wb, wa = working(BUY), working(SELL)
+        if stale:
+            for o in (wb, wa):
+                if o is not None:
+                    cancel(o, t)
+            continue
+        mv = MarketView(
+            t=t,
+            best_bid=int(b.bid_px[cur, 0]),
+            best_ask=int(b.ask_px[cur, 0]),
+            bid_qty=float(b.bid_qty[cur, 0]),
+            ask_qty=float(b.ask_qty[cur, 0]),
+            inv=inv,
+            live_bid=wb.px if wb else None,
+            live_ask=wa.px if wa else None,
+        )
+        want_b, want_a = strat.decide(mv)
+        for side, want, wo in ((BUY, want_b, wb), (SELL, want_a, wa)):
+            if want is not None:
+                px, sz = want
+                room = p.max_inv - side * inv
+                sz = math.floor(min(sz, max(0.0, room)))
+                if sz <= 0 or not (1 <= px <= 99):
+                    want = None
+                else:
+                    want = (px, float(sz))
+            if want is None:
+                if wo is not None:
+                    cancel(wo, t)
+                continue
+            if wo is not None and wo.px == want[0]:
+                continue
+            if wo is not None:
+                cancel(wo, t)
+            o = Order(next_id, side, want[0], want[1], t + lat, remaining=want[1])
+            next_id += 1
+            orders.append(o)
+            res.n_orders += 1
+        if len(orders) > 64:
+            orders = [o for o in orders if not o.dead]
+    res.inv = inv
+    return res

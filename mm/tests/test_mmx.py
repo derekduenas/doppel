@@ -1,0 +1,198 @@
+"""Offline tests for mmx: settlement rule, simulator fills, quoter bounds, causality."""
+
+from __future__ import annotations
+
+import numpy as np
+from mmx.data import (
+    Book,
+    Trades,
+    Window,
+    settle_from_index,
+    strike_from_index,
+    window_bounds,
+)
+from mmx.extract import K, cents, iso_ns
+from mmx.fair import FairParams, IndexKnowledge, SpotClock, fair_path
+from mmx.quoter import FairTrack, QuoteParams, Quoter
+from mmx.sim import BUY, SELL, MarketView, SimParams, run_window
+
+NS = 1_000_000_000
+S0 = 1_795_662_000
+
+
+def mk_book(rows: list[tuple[float, int, float, int, float]]) -> Book:
+    """rows: (t_s, best_bid, bid_qty, best_ask, ask_qty) -> one-level book."""
+    n = len(rows)
+    bp = np.zeros((n, K), np.int64)
+    bq = np.zeros((n, K))
+    ap = np.zeros((n, K), np.int64)
+    aq = np.zeros((n, K))
+    for i, (_, b, bqty, a, aqty) in enumerate(rows):
+        bp[i, 0], bq[i, 0], ap[i, 0], aq[i, 0] = b, bqty, a, aqty
+    tw = np.array([int(r[0] * NS) for r in rows], np.int64)
+    return Book(tw, bp, bq, ap, aq, np.ones(n, bool))
+
+
+def mk_trades(rows: list[tuple[float, int, float, bool]]) -> Trades:
+    tw = np.array([int(r[0] * NS) for r in rows], np.int64)
+    return Trades(
+        tw,
+        tw.copy(),
+        np.array([r[1] for r in rows], np.int64),
+        np.array([r[2] for r in rows], float),
+        np.array([r[3] for r in rows], bool),
+    )
+
+
+class Fixed:
+    """Strategy that always wants the same quotes."""
+
+    def __init__(self, bid=None, ask=None):
+        self.bid, self.ask = bid, ask
+        self.seen: list[int] = []
+
+    def decide(self, mv: MarketView):
+        self.seen.append(mv.t)
+        return self.bid, self.ask
+
+
+def win(book: Book, trades: Trades) -> Window:
+    return Window(
+        "cpc-btc-updown-5m-2026-11-26-0300z", S0, S0 + 300, book, trades, None
+    )
+
+
+def run(book, trades, strat, lat=100.0, t_to=S0 + 20):
+    return run_window(
+        win(book, trades),
+        strat,
+        SimParams(latency_ms=lat, stale_ms=5000),
+        100,
+        S0 * NS,
+        t_to * NS,
+        100.0,
+    )
+
+
+def test_parsers() -> None:
+    assert cents("0.5700") == 57
+    assert iso_ns("2026-11-26T03:10:01.335242579Z") % NS == 335242579
+    assert window_bounds("cpc-btc-updown-15m-2026-11-26-0300z") == (S0, S0 + 900)
+
+
+def test_settlement_uses_60s_averages() -> None:
+    br = {t: 100.0 for t in range(S0 - 60, S0)}
+    br.update({t: 100.0 for t in range(S0 + 240, S0 + 300)})
+    assert strike_from_index(br, S0) == 100.0
+    assert settle_from_index(br, S0, S0 + 300) == 100  # tie settles Up
+    br[S0 + 299] = 99.0
+    assert settle_from_index(br, S0, S0 + 300) == 0
+    br[S0 - 1] = (
+        0.0  # a low last opening second must not flip it on its own if averages say so
+    )
+    assert settle_from_index(br, S0, S0 + 300) == 100
+    del br[S0 + 250]
+    assert settle_from_index(br, S0, S0 + 300) is None
+
+
+def test_queue_then_print_at_fills_excess_only() -> None:
+    book = mk_book([(S0 - 1, 40, 30.0, 45, 10.0), (S0 + 5, 40, 30.0, 45, 10.0)])
+    trades = mk_trades([(S0 + 2, 40, 25.0, False), (S0 + 3, 40, 10.0, False)])
+    r = run(book, trades, Fixed(bid=(40, 10.0)))
+    # 30 ahead: first print eats 25 (5 left ahead), second 10 -> 5 to us
+    assert [(f.qty, f.source) for f in r.fills] == [(5.0, "print_at")]
+    assert r.inv == 5.0
+
+
+def test_print_through_fills_all_and_buy_prints_do_not_hit_bids() -> None:
+    book = mk_book([(S0 - 1, 40, 30.0, 45, 10.0)])
+    trades = mk_trades([(S0 + 2, 39, 1.0, True), (S0 + 3, 39, 1.0, False)])
+    r = run(book, trades, Fixed(bid=(40, 10.0)), t_to=S0 + 4)
+    assert [(f.t, f.qty, f.source) for f in r.fills] == [
+        ((S0 + 3) * NS, 10.0, "print_through")
+    ]
+
+
+def test_cross_fill_and_post_only_reject() -> None:
+    book = mk_book([(S0 - 1, 40, 30.0, 45, 10.0), (S0 + 2, 38, 5.0, 40, 7.0)])
+    r = run(book, mk_trades([]), Fixed(bid=(40, 10.0)), t_to=S0 + 3)
+    assert r.fills[0].source == "cross" and r.fills[0].qty == 10.0
+    # a bid at 45 against an ask at 45 is rejected on arrival
+    r2 = run(
+        mk_book([(S0 - 1, 40, 30.0, 45, 10.0)]),
+        mk_trades([]),
+        Fixed(bid=(45, 10.0)),
+        t_to=S0 + 1,
+    )
+    assert r2.fills == [] and r2.n_rejects >= 1
+
+
+def test_latency_blocks_early_fills() -> None:
+    book = mk_book([(S0 - 1, 40, 0.0, 45, 10.0)])
+    trades = mk_trades([(S0 + 0.05, 39, 5.0, False), (S0 + 0.3, 39, 5.0, False)])
+    r = run(book, trades, Fixed(bid=(40, 10.0)), lat=200.0, t_to=S0 + 1)
+    assert len(r.fills) == 1 and r.fills[0].t == int((S0 + 0.3) * NS)
+
+
+def test_settlement_pnl() -> None:
+    book = mk_book([(S0 - 1, 40, 0.0, 45, 10.0)])
+    trades = mk_trades([(S0 + 1, 40, 3.0, False)])
+    r = run(book, trades, Fixed(bid=(40, 3.0)), t_to=S0 + 2)
+    assert r.inv == 3.0 and abs(r.pnl_c - 3 * (100 - 40)) < 1e-9
+
+
+def test_strategy_never_sees_future_ticks() -> None:
+    book = mk_book([(S0 - 1, 40, 0.0, 45, 10.0)])
+    s = Fixed()
+    run(book, mk_trades([]), s, t_to=S0 + 2)
+    assert s.seen == sorted(s.seen) and max(s.seen) < (S0 + 2) * NS
+
+
+def test_quoter_never_crosses_and_respects_improve() -> None:
+    g = np.arange(S0 * NS, (S0 + 300) * NS, NS // 10)
+    ft = FairTrack(
+        g,
+        np.full(len(g), 80.0),
+        np.full(len(g), 1.0),
+        np.full(len(g), 1.0),
+        np.zeros(len(g)),
+    )
+    q = Quoter(
+        QuoteParams(beta=1.0, h_min_c=1.0, k_vol=0.0, improve=1, p_hi=95),
+        ft,
+        S0,
+        S0 + 300,
+    )
+    mv = MarketView(S0 * NS + 10 * NS, 40, 45, 10.0, 10.0, 0.0, None, None)
+    b, a = q.decide(mv)
+    assert b is not None and a is not None
+    assert (
+        b[0] <= 44 and b[0] <= 41 and a[0] >= 41
+    )  # never through the ask, at most a penny
+    q0 = Quoter(QuoteParams(improve=0, h_min_c=0.5, k_vol=0.0), ft, S0, S0 + 300)
+    b0, a0 = q0.decide(mv)
+    assert b0[0] <= 40 and a0[0] >= 45
+
+
+def test_fair_is_causal_and_sane() -> None:
+    # flat spot at 100; index delivered with 4 s delay; strike 100 -> fair ~ 50
+    secs = np.arange(S0 - 3600, S0 + 300)
+    tw = (secs + 4) * NS
+    idx = IndexKnowledge(tw, secs, np.full(len(secs), 100.0))
+    st = np.arange((S0 - 3600) * NS, (S0 + 300) * NS, NS // 2)
+    spot = SpotClock(st, st, 100.0 + 0.01 * np.sin(np.arange(len(st))), 1.0)
+    g = np.array([(S0 + 10) * NS, (S0 + 200) * NS])
+    fp = fair_path(S0, S0 + 300, g, spot, idx, FairParams())
+    assert np.all(np.abs(fp.p_up - 0.5) < 0.05)
+    # appending future index data must not change past fair values
+    idx2 = IndexKnowledge(
+        np.append(tw, (S0 + 400) * NS),
+        np.append(secs, S0 + 250),
+        np.append(np.full(len(secs), 100.0), 500.0),
+    )
+    fp2 = fair_path(S0, S0 + 300, g, spot, idx2, FairParams())
+    assert np.allclose(fp.p_up, fp2.p_up)
+
+
+def test_side_constants() -> None:
+    assert BUY == 1 and SELL == -1
