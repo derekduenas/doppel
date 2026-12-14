@@ -80,6 +80,7 @@ class MarketView:
     live_ask: int | None
     live_bids: tuple[int, ...] = ()  # all working bid prices
     live_asks: tuple[int, ...] = ()
+    book_t: int = 0  # receive time of the latest book snapshot
 
 
 Quote = tuple[int, float] | list[tuple[int, float]] | None
@@ -134,6 +135,7 @@ def run_window(
     t_from: int,
     t_to: int,
     decision_grid_ms: float = 100.0,
+    extra_ticks: np.ndarray | None = None,
 ) -> WindowResult:
     """Simulate quoting from t_from to t_to (ns). Settlement value settle_c in {0, 100}."""
     res = WindowResult(w.slug, settle_c=settle_c)
@@ -146,6 +148,11 @@ def run_window(
     tex = np.minimum(tr.tt, tr.tw)
     ti = np.nonzero((tex >= t_from) & (tex < t_to + 5 * NS))[0]
     grid = np.arange(t_from, t_to, int(decision_grid_ms * 1e6))
+    if (
+        extra_ticks is not None
+    ):  # e.g. lead-feed updates, so a strategy can react between grid ticks
+        xt = extra_ticks[(extra_ticks >= t_from) & (extra_ticks < t_to)]
+        grid = np.concatenate([grid, xt.astype(np.int64)])
     ev_t = np.concatenate([b.tw[bi], tex[ti], grid])
     ev_k = np.concatenate(
         [np.zeros(len(bi), int), np.ones(len(ti), int), np.full(len(grid), 2)]
@@ -284,6 +291,7 @@ def run_window(
             live_ask=was[0].px if was else None,
             live_bids=tuple(o.px for o in wbs),
             live_asks=tuple(o.px for o in was),
+            book_t=last_book_t,
         )
         want_b, want_a = strat.decide(mv)
         for side, want, wos in ((BUY, want_b, wbs), (SELL, want_a, was)):

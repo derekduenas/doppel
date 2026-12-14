@@ -20,6 +20,7 @@ from .data import Cache, settle_from_index
 from .fair import FairParams, IndexKnowledge, SpotClock, fair_path
 from .ladder import Ladder, LadderParams
 from .quoter import FairTrack, QuoteParams, Quoter
+from .sentinel import LeadFeed, Sentinel, SentinelParams
 from .sim import NS, SimParams, run_window
 
 DEV_START = int(datetime(2026, 11, 25, 22, tzinfo=UTC).timestamp())
@@ -77,9 +78,10 @@ def run(
     cache: Cache,
     slugs: list[str],
     tracks: dict[str, FairTrack],
-    qp: QuoteParams,
+    qp: QuoteParams | LadderParams | SentinelParams,
     sp: SimParams,
     brti: dict[int, float],
+    lead: LeadFeed | None = None,
 ) -> list[dict]:
     rows = []
     for slug in slugs:
@@ -88,12 +90,19 @@ def run(
         if y is None or slug not in tracks or len(w.book.tw) == 0:
             rows.append({"slug": slug, "excluded": "no_settle_or_book"})
             continue
-        strat = (
-            Ladder(qp, tracks[slug], w.start, w.end)
-            if isinstance(qp, LadderParams)
-            else Quoter(qp, tracks[slug], w.start, w.end)
+        extra = None
+        if isinstance(qp, SentinelParams):
+            if lead is None:
+                raise ValueError("Sentinel needs a lead feed")
+            strat = Sentinel(qp, tracks[slug], lead, w.start, w.end)
+            extra = lead.ticks(w.start * NS, w.end * NS)
+        elif isinstance(qp, LadderParams):
+            strat = Ladder(qp, tracks[slug], w.start, w.end)
+        else:
+            strat = Quoter(qp, tracks[slug], w.start, w.end)
+        r = run_window(
+            w, strat, sp, y, w.start * NS, w.end * NS, GRID_MS, extra_ticks=extra
         )
-        r = run_window(w, strat, sp, y, w.start * NS, w.end * NS, GRID_MS)
         bt = w.book.tw
         fills = []
         for f in r.fills:

@@ -256,3 +256,53 @@ def test_ladder_keeps_queue_place_and_never_crosses() -> None:
     )
     bids2, asks2 = lad.decide(mv2)
     assert 48 in [p for p, _ in bids2] and all(p >= 53 for p, _ in asks2)
+
+
+def test_extract_refuses_sealed_hours():
+    from mmx.extract import sealed
+
+    assert sealed("20261203/00.dtape.zst")
+    assert sealed("20261208/11.dtape.zst")
+    assert sealed("20261127/05.dtape.zst")
+    assert not sealed("20261202/23.dtape.zst")
+    assert not sealed("20261128/03.dtape.zst")
+    assert not sealed("20261126/19.dtape.zst")
+
+
+def test_sentinel_pulls_only_the_side_at_risk_and_reads_lead_causally():
+    from mmx.sentinel import LeadFeed, Sentinel, SentinelParams
+
+    start, end = 1000, 1300
+    grid = np.arange(start * NS, end * NS, 100_000_000)
+    ft = FairTrack(
+        grid,
+        np.full(len(grid), 50.0),
+        np.full(len(grid), 0.5),
+        np.ones(len(grid)),
+        np.zeros(len(grid)),
+    )
+    t = (start + 60) * NS
+    # lead: flat at 100 until t - 50 ms, then +20 $ (and a future print that must be ignored)
+    flat = np.arange(start * NS, t - 50_000_000, 100_000_000, dtype=np.int64)
+    lead = LeadFeed(
+        np.concatenate([flat, np.array([t - 50_000_000, t + 1], dtype=np.int64)]),
+        np.concatenate([np.full(len(flat), 100.0), np.array([120.0, 500.0])]),
+    )
+    assert len(lead.tw) == 3  # flat prints collapse to one price change
+    q = SentinelParams(
+        h_c=2, lead_beta=1.0, guard_usd=10, guard_ms=300, skew_c=0, improve=5
+    )
+    s = Sentinel(q, ft, lead, start, end)
+
+    def mv(tt, book_t):
+        return MarketView(tt, 48, 52, 10, 10, 0.0, None, None, book_t=book_t)
+
+    wb, wa = s.decide(mv(t, t - 200_000_000))
+    assert wa is None  # up-move: asks pulled
+    assert wb is not None and wb[0] == min(
+        51, 48 + 5, 50 + 10 - 2
+    )  # fair = 50 + 0.5*20 = 60
+    # before the jump arrived nothing is pulled and fair is the mid
+    s2 = Sentinel(q, ft, lead, start, end)
+    wb2, wa2 = s2.decide(mv(t - 60_000_000, t - 200_000_000))
+    assert wb2 == (48, 10.0) and wa2 == (52, 10.0)

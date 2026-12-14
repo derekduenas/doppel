@@ -151,6 +151,48 @@ def extract_spot(path: Path, stream: str) -> dict[str, np.ndarray]:
     }
 
 
+def extract_lead(path: Path, stream: str) -> dict[str, np.ndarray]:
+    """Offshore BTC perp trades (Binance USDT-M aggTrade, Hyperliquid): receive tw, exchange
+    time, price, size, taker side. Prices are USDT/USD-perp levels, so use changes, not levels."""
+    rows = []
+    for rec in iter_file(path):
+        raw = rec["raw"]
+        if not raw:
+            continue
+        j = orjson.loads(raw)
+        if stream == "lead_binance_perp_trades":
+            if j.get("e") == "aggTrade" and j.get("s") == "BTCUSDT":
+                rows.append(
+                    (
+                        rec["tw"],
+                        int(j["T"]) * 1_000_000,
+                        float(j["p"]),
+                        float(j["q"]),
+                        0.0 if j["m"] else 1.0,
+                    )
+                )
+        elif j.get("channel") == "trades":
+            for d in j.get("data", []):
+                if d.get("coin") == "BTC":
+                    rows.append(
+                        (
+                            rec["tw"],
+                            int(d["time"]) * 1_000_000,
+                            float(d["px"]),
+                            float(d["sz"]),
+                            1.0 if d["side"] == "B" else 0.0,
+                        )
+                    )
+    a = np.array(rows, dtype=np.float64).reshape(-1, 5)
+    return {
+        "tw": np.array([r[0] for r in rows], dtype=np.int64),
+        "te": np.array([r[1] for r in rows], dtype=np.int64),
+        "px": a[:, 2],
+        "sz": a[:, 3],
+        "buy": a[:, 4],
+    }
+
+
 def extract_brti_raw(path: Path) -> dict[str, np.ndarray]:
     """Index value per second, keyed by value time, plus when the recorder received it.
 
@@ -199,7 +241,17 @@ STREAMS = [
     "spot_bitstamp",
     "ref_brti_raw",
     "ref_brti_live",
+    "lead_binance_perp_trades",
+    "lead_hyperliquid_trades",
 ]
+
+# Hours (YYYYMMDD/HH) that design work may not decode: SEALED-A and TEST2 from
+# evidence/prereg/2026-12-14-mm-fresh-split2.md. Opening them needs a round-2 prereg path.
+SEALED = [("20261126/20", "20261128/03"), ("20261203/00", "20261208/12")]
+
+
+def sealed(rel: str) -> bool:
+    return any(a <= rel[:11] < b for a, b in SEALED)
 
 
 def extract_one(tape: Path, cache: Path, stream: str, rel: str) -> str:
@@ -211,6 +263,8 @@ def extract_one(tape: Path, cache: Path, stream: str, rel: str) -> str:
         out = extract_pmus(src)
     elif stream.startswith("spot_"):
         out = extract_spot(src, stream)
+    elif stream.startswith("lead_"):
+        out = extract_lead(src, stream)
     elif stream == "ref_brti_raw":
         out = extract_brti_raw(src)
     else:
@@ -225,7 +279,14 @@ def extract_one(tape: Path, cache: Path, stream: str, rel: str) -> str:
 def main(argv: list[str] | None = None) -> None:
     from concurrent.futures import ProcessPoolExecutor
 
-    args = argv if argv is not None else sys.argv[1:]
+    args = list(argv if argv is not None else sys.argv[1:])
+    prereg = None
+    if "--holdout" in args:
+        i = args.index("--holdout")
+        prereg = Path(args[i + 1])
+        del args[i : i + 2]
+        if not prereg.is_file():
+            raise SystemExit(f"--holdout needs an existing prereg file: {prereg}")
     tape, cache = Path(args[0]), Path(args[1])
     before = (
         args[2] if len(args) > 2 else "99999999/99"
@@ -234,7 +295,7 @@ def main(argv: list[str] | None = None) -> None:
     for stream in STREAMS:
         for p in sorted((tape / stream).glob("*/*.dtape.zst")):
             rel = f"{p.parent.name}/{p.name}"
-            if rel[:11] < before:
+            if rel[:11] < before and (prereg is not None or not sealed(rel)):
                 jobs.append((stream, rel))
     with ProcessPoolExecutor() as ex:
         futs = [ex.submit(extract_one, tape, cache, s, r) for s, r in jobs]

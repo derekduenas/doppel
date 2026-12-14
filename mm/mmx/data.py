@@ -146,6 +146,11 @@ class Cache:
         o = np.argsort(d["tw"], kind="stable")
         return {k: v[o] for k, v in d.items()}
 
+    def lead(self, stream: str, t0: int, t1: int) -> dict[str, np.ndarray]:
+        d = self.concat(stream, t0, t1, ("tw", "te", "px", "sz", "buy"))
+        o = np.argsort(d["tw"], kind="stable")
+        return {k: v[o] for k, v in d.items()}
+
     def brti_raw(self, t0: int, t1: int) -> dict[int, float]:
         d = self.concat("ref_brti_raw", t0, t1, ("sec", "v"))
         return {int(a): float(b) for a, b in zip(d["sec"], d["v"], strict=True)}

@@ -1,0 +1,25 @@
+receive lag tw-te ms (mean of hourly p50, p90):
+  coinbase       p50    18.5  p90   141.1
+  kraken         p50    60.8  p90   217.1
+  bitstamp       p50    73.6  p90   199.2
+  binance_perp   p50    85.7  p90   222.0
+  hyperliquid    p50   322.8  p90   578.1
+  coinbase_l2mid p50     8.6  p90    13.0
+  gemini_l2mid   p50   368.3  p90  5435.5
+
+cross-correlation of 100 ms changes, mean over hours; lag>0 = feed first
+pair                         hrs   -500   -200   -100      0    100    200    300    500   1000  peak
+binance_perp->coinbase       111  0.013  0.058  0.145  0.434  0.202  0.091  0.058  0.036  0.015  +0ms
+binance_perp->pm_mid         111  0.022  0.052  0.115  0.282  0.254  0.038  0.011  0.010  0.001  +0ms
+bitstamp->coinbase           111  0.031  0.084  0.145  0.084  0.029  0.016  0.008  0.005  0.006  -100ms
+bitstamp->pm_mid             111  0.019  0.037  0.058  0.056  0.011  0.003  0.001  0.002  0.001  -100ms
+coinbase->pm_mid             111  0.026  0.055  0.090  0.218  0.183  0.045  0.009  0.007  0.002  +0ms
+coinbase_l2mid->coinbase     111  0.032  0.115  0.336  0.419  0.126  0.066  0.046  0.031  0.013  +0ms
+coinbase_l2mid->pm_mid       111  0.033  0.089  0.158  0.290  0.134  0.035  0.013  0.010  0.003  +0ms
+gemini_l2mid->coinbase       108  0.021  0.043  0.060  0.057  0.023  0.016  0.012  0.010  0.006  -100ms
+gemini_l2mid->pm_mid         108  0.020  0.044  0.061  0.069  0.028  0.004  0.004  0.003 -0.000  +0ms
+hyperliquid->coinbase        111  0.046  0.025  0.017  0.013  0.013  0.011  0.010  0.006  0.005  -800ms
+hyperliquid->pm_mid          111  0.030  0.011  0.007  0.006  0.005  0.003  0.002  0.002  0.000  -700ms
+kraken->coinbase             111  0.052  0.112  0.132  0.080  0.033  0.023  0.014  0.009  0.007  -100ms
+kraken->pm_mid               111  0.037  0.071  0.083  0.060  0.014  0.004  0.004  0.003  0.001  -100ms
+pm_mid->coinbase             111  0.007  0.045  0.183  0.218  0.090  0.055  0.038  0.026  0.012  +0ms
