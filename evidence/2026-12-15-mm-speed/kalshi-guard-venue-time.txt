@@ -1,0 +1,61 @@
+K-DESIGN, 20 fifteen-minute windows (5.0 h). Maker rests 100 at the best bid and ask. Kalshi is seen as received at nyc1 (about 21 ms after exchange time) unless stated; "-15 ms" is a hypothetical view next to Kalshi. t-scores are across the 20 windows.
+  old sim (receive time), 100 ms orders | no guard | back of queue: 1,081,934 contracts | 5 s $-9,348 (-0.86c, t -7.3, $-44,871/day) | 30 s $-5,854 (t -3.6) | settle $-18,756 (t -2.2)
+      queue fill: 10.3%, 5 s +0.17c | trade through us: 40.1%, 5 s -0.90c | book through us: 49.6%, 5 s -1.05c
+  old sim (receive time), 100 ms orders | no guard | always first: 1,228,714 contracts | 5 s $-7,753 (-0.63c, t -7.1, $-37,216/day) | 30 s $-4,599 (t -2.9) | settle $-19,961 (t -2.0)
+      queue fill: 29.2%, 5 s +0.26c | trade through us: 29.9%, 5 s -0.95c | book through us: 40.9%, 5 s -1.03c
+  old sim (receive time), 100 ms orders | Kalshi guard 1c | back of queue: 214,300 contracts | 5 s $-985 (-0.46c, t -1.2, $-4,727/day) | 30 s $-1,159 (t -0.5) | settle $-3,378 (t -0.3)
+      queue fill: 12.9%, 5 s +0.21c | trade through us: 46.9%, 5 s -0.65c | book through us: 40.1%, 5 s -0.46c
+  old sim (receive time), 100 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | back of queue: 204,315 contracts | 5 s $-836 (-0.41c, t -1.0, $-4,012/day) | 30 s $-1,238 (t -0.6) | settle $-2,898 (t -0.3)
+      queue fill: 13.6%, 5 s +0.41c | trade through us: 48.6%, 5 s -0.62c | book through us: 37.8%, 5 s -0.44c
+  old sim (receive time), 100 ms orders | Kalshi guard 1c | always first: 283,340 contracts | 5 s $-153 (-0.05c, t -0.2, $-736/day) | 30 s $-859 (t -0.4) | settle $-4,837 (t -0.4)
+      queue fill: 42.7%, 5 s +0.60c | trade through us: 28.9%, 5 s -0.65c | book through us: 28.4%, 5 s -0.43c
+  old sim (receive time), 100 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | always first: 274,008 contracts | 5 s $-66 (-0.02c, t -0.1, $-319/day) | 30 s $-966 (t -0.4) | settle $-4,388 (t -0.4)
+      queue fill: 44.1%, 5 s +0.61c | trade through us: 29.5%, 5 s -0.64c | book through us: 26.4%, 5 s -0.39c
+  old sim (receive time), 20 ms orders | no guard | back of queue: 1,244,075 contracts | 5 s $-11,817 (-0.95c, t -7.6, $-56,723/day) | 30 s $-7,657 (t -3.2) | settle $-22,633 (t -2.1)
+      queue fill: 10.2%, 5 s +0.16c | trade through us: 39.6%, 5 s -0.97c | book through us: 50.2%, 5 s -1.16c
+  old sim (receive time), 20 ms orders | no guard | always first: 1,409,326 contracts | 5 s $-10,338 (-0.73c, t -7.4, $-49,624/day) | 30 s $-6,294 (t -3.0) | settle $-22,496 (t -1.8)
+      queue fill: 27.4%, 5 s +0.28c | trade through us: 30.2%, 5 s -1.04c | book through us: 42.4%, 5 s -1.17c
+  old sim (receive time), 20 ms orders | Kalshi guard 1c | back of queue: 189,099 contracts | 5 s $-196 (-0.10c, t -0.2, $-942/day) | 30 s $-1,075 (t -0.5) | settle $-4,950 (t -0.5)
+      queue fill: 17.8%, 5 s +0.39c | trade through us: 52.5%, 5 s -0.51c | book through us: 29.7%, 5 s +0.32c
+  old sim (receive time), 20 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | back of queue: 181,922 contracts | 5 s $+110 (+0.06c, t +0.1, $+526/day) | 30 s $-602 (t -0.3) | settle $-4,586 (t -0.5)
+      queue fill: 18.7%, 5 s +0.46c | trade through us: 51.9%, 5 s -0.30c | book through us: 29.4%, 5 s +0.44c
+  old sim (receive time), 20 ms orders | Kalshi guard 1c | always first: 266,229 contracts | 5 s $+522 (+0.20c, t +0.6, $+2,507/day) | 30 s $-877 (t -0.4) | settle $-6,754 (t -0.6)
+      queue fill: 49.0%, 5 s +0.57c | trade through us: 30.6%, 5 s -0.50c | book through us: 20.4%, 5 s +0.35c
+  old sim (receive time), 20 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | always first: 259,224 contracts | 5 s $+869 (+0.34c, t +1.0, $+4,173/day) | 30 s $-271 (t -0.1) | settle $-6,432 (t -0.5)
+      queue fill: 50.2%, 5 s +0.61c | trade through us: 29.8%, 5 s -0.23c | book through us: 20.0%, 5 s +0.48c
+  view as received, 100 ms orders | no guard | back of queue: 1,021,486 contracts | 5 s $-8,178 (-0.80c, t -6.9, $-39,256/day) | 30 s $-4,923 (t -2.8) | settle $-17,958 (t -2.1)
+      queue fill: 10.7%, 5 s +0.14c | trade through us: 38.8%, 5 s -0.76c | book through us: 50.5%, 5 s -1.03c
+  view as received, 100 ms orders | no guard | always first: 1,167,492 contracts | 5 s $-6,487 (-0.56c, t -6.5, $-31,136/day) | 30 s $-3,533 (t -2.1) | settle $-19,566 (t -2.0)
+      queue fill: 30.7%, 5 s +0.26c | trade through us: 28.4%, 5 s -0.81c | book through us: 40.9%, 5 s -1.00c
+  view as received, 100 ms orders | Kalshi guard 1c | back of queue: 227,651 contracts | 5 s $-1,071 (-0.47c, t -1.3, $-5,140/day) | 30 s $-1,342 (t -0.6) | settle $-1,927 (t -0.2)
+      queue fill: 11.6%, 5 s +0.24c | trade through us: 41.5%, 5 s -0.50c | book through us: 46.9%, 5 s -0.62c
+  view as received, 100 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | back of queue: 219,585 contracts | 5 s $-915 (-0.42c, t -1.1, $-4,391/day) | 30 s $-997 (t -0.5) | settle $-1,755 (t -0.2)
+      queue fill: 11.9%, 5 s +0.50c | trade through us: 42.5%, 5 s -0.48c | book through us: 45.6%, 5 s -0.60c
+  view as received, 100 ms orders | Kalshi guard 1c | always first: 294,717 contracts | 5 s $-213 (-0.07c, t -0.3, $-1,023/day) | 30 s $-1,039 (t -0.4) | settle $-3,927 (t -0.3)
+      queue fill: 41.0%, 5 s +0.60c | trade through us: 25.8%, 5 s -0.47c | book through us: 33.2%, 5 s -0.59c
+  view as received, 100 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | always first: 287,219 contracts | 5 s $-129 (-0.04c, t -0.2, $-617/day) | 30 s $-789 (t -0.3) | settle $-3,868 (t -0.3)
+      queue fill: 42.0%, 5 s +0.60c | trade through us: 26.1%, 5 s -0.46c | book through us: 31.9%, 5 s -0.56c
+  view as received, 20 ms orders | no guard | back of queue: 1,152,273 contracts | 5 s $-9,995 (-0.87c, t -7.4, $-47,976/day) | 30 s $-5,846 (t -3.2) | settle $-19,553 (t -2.2)
+      queue fill: 10.7%, 5 s +0.17c | trade through us: 38.2%, 5 s -0.79c | book through us: 51.0%, 5 s -1.14c
+  view as received, 20 ms orders | no guard | always first: 1,314,371 contracts | 5 s $-8,486 (-0.65c, t -7.4, $-40,732/day) | 30 s $-4,460 (t -2.8) | settle $-20,032 (t -1.9)
+      queue fill: 29.3%, 5 s +0.28c | trade through us: 28.5%, 5 s -0.85c | book through us: 42.1%, 5 s -1.15c
+  view as received, 20 ms orders | Kalshi guard 1c | back of queue: 200,564 contracts | 5 s $-475 (-0.24c, t -0.6, $-2,278/day) | 30 s $-1,321 (t -0.6) | settle $-4,371 (t -0.4)
+      queue fill: 15.9%, 5 s +0.27c | trade through us: 47.2%, 5 s -0.41c | book through us: 36.9%, 5 s -0.23c
+  view as received, 20 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | back of queue: 186,393 contracts | 5 s $-178 (-0.10c, t -0.2, $-854/day) | 30 s $-1,050 (t -0.5) | settle $-4,060 (t -0.4)
+      queue fill: 17.4%, 5 s +0.28c | trade through us: 48.3%, 5 s -0.18c | book through us: 34.3%, 5 s -0.17c
+  view as received, 20 ms orders | Kalshi guard 1c | always first: 276,724 contracts | 5 s $+274 (+0.10c, t +0.3, $+1,317/day) | 30 s $-1,015 (t -0.4) | settle $-6,145 (t -0.5)
+      queue fill: 47.1%, 5 s +0.56c | trade through us: 27.9%, 5 s -0.41c | book through us: 25.0%, 5 s -0.21c
+  view as received, 20 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | always first: 263,221 contracts | 5 s $+614 (+0.23c, t +0.7, $+2,945/day) | 30 s $-701 (t -0.3) | settle $-5,896 (t -0.5)
+      queue fill: 49.4%, 5 s +0.61c | trade through us: 27.7%, 5 s -0.13c | book through us: 22.9%, 5 s -0.13c
+  view 2 ms old, 2 ms orders | no guard | back of queue: 1,221,276 contracts | 5 s $-10,784 (-0.88c, t -8.4, $-51,765/day) | 30 s $-7,739 (t -3.1) | settle $-19,659 (t -1.9)
+      queue fill: 10.9%, 5 s +0.13c | trade through us: 38.7%, 5 s -0.86c | book through us: 50.3%, 5 s -1.12c
+  view 2 ms old, 2 ms orders | no guard | always first: 1,395,429 contracts | 5 s $-9,352 (-0.67c, t -8.0, $-44,889/day) | 30 s $-6,395 (t -3.0) | settle $-20,443 (t -1.7)
+      queue fill: 29.3%, 5 s +0.25c | trade through us: 28.9%, 5 s -0.92c | book through us: 41.7%, 5 s -1.14c
+  view 2 ms old, 2 ms orders | Kalshi guard 1c | back of queue: 206,184 contracts | 5 s $-148 (-0.07c, t -0.2, $-709/day) | 30 s $-1,213 (t -0.6) | settle $-5,092 (t -0.5)
+      queue fill: 16.9%, 5 s +0.29c | trade through us: 50.3%, 5 s -0.26c | book through us: 32.8%, 5 s +0.03c
+  view 2 ms old, 2 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | back of queue: 187,107 contracts | 5 s $+118 (+0.06c, t +0.1, $+567/day) | 30 s $-919 (t -0.4) | settle $-5,291 (t -0.6)
+      queue fill: 18.8%, 5 s +0.35c | trade through us: 50.4%, 5 s -0.16c | book through us: 30.8%, 5 s +0.25c
+  view 2 ms old, 2 ms orders | Kalshi guard 1c | always first: 289,841 contracts | 5 s $+645 (+0.22c, t +0.7, $+3,097/day) | 30 s $-901 (t -0.4) | settle $-6,733 (t -0.5)
+      queue fill: 48.5%, 5 s +0.58c | trade through us: 29.3%, 5 s -0.23c | book through us: 22.1%, 5 s +0.05c
+  view 2 ms old, 2 ms orders | Kalshi guard 1c (Kalshi 15 ms earlier) | always first: 271,191 contracts | 5 s $+990 (+0.37c, t +1.1, $+4,754/day) | 30 s $-497 (t -0.2) | settle $-6,817 (t -0.5)
+      queue fill: 51.4%, 5 s +0.69c | trade through us: 28.4%, 5 s -0.16c | book through us: 20.1%, 5 s +0.27c

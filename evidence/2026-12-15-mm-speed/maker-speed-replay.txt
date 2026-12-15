@@ -1,0 +1,111 @@
+DESIGN2 windows where Binance and Coinbase feeds are complete: 225 of 15m, 682 of 5m, 229 fifteen-minute blocks (57.2 h).
+Maker rests 100 contracts at the best bid and best ask. Result = price received against the mid 5 s later (30 s, settlement), maker fee 0.
+Guard: pull the ask when the feed rose by theta cents of P(Up) within the last W ms, the bid when it fell. "+N ms" feeds are the recorded trades shifted to exchange time + N ms (hypothetical).
+
+=== 15m windows ===
+
+old sim (receive time), 100 ms orders
+  no guard                         back of queue:  6,194,398 contracts/day | 5 s -0.79c t -24.6 $  -48,760/day | 30 s -0.76c t -18.0 | settle -1.01c t  -6.1 | queue 9% +0.38c | trade-through 32% -0.95c | book-through 58% -0.88c
+  no guard                         always first :  7,106,077 contracts/day | 5 s -0.55c t -20.4 $  -39,274/day | 30 s -0.53c t -13.8 | settle -0.78c t  -4.6 | queue 29% +0.37c | trade-through 23% -1.06c | book-through 48% -0.88c
+
+view as received, 100 ms orders
+  no guard                         back of queue:  5,856,991 contracts/day | 5 s -0.77c t -24.2 $  -44,853/day | 30 s -0.72c t -17.5 | settle -0.96c t  -5.5 | queue 10% +0.37c | trade-through 31% -0.87c | book-through 60% -0.89c
+  no guard                         always first :  6,765,198 contracts/day | 5 s -0.52c t -19.6 $  -35,076/day | 30 s -0.48c t -12.8 | settle -0.72c t  -4.2 | queue 31% +0.37c | trade-through 21% -0.98c | book-through 48% -0.89c
+  guard: binance as received       back of queue:  4,675,203 contracts/day | 5 s -0.77c t -22.9 $  -35,771/day | 30 s -0.71c t -14.7 | settle -1.00c t  -5.3 | queue 10% +0.39c | trade-through 32% -0.84c | book-through 58% -0.92c
+  guard: binance as received       always first :  5,506,680 contracts/day | 5 s -0.50c t -18.0 $  -27,354/day | 30 s -0.45c t -10.5 | settle -0.70c t  -3.8 | queue 33% +0.38c | trade-through 22% -0.96c | book-through 46% -0.91c
+  guard: binance +75 ms            back of queue:  4,656,524 contracts/day | 5 s -0.76c t -22.8 $  -35,569/day | 30 s -0.71c t -14.7 | settle -1.00c t  -5.3 | queue 10% +0.40c | trade-through 32% -0.84c | book-through 58% -0.92c
+  guard: binance +75 ms            always first :  5,490,832 contracts/day | 5 s -0.49c t -17.9 $  -27,158/day | 30 s -0.45c t -10.5 | settle -0.70c t  -3.8 | queue 33% +0.38c | trade-through 22% -0.96c | book-through 46% -0.91c
+  guard: binance +60 ms            back of queue:  4,619,882 contracts/day | 5 s -0.76c t -22.7 $  -35,211/day | 30 s -0.71c t -14.7 | settle -0.98c t  -5.2 | queue 10% +0.39c | trade-through 32% -0.84c | book-through 58% -0.92c
+  guard: binance +60 ms            always first :  5,459,235 contracts/day | 5 s -0.49c t -17.8 $  -26,875/day | 30 s -0.45c t -10.4 | settle -0.69c t  -3.7 | queue 33% +0.38c | trade-through 22% -0.96c | book-through 45% -0.91c
+  guard: binance +0 ms             back of queue:  4,328,117 contracts/day | 5 s -0.73c t -21.8 $  -31,583/day | 30 s -0.66c t -12.6 | settle -0.88c t  -4.4 | queue 11% +0.39c | trade-through 34% -0.83c | book-through 55% -0.88c
+  guard: binance +0 ms             always first :  5,203,012 contracts/day | 5 s -0.45c t -16.6 $  -23,619/day | 30 s -0.40c t  -8.7 | settle -0.61c t  -3.2 | queue 35% +0.38c | trade-through 22% -0.94c | book-through 43% -0.88c
+  guard: coinbase as received      back of queue:  4,690,000 contracts/day | 5 s -0.78c t -23.3 $  -36,735/day | 30 s -0.72c t -14.6 | settle -0.87c t  -4.6 | queue 9% +0.41c | trade-through 32% -0.87c | book-through 59% -0.93c
+  guard: coinbase as received      always first :  5,547,991 contracts/day | 5 s -0.51c t -18.2 $  -28,260/day | 30 s -0.46c t -10.3 | settle -0.61c t  -3.3 | queue 33% +0.39c | trade-through 21% -1.00c | book-through 46% -0.92c
+  guard: coinbase +2 ms            back of queue:  4,630,013 contracts/day | 5 s -0.76c t -23.0 $  -35,105/day | 30 s -0.70c t -14.2 | settle -0.83c t  -4.4 | queue 10% +0.42c | trade-through 32% -0.84c | book-through 59% -0.91c
+  guard: coinbase +2 ms            always first :  5,495,958 contracts/day | 5 s -0.48c t -17.8 $  -26,654/day | 30 s -0.44c t  -9.9 | settle -0.57c t  -3.2 | queue 33% +0.39c | trade-through 21% -0.96c | book-through 46% -0.89c
+
+view as received, 20 ms orders
+  no guard                         back of queue:  6,691,866 contracts/day | 5 s -0.82c t -23.6 $  -54,700/day | 30 s -0.81c t -17.7 | settle -1.05c t  -6.5 | queue 10% +0.36c | trade-through 30% -0.88c | book-through 60% -0.97c
+  no guard                         always first :  7,715,072 contracts/day | 5 s -0.58c t -19.8 $  -45,123/day | 30 s -0.59c t -13.9 | settle -0.83c t  -5.0 | queue 30% +0.35c | trade-through 22% -0.98c | book-through 49% -0.97c
+  guard: binance as received       back of queue:  4,875,589 contracts/day | 5 s -0.77c t -21.2 $  -37,405/day | 30 s -0.75c t -13.2 | settle -1.01c t  -5.2 | queue 11% +0.37c | trade-through 34% -0.83c | book-through 56% -0.95c
+  guard: binance as received       always first :  5,827,146 contracts/day | 5 s -0.51c t -17.0 $  -29,503/day | 30 s -0.50c t  -9.8 | settle -0.75c t  -3.9 | queue 33% +0.37c | trade-through 23% -0.94c | book-through 44% -0.95c
+  guard: binance +75 ms            back of queue:  4,784,282 contracts/day | 5 s -0.76c t -21.0 $  -36,181/day | 30 s -0.74c t -12.9 | settle -1.00c t  -5.0 | queue 11% +0.37c | trade-through 34% -0.82c | book-through 55% -0.94c
+  guard: binance +75 ms            always first :  5,742,322 contracts/day | 5 s -0.49c t -16.7 $  -28,383/day | 30 s -0.49c t  -9.6 | settle -0.74c t  -3.8 | queue 34% +0.37c | trade-through 23% -0.93c | book-through 43% -0.94c
+  guard: binance +60 ms            back of queue:  4,659,943 contracts/day | 5 s -0.74c t -20.1 $  -34,434/day | 30 s -0.72c t -12.2 | settle -1.04c t  -5.0 | queue 11% +0.37c | trade-through 34% -0.79c | book-through 55% -0.93c
+  guard: binance +60 ms            always first :  5,628,842 contracts/day | 5 s -0.48c t -15.9 $  -26,762/day | 30 s -0.47c t  -9.0 | settle -0.76c t  -3.8 | queue 35% +0.37c | trade-through 23% -0.90c | book-through 43% -0.93c
+  guard: binance +0 ms             back of queue:  4,275,787 contracts/day | 5 s -0.58c t -16.7 $  -24,750/day | 30 s -0.56c t  -9.0 | settle -0.90c t  -4.1 | queue 12% +0.45c | trade-through 31% -0.45c | book-through 56% -0.87c
+  guard: binance +0 ms             always first :  5,249,664 contracts/day | 5 s -0.33c t -11.8 $  -17,341/day | 30 s -0.32c t  -6.0 | settle -0.62c t  -3.0 | queue 36% +0.44c | trade-through 20% -0.54c | book-through 43% -0.87c
+  guard: coinbase as received      back of queue:  4,991,048 contracts/day | 5 s -0.78c t -21.2 $  -38,937/day | 30 s -0.76c t -13.2 | settle -1.01c t  -5.2 | queue 10% +0.41c | trade-through 33% -0.85c | book-through 57% -0.95c
+  guard: coinbase as received      always first :  5,960,241 contracts/day | 5 s -0.52c t -17.0 $  -30,856/day | 30 s -0.50c t  -9.8 | settle -0.75c t  -4.0 | queue 33% +0.38c | trade-through 22% -0.96c | book-through 45% -0.95c
+  guard: coinbase +2 ms            back of queue:  4,810,620 contracts/day | 5 s -0.73c t -20.3 $  -35,130/day | 30 s -0.73c t -12.2 | settle -0.98c t  -4.9 | queue 11% +0.42c | trade-through 33% -0.77c | book-through 56% -0.92c
+  guard: coinbase +2 ms            always first :  5,795,223 contracts/day | 5 s -0.47c t -16.0 $  -27,214/day | 30 s -0.47c t  -8.9 | settle -0.72c t  -3.8 | queue 34% +0.38c | trade-through 22% -0.88c | book-through 44% -0.91c
+
+view 2 ms old, 2 ms orders
+  no guard                         back of queue:  7,095,725 contracts/day | 5 s -0.83c t -23.0 $  -58,743/day | 30 s -0.81c t -16.7 | settle -1.02c t  -6.4 | queue 10% +0.34c | trade-through 31% -0.92c | book-through 59% -0.98c
+  no guard                         always first :  8,203,175 contracts/day | 5 s -0.60c t -19.7 $  -49,108/day | 30 s -0.59c t -13.5 | settle -0.81c t  -4.9 | queue 30% +0.34c | trade-through 22% -1.02c | book-through 48% -0.98c
+  guard: binance as received       back of queue:  4,939,426 contracts/day | 5 s -0.77c t -19.3 $  -37,834/day | 30 s -0.73c t -11.5 | settle -1.01c t  -5.0 | queue 12% +0.36c | trade-through 34% -0.85c | book-through 54% -0.96c
+  guard: binance as received       always first :  5,966,384 contracts/day | 5 s -0.50c t -15.7 $  -30,051/day | 30 s -0.48c t  -8.6 | settle -0.76c t  -3.9 | queue 35% +0.36c | trade-through 23% -0.96c | book-through 42% -0.95c
+  guard: binance +75 ms            back of queue:  4,827,163 contracts/day | 5 s -0.75c t -18.5 $  -36,021/day | 30 s -0.71c t -10.9 | settle -1.00c t  -4.7 | queue 12% +0.36c | trade-through 34% -0.82c | book-through 54% -0.94c
+  guard: binance +75 ms            always first :  5,860,696 contracts/day | 5 s -0.48c t -14.9 $  -28,329/day | 30 s -0.46c t  -8.1 | settle -0.74c t  -3.7 | queue 35% +0.36c | trade-through 23% -0.93c | book-through 42% -0.94c
+  guard: binance +60 ms            back of queue:  4,648,298 contracts/day | 5 s -0.69c t -17.3 $  -32,073/day | 30 s -0.65c t  -9.8 | settle -0.91c t  -4.1 | queue 12% +0.38c | trade-through 33% -0.69c | book-through 55% -0.93c
+  guard: binance +60 ms            always first :  5,687,594 contracts/day | 5 s -0.43c t -13.5 $  -24,648/day | 30 s -0.40c t  -7.0 | settle -0.67c t  -3.2 | queue 36% +0.37c | trade-through 22% -0.80c | book-through 42% -0.93c
+  guard: binance +0 ms             back of queue:  4,407,120 contracts/day | 5 s -0.57c t -15.3 $  -25,214/day | 30 s -0.54c t  -8.0 | settle -0.86c t  -3.8 | queue 13% +0.44c | trade-through 32% -0.46c | book-through 55% -0.87c
+  guard: binance +0 ms             always first :  5,440,226 contracts/day | 5 s -0.33c t -10.8 $  -17,716/day | 30 s -0.30c t  -5.2 | settle -0.61c t  -2.8 | queue 37% +0.43c | trade-through 21% -0.57c | book-through 42% -0.87c
+  guard: coinbase as received      back of queue:  5,104,792 contracts/day | 5 s -0.77c t -19.7 $  -39,399/day | 30 s -0.72c t -11.4 | settle -0.98c t  -5.0 | queue 11% +0.40c | trade-through 34% -0.84c | book-through 56% -0.96c
+  guard: coinbase as received      always first :  6,145,689 contracts/day | 5 s -0.51c t -15.8 $  -31,392/day | 30 s -0.47c t  -8.5 | settle -0.74c t  -3.9 | queue 34% +0.37c | trade-through 23% -0.96c | book-through 44% -0.95c
+  guard: coinbase +2 ms            back of queue:  4,865,718 contracts/day | 5 s -0.69c t -18.0 $  -33,350/day | 30 s -0.67c t -10.3 | settle -0.94c t  -4.6 | queue 11% +0.42c | trade-through 33% -0.68c | book-through 56% -0.91c
+  guard: coinbase +2 ms            always first :  5,921,310 contracts/day | 5 s -0.43c t -14.0 $  -25,674/day | 30 s -0.42c t  -7.4 | settle -0.69c t  -3.5 | queue 35% +0.39c | trade-through 22% -0.79c | book-through 43% -0.91c
+
+=== 5m windows ===
+
+old sim (receive time), 100 ms orders
+  no guard                         back of queue: 10,845,261 contracts/day | 5 s -0.85c t -34.3 $  -91,930/day | 30 s -0.86c t -17.8 | settle -0.86c t  -6.2 | queue 10% +0.63c | trade-through 49% -0.98c | book-through 40% -1.07c
+  no guard                         always first : 13,400,798 contracts/day | 5 s -0.50c t -23.8 $  -66,421/day | 30 s -0.52c t -13.0 | settle -0.45c t  -4.2 | queue 37% +0.53c | trade-through 33% -1.10c | book-through 30% -1.08c
+
+view as received, 100 ms orders
+  no guard                         back of queue: 10,012,420 contracts/day | 5 s -0.80c t -34.0 $  -80,543/day | 30 s -0.82c t -16.2 | settle -0.81c t  -5.5 | queue 11% +0.60c | trade-through 47% -0.87c | book-through 42% -1.10c
+  no guard                         always first : 12,577,578 contracts/day | 5 s -0.43c t -21.6 $  -53,840/day | 30 s -0.46c t -11.0 | settle -0.39c t  -3.4 | queue 39% +0.53c | trade-through 30% -0.98c | book-through 30% -1.11c
+  guard: binance as received       back of queue:  8,249,618 contracts/day | 5 s -0.72c t -31.0 $  -59,130/day | 30 s -0.75c t -12.7 | settle -0.70c t  -4.6 | queue 12% +0.63c | trade-through 48% -0.77c | book-through 40% -1.04c
+  guard: binance as received       always first : 10,473,042 contracts/day | 5 s -0.34c t -17.0 $  -35,463/day | 30 s -0.38c t  -7.3 | settle -0.25c t  -2.1 | queue 40% +0.57c | trade-through 31% -0.88c | book-through 29% -1.04c
+  guard: binance +75 ms            back of queue:  8,250,625 contracts/day | 5 s -0.72c t -31.1 $  -59,005/day | 30 s -0.75c t -12.6 | settle -0.68c t  -4.4 | queue 12% +0.63c | trade-through 48% -0.77c | book-through 40% -1.04c
+  guard: binance +75 ms            always first : 10,476,884 contracts/day | 5 s -0.34c t -17.0 $  -35,396/day | 30 s -0.38c t  -7.3 | settle -0.24c t  -2.0 | queue 40% +0.57c | trade-through 31% -0.87c | book-through 29% -1.04c
+  guard: binance +60 ms            back of queue:  8,234,979 contracts/day | 5 s -0.71c t -30.7 $  -58,486/day | 30 s -0.74c t -12.4 | settle -0.69c t  -4.5 | queue 12% +0.63c | trade-through 48% -0.77c | book-through 40% -1.03c
+  guard: binance +60 ms            always first : 10,466,961 contracts/day | 5 s -0.33c t -16.8 $  -34,888/day | 30 s -0.37c t  -7.1 | settle -0.24c t  -2.0 | queue 41% +0.56c | trade-through 31% -0.87c | book-through 29% -1.03c
+  guard: binance +0 ms             back of queue:  8,037,040 contracts/day | 5 s -0.67c t -28.5 $  -54,159/day | 30 s -0.72c t -11.5 | settle -0.64c t  -4.0 | queue 12% +0.62c | trade-through 49% -0.75c | book-through 39% -0.98c
+  guard: binance +0 ms             always first : 10,310,579 contracts/day | 5 s -0.30c t -14.9 $  -30,842/day | 30 s -0.35c t  -6.5 | settle -0.20c t  -1.6 | queue 41% +0.56c | trade-through 31% -0.85c | book-through 28% -0.98c
+  guard: coinbase as received      back of queue:  8,030,456 contracts/day | 5 s -0.72c t -27.8 $  -57,869/day | 30 s -0.75c t -12.0 | settle -0.64c t  -3.9 | queue 11% +0.65c | trade-through 48% -0.77c | book-through 41% -1.04c
+  guard: coinbase as received      always first : 10,257,723 contracts/day | 5 s -0.34c t -15.0 $  -34,384/day | 30 s -0.36c t  -6.6 | settle -0.18c t  -1.4 | queue 40% +0.59c | trade-through 30% -0.89c | book-through 29% -1.04c
+  guard: coinbase +2 ms            back of queue:  7,995,419 contracts/day | 5 s -0.70c t -28.4 $  -55,685/day | 30 s -0.72c t -11.7 | settle -0.59c t  -3.6 | queue 11% +0.65c | trade-through 48% -0.74c | book-through 41% -1.02c
+  guard: coinbase +2 ms            always first : 10,231,202 contracts/day | 5 s -0.31c t -14.8 $  -32,085/day | 30 s -0.34c t  -6.2 | settle -0.14c t  -1.1 | queue 41% +0.59c | trade-through 30% -0.85c | book-through 29% -1.02c
+
+view as received, 20 ms orders
+  no guard                         back of queue: 12,546,301 contracts/day | 5 s -0.85c t -33.8 $ -107,166/day | 30 s -0.88c t -16.6 | settle -0.91c t  -6.5 | queue 11% +0.57c | trade-through 46% -0.90c | book-through 43% -1.17c
+  no guard                         always first : 15,676,560 contracts/day | 5 s -0.49c t -24.0 $  -77,287/day | 30 s -0.52c t -12.0 | settle -0.48c t  -4.4 | queue 37% +0.51c | trade-through 31% -1.00c | book-through 32% -1.18c
+  guard: binance as received       back of queue:  9,842,451 contracts/day | 5 s -0.70c t -28.3 $  -68,778/day | 30 s -0.76c t -11.6 | settle -0.74c t  -4.7 | queue 12% +0.60c | trade-through 48% -0.75c | book-through 40% -1.03c
+  guard: binance as received       always first : 12,553,869 contracts/day | 5 s -0.34c t -16.1 $  -42,655/day | 30 s -0.40c t  -7.0 | settle -0.28c t  -2.3 | queue 40% +0.56c | trade-through 31% -0.84c | book-through 29% -1.03c
+  guard: binance +75 ms            back of queue:  9,776,394 contracts/day | 5 s -0.69c t -27.7 $  -67,031/day | 30 s -0.74c t -11.3 | settle -0.71c t  -4.5 | queue 12% +0.61c | trade-through 48% -0.74c | book-through 40% -1.01c
+  guard: binance +75 ms            always first : 12,499,127 contracts/day | 5 s -0.33c t -15.6 $  -41,095/day | 30 s -0.38c t  -6.8 | settle -0.26c t  -2.1 | queue 40% +0.56c | trade-through 31% -0.83c | book-through 29% -1.01c
+  guard: binance +60 ms            back of queue:  9,676,434 contracts/day | 5 s -0.67c t -26.7 $  -64,497/day | 30 s -0.72c t -10.8 | settle -0.68c t  -4.2 | queue 12% +0.61c | trade-through 49% -0.72c | book-through 39% -1.00c
+  guard: binance +60 ms            always first : 12,415,335 contracts/day | 5 s -0.31c t -14.8 $  -38,796/day | 30 s -0.37c t  -6.4 | settle -0.23c t  -1.9 | queue 40% +0.55c | trade-through 31% -0.81c | book-through 29% -0.99c
+  guard: binance +0 ms             back of queue:  9,171,291 contracts/day | 5 s -0.48c t -19.1 $  -44,343/day | 30 s -0.55c t  -7.6 | settle -0.47c t  -2.8 | queue 13% +0.63c | trade-through 47% -0.44c | book-through 40% -0.89c
+  guard: binance +0 ms             always first : 11,950,365 contracts/day | 5 s -0.17c t  -7.7 $  -19,913/day | 30 s -0.23c t  -3.8 | settle -0.07c t  -0.5 | queue 42% +0.59c | trade-through 30% -0.53c | book-through 29% -0.89c
+  guard: coinbase as received      back of queue:  9,658,604 contracts/day | 5 s -0.70c t -25.2 $  -67,664/day | 30 s -0.75c t -11.1 | settle -0.67c t  -4.0 | queue 12% +0.62c | trade-through 48% -0.76c | book-through 41% -1.01c
+  guard: coinbase as received      always first : 12,364,692 contracts/day | 5 s -0.34c t -14.2 $  -41,549/day | 30 s -0.37c t  -6.3 | settle -0.21c t  -1.7 | queue 39% +0.58c | trade-through 31% -0.86c | book-through 30% -1.01c
+  guard: coinbase +2 ms            back of queue:  9,510,122 contracts/day | 5 s -0.64c t -24.4 $  -61,157/day | 30 s -0.70c t -10.2 | settle -0.59c t  -3.5 | queue 12% +0.62c | trade-through 48% -0.69c | book-through 40% -0.95c
+  guard: coinbase +2 ms            always first : 12,233,367 contracts/day | 5 s -0.29c t -12.8 $  -35,053/day | 30 s -0.33c t  -5.6 | settle -0.15c t  -1.2 | queue 40% +0.58c | trade-through 31% -0.78c | book-through 29% -0.95c
+
+view 2 ms old, 2 ms orders
+  no guard                         back of queue: 13,820,111 contracts/day | 5 s -0.87c t -33.0 $ -120,665/day | 30 s -0.91c t -16.7 | settle -0.99c t  -6.9 | queue 11% +0.57c | trade-through 46% -0.92c | book-through 43% -1.20c
+  no guard                         always first : 17,343,508 contracts/day | 5 s -0.51c t -24.3 $  -88,442/day | 30 s -0.54c t -12.4 | settle -0.54c t  -4.7 | queue 38% +0.49c | trade-through 31% -1.02c | book-through 32% -1.22c
+  guard: binance as received       back of queue: 10,567,700 contracts/day | 5 s -0.69c t -26.1 $  -72,903/day | 30 s -0.75c t -11.1 | settle -0.74c t  -4.4 | queue 13% +0.60c | trade-through 49% -0.75c | book-through 39% -1.03c
+  guard: binance as received       always first : 13,600,639 contracts/day | 5 s -0.33c t -15.2 $  -44,818/day | 30 s -0.39c t  -6.6 | settle -0.26c t  -2.0 | queue 41% +0.54c | trade-through 31% -0.84c | book-through 28% -1.03c
+  guard: binance +75 ms            back of queue: 10,466,708 contracts/day | 5 s -0.67c t -25.2 $  -70,140/day | 30 s -0.73c t -10.6 | settle -0.71c t  -4.1 | queue 13% +0.60c | trade-through 49% -0.73c | book-through 39% -1.01c
+  guard: binance +75 ms            always first : 13,512,333 contracts/day | 5 s -0.31c t -14.3 $  -42,347/day | 30 s -0.37c t  -6.3 | settle -0.24c t  -1.8 | queue 41% +0.54c | trade-through 31% -0.81c | book-through 28% -1.02c
+  guard: binance +60 ms            back of queue: 10,238,993 contracts/day | 5 s -0.62c t -22.8 $  -63,061/day | 30 s -0.68c t  -9.5 | settle -0.61c t  -3.5 | queue 13% +0.60c | trade-through 48% -0.65c | book-through 39% -0.98c
+  guard: binance +60 ms            always first : 13,307,377 contracts/day | 5 s -0.27c t -12.2 $  -36,031/day | 30 s -0.33c t  -5.4 | settle -0.16c t  -1.2 | queue 42% +0.55c | trade-through 30% -0.73c | book-through 28% -0.98c
+  guard: binance +0 ms             back of queue:  9,877,668 contracts/day | 5 s -0.46c t -17.5 $  -45,756/day | 30 s -0.53c t  -7.1 | settle -0.46c t  -2.5 | queue 13% +0.63c | trade-through 47% -0.43c | book-through 39% -0.88c
+  guard: binance +0 ms             always first : 12,960,744 contracts/day | 5 s -0.15c t  -6.7 $  -18,982/day | 30 s -0.21c t  -3.3 | settle -0.04c t  -0.3 | queue 42% +0.59c | trade-through 30% -0.50c | book-through 28% -0.88c
+  guard: coinbase as received      back of queue: 10,400,398 contracts/day | 5 s -0.69c t -23.8 $  -71,976/day | 30 s -0.75c t -10.5 | settle -0.67c t  -3.8 | queue 12% +0.62c | trade-through 48% -0.75c | book-through 40% -1.02c
+  guard: coinbase as received      always first : 13,421,732 contracts/day | 5 s -0.33c t -13.6 $  -43,918/day | 30 s -0.37c t  -6.1 | settle -0.20c t  -1.5 | queue 40% +0.57c | trade-through 31% -0.85c | book-through 29% -1.03c
+  guard: coinbase +2 ms            back of queue: 10,166,532 contracts/day | 5 s -0.60c t -22.2 $  -61,430/day | 30 s -0.67c t  -9.4 | settle -0.57c t  -3.2 | queue 13% +0.62c | trade-through 48% -0.64c | book-through 40% -0.95c
+  guard: coinbase +2 ms            always first : 13,213,159 contracts/day | 5 s -0.26c t -11.2 $  -33,803/day | 30 s -0.31c t  -5.1 | settle -0.12c t  -0.9 | queue 41% +0.57c | trade-through 30% -0.72c | book-through 29% -0.96c

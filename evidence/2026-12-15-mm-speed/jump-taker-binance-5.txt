@@ -1,0 +1,56 @@
+DESIGN2, 61 hours with PM US books. Trigger: binance price jumps >= 5 bp in 50 ms after 500 ms of quiet; "arrive after" counts from the binance trade at which the move reaches the threshold, on its own clock; cap 100 contracts per event; window priced 20-80c.
+
+15m windows: 81 events (32/day)
+ arrive after  bound  events  contracts   5 s full fee      t    $/day  5 s rebated      t    $/day  settle full      t
+         0 ms  upper      81      6,907         +6.68c   +5.3     +181       +7.71c   +5.6     +210       +6.84c   +1.2
+         0 ms  lower      19      1,610         +7.49c   +2.8      +47       +8.55c   +3.0      +54      +13.67c   +1.1
+        30 ms  upper      81      6,909         +6.63c   +5.0     +180       +7.67c   +5.3     +208       +6.75c   +1.1
+        30 ms  lower       9        808         +6.93c   +1.7      +22       +8.01c   +1.9      +25      +11.68c   +0.6
+        65 ms  upper      81      6,813         +5.44c   +4.7     +146       +6.47c   +5.1     +173       +5.23c   +0.9
+        65 ms  lower      14      1,069         +4.26c   +1.4      +18       +5.30c   +1.7      +22       -1.26c   -0.1
+        80 ms  upper      81      6,365         +5.08c   +4.3     +127       +6.10c   +4.7     +153       +4.77c   +0.7
+        80 ms  lower      19      1,292         +3.06c   +1.2      +16       +4.10c   +1.6      +21       -3.90c   -0.3
+        95 ms  upper      81      6,241         +3.81c   +3.5      +94       +4.82c   +4.1     +118       +4.14c   +0.6
+        95 ms  lower      27      1,811         +0.46c   +0.2       +3       +1.49c   +0.7      +11       -4.65c   -0.4
+       110 ms  upper      81      6,125         +2.66c   +2.7      +64       +3.66c   +3.5      +88       +3.78c   +0.6
+       110 ms  lower      33      2,120         -0.96c   -0.7       -8       +0.08c   +0.1       +1       +1.91c   +0.2
+       135 ms  upper      81      5,796         +0.80c   +1.0      +18       +1.79c   +2.2      +41       +4.18c   +0.6
+       135 ms  lower      45      3,024         -0.74c   -0.7       -9       +0.29c   +0.3       +3       +2.82c   +0.3
+       185 ms  upper      81      6,082         -1.09c   -1.5      -26       -0.10c   -0.1       -2       +3.34c   +0.5
+       185 ms  lower      51      3,844         -2.09c   -2.1      -32       -1.08c   -1.2      -16       +1.35c   +0.2
+       250 ms  upper      81      6,186         -1.19c   -1.7      -29       -0.21c   -0.3       -5       +2.37c   +0.4
+       250 ms  lower      56      4,552         -2.06c   -2.5      -37       -1.08c   -1.4      -19       +0.03c   +0.0
+       400 ms  upper      81      6,895         -0.46c   -0.8      -13       +0.50c   +0.9      +14       -0.37c   -0.1
+       400 ms  lower      68      5,821         -1.26c   -2.0      -29       -0.32c   -0.5       -7       +2.16c   +0.3
+
+5m windows: 45 events (18/day)
+ arrive after  bound  events  contracts   5 s full fee      t    $/day  5 s rebated      t    $/day  settle full      t
+         0 ms  upper      45      3,473        +14.31c   +3.4     +196      +15.35c   +3.5     +210      +12.18c   +1.8
+         0 ms  lower      16      1,074        +15.17c   +2.2      +64      +16.21c   +2.3      +68       +3.92c   +0.3
+        30 ms  upper      45      3,399        +14.44c   +3.4     +193      +15.47c   +3.4     +207      +13.07c   +1.9
+        30 ms  lower       8        374        +18.44c   +1.1      +27      +19.49c   +1.2      +29      +45.46c   +1.8
+        65 ms  upper      45      3,272        +13.16c   +3.1     +169      +14.18c   +3.2     +183      +12.13c   +1.8
+        65 ms  lower       2        189         -4.22c   -0.5       -3       -3.24c   -0.4       -2      +31.42c   +1.3
+        80 ms  upper      45      3,095        +12.42c   +3.3     +151      +13.43c   +3.4     +164      +13.69c   +1.8
+        80 ms  lower       2        189         +3.37c   +1.1       +3       +4.04c   +1.2       +3      +15.46c   +1.4
+        95 ms  upper      45      3,032        +11.70c   +3.2     +140      +12.70c   +3.3     +151      +12.02c   +1.6
+        95 ms  lower       6        396         +5.34c   +1.3       +8       +6.14c   +1.4      +10      +27.29c   +1.4
+       110 ms  upper      45      3,199         +7.00c   +2.3      +88       +7.96c   +2.5     +100       +8.70c   +1.1
+       110 ms  lower       9        600         -2.50c   -0.4       -6       -1.56c   -0.3       -4      +16.76c   +1.0
+       135 ms  upper      45      3,319         +5.74c   +2.0      +75       +6.68c   +2.2      +87       +5.40c   +0.7
+       135 ms  lower      13      1,000         -1.01c   -0.3       -4       -0.13c   -0.0       -0       +8.20c   +0.6
+       185 ms  upper      45      3,843         +1.84c   +0.9      +28       +2.76c   +1.3      +42       +1.34c   +0.2
+       185 ms  lower      18      1,529         -3.44c   -1.2      -21       -2.53c   -0.9      -15       -3.68c   -0.3
+       250 ms  upper      45      3,947         +0.77c   +0.4      +12       +1.65c   +0.9      +26       +3.19c   +0.6
+       250 ms  lower      24      2,134         -1.24c   -0.6      -10       -0.45c   -0.2       -4       -1.29c   -0.2
+       400 ms  upper      45      4,195         -0.24c   -0.1       -4       +0.63c   +0.4      +10       +1.53c   +0.3
+       400 ms  lower      37      2,955         -2.06c   -1.2      -24       -1.22c   -0.7      -14       +6.47c   +1.3
+
+By UTC day, 15m and 5m together, 5 s result at full fee ($):
+ arrive after  bound    11-28    11-30    12-01    12-02
+        65 ms  upper      +75     +379     +132     +214
+        65 ms  lower       +1      +30       -4      +11
+        95 ms  upper      +51     +271     +103     +167
+        95 ms  lower       -0      +56       -4      -23
+       135 ms  upper      +35     +123      +13      +66
+       135 ms  lower      +10      -11      -14      -18

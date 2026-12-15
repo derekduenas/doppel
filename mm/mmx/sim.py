@@ -14,6 +14,12 @@ Assumptions (all pessimistic unless stated):
 * If the book feed is silent for `stale_ms`, we cancel everything (a standard kill on stale data).
 * Settlement pays 100 cents per YES contract if Up. Maker fee per contract is a parameter.
 All times are receive times (tw, ns) of the recorded feed; nothing reads ahead of the event time.
+
+Venue-time mode (`SimParams.venue_time`): a book snapshot takes effect for matching at the
+venue's own time for it (receive time minus its measured lag, capped), and the strategy sees it
+later, either when we actually received it or `view_ms` after venue time (a hypothetical faster
+feed). Without this mode a book change is matched when we receive it, about 50 ms after it
+happened, which gives every cancel 50 ms it did not have.
 """
 
 from __future__ import annotations
@@ -38,6 +44,11 @@ class SimParams:
     max_inv: int = 200  # absolute contracts; orders that could exceed it are clipped
     queue_frac: float = 1.0  # share of the size shown at our price that is ahead of us when
     # we join: 1.0 = back of the queue (default), 0.0 = always first (upper bound, research only)
+    venue_time: bool = False  # match book changes at venue time, not at our receive time
+    view_ms: float | None = None  # venue_time only: None = seen when received; else seen this
+    # long after venue time (hypothetical feed; research only)
+    venue_lag_cap_ms: float = 100.0  # venue_time only: a snapshot is never matched earlier than
+    # this before its receipt (a stale transactTime on an unchanged book is not a late message)
     cross_needs_print: bool = (
         False  # stress only: a cross fills us only if a hitting print at or
     )
@@ -143,7 +154,20 @@ def run_window(
     res = WindowResult(w.slug, settle_c=settle_c)
     b, tr = w.book, w.trades
     lat = int(p.latency_ms * 1e6)
-    # merged event stream: (t, kind, index); kind 0 = book, 1 = trade, 2 = decision tick
+    # merged event stream: (t, kind, index); kind 0 = book takes effect, 1 = trade,
+    # 2 = book seen by the strategy (venue-time mode only), 3 = decision tick
+    tt_lag = b.tt_lag_ms
+    split = p.venue_time and tt_lag is not None and len(b.tw) > 0
+    if split and tt_lag is not None:
+        lag_ms = np.clip(-np.nan_to_num(tt_lag, nan=0.0), 0.0, p.venue_lag_cap_ms)
+        b_match = np.maximum.accumulate(b.tw - (lag_ms * 1e6).astype(np.int64))
+        b_view = (
+            b.tw
+            if p.view_ms is None
+            else np.maximum.accumulate(b_match + int(p.view_ms * 1e6))
+        )
+    else:
+        b_match = b_view = b.tw
     bi = np.nonzero((b.tw >= t_from - 5 * NS) & (b.tw < t_to + 5 * NS))[0]
     # prints are placed at their execution time min(tradeTime, receive): PM US delivers some prints
     # seconds late (p99 > 100 s), and a late print must not fill a quote placed after the trade
@@ -155,15 +179,22 @@ def run_window(
     ):  # e.g. lead-feed updates, so a strategy can react between grid ticks
         xt = extra_ticks[(extra_ticks >= t_from) & (extra_ticks < t_to)]
         grid = np.concatenate([grid, xt.astype(np.int64)])
-    ev_t = np.concatenate([b.tw[bi], tex[ti], grid])
+    vi = bi if split else bi[:0]
+    ev_t = np.concatenate([b_match[bi], tex[ti], b_view[vi], grid])
     ev_k = np.concatenate(
-        [np.zeros(len(bi), int), np.ones(len(ti), int), np.full(len(grid), 2)]
+        [
+            np.zeros(len(bi), int),
+            np.ones(len(ti), int),
+            np.full(len(vi), 2),
+            np.full(len(grid), 3),
+        ]
     )
-    ev_i = np.concatenate([bi, ti, np.zeros(len(grid), int)])
+    ev_i = np.concatenate([bi, ti, vi, np.zeros(len(grid), int)])
     order = np.lexsort((ev_k, ev_t))
     orders: list[Order] = []
     next_id = 0
-    cur = -1  # index of latest book snapshot
+    cur = -1  # index of the latest book snapshot in effect at the venue
+    vcur = -1  # index of the latest book snapshot the strategy has seen
     last_book_t = -(10**18)
     inv = 0.0
 
@@ -224,7 +255,9 @@ def run_window(
         activate(t)
         if kind == 0:
             cur = int(ev_i[k])
-            last_book_t = t
+            if not split:
+                vcur = cur
+                last_book_t = t
             bb, ba = int(b.bid_px[cur, 0]), int(b.ask_px[cur, 0])
             for o in orders:
                 if o.dead or not o.live:
@@ -273,10 +306,14 @@ def run_window(
                         if take > 0:
                             fill(o, take, t, "print_at")
             continue
+        if kind == 2:
+            vcur = int(ev_i[k])
+            last_book_t = t
+            continue
         # decision tick
         if t >= t_to:
             continue
-        stale = (t - last_book_t) > p.stale_ms * 1e6 or cur < 0
+        stale = (t - last_book_t) > p.stale_ms * 1e6 or vcur < 0
         wbs, was = working_all(BUY), working_all(SELL)
         if stale:
             for o in wbs + was:
@@ -284,10 +321,10 @@ def run_window(
             continue
         mv = MarketView(
             t=t,
-            best_bid=int(b.bid_px[cur, 0]),
-            best_ask=int(b.ask_px[cur, 0]),
-            bid_qty=float(b.bid_qty[cur, 0]),
-            ask_qty=float(b.ask_qty[cur, 0]),
+            best_bid=int(b.bid_px[vcur, 0]),
+            best_ask=int(b.ask_px[vcur, 0]),
+            bid_qty=float(b.bid_qty[vcur, 0]),
+            ask_qty=float(b.ask_qty[vcur, 0]),
             inv=inv,
             live_bid=wbs[0].px if wbs else None,
             live_ask=was[0].px if was else None,

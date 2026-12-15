@@ -405,3 +405,57 @@ def test_queue_position_split_of_a_print():
     assert list(s[0]) == [5.0, 15.0, 0.0, 0.0, 0.0, 0.0]  # contracts 5-25 of 100 shown
     assert list(s[1]) == [0.0, 0.0, 0.0, 0.0, 10.0, 20.0]  # 10 inside the level, 20 beyond it
     assert list(s[2]) == [0.0, 0.0, 0.0, 0.0, 0.0, 7.0]  # price not in the book before the burst
+
+
+def test_venue_time_matches_a_cross_when_it_happened_not_when_we_saw_it() -> None:
+    class Until:
+        """Bid 44 until `stop_s`, then nothing; records the best ask it is shown."""
+
+        def __init__(self, stop_s: float) -> None:
+            self.stop = int(stop_s * NS)
+            self.asks: dict[int, int] = {}
+
+        def decide(self, mv: MarketView):
+            self.asks[mv.t] = mv.best_ask
+            return ((44, 10.0) if mv.t < self.stop else None), None
+
+    # the ask drops through our 44 bid at the venue at +4.91 s; we receive that at +5.00 s
+    book = mk_book([(S0 - 1, 40, 30.0, 45, 10.0), (S0 + 5, 30, 30.0, 40, 10.0)])
+    book.tt_lag_ms = np.array([-50.0, -90.0])
+    w = win(book, mk_trades([]))
+
+    def go(**kw) -> tuple[float, Until]:
+        st = Until(S0 + 4.9)  # cancel decided at +4.90 s, effective +4.92 s at 20 ms latency
+        sp = SimParams(latency_ms=20.0, stale_ms=10_000, **kw)
+        r = run_window(w, st, sp, 100, S0 * NS, (S0 + 20) * NS, 100.0)
+        return sum(f.qty for f in r.fills), st
+
+    assert go()[0] == 0.0  # receive-time matching lets the cancel win a race it had lost
+    assert go(venue_time=True)[0] == 10.0
+    assert go(venue_time=True, venue_lag_cap_ms=50.0)[0] == 0.0  # matched at +4.95 s, after the cancel
+
+    # what the strategy is shown: as received (+5.00 s) or 2 ms after venue time (+4.912 s)
+    book2 = mk_book([(S0 - 1, 40, 30.0, 45, 10.0), (S0 + 5.05, 30, 30.0, 40, 10.0)])
+    book2.tt_lag_ms = np.array([-50.0, -90.0])
+    w2 = win(book2, mk_trades([]))
+    tick = int((S0 + 5.0) * NS)
+    for view, want in ((None, 45), (2.0, 40)):
+        st = Until(S0 - 1)
+        sp = SimParams(latency_ms=20.0, stale_ms=10_000, venue_time=True, view_ms=view)
+        run_window(w2, st, sp, 100, S0 * NS, (S0 + 20) * NS, 100.0)
+        assert st.asks[tick] == want
+
+
+def test_feedlag_percentiles_and_sealed_guard():
+    import pytest
+    from mmx import feedlag
+
+    x = np.r_[np.full(900, 80.0), np.full(100, 200.0), np.nan]
+    floor, p50, p75, p90, p99 = feedlag.pcts(x)
+    assert floor == 80.0 and p50 == 80.0 and p75 == 80.0 and p99 == 200.0
+    assert 80.0 <= p90 <= 200.0
+    assert feedlag.pcts(np.ones(5)) is None  # too few messages to describe
+    with pytest.raises(SystemExit):
+        feedlag.main(["/nonexistent", "2026-12-05T00", "2026-12-06T12"])
+    with pytest.raises(SystemExit):
+        feedlag.main(["/nonexistent", "2026-11-26T22", "2026-11-27T02"])

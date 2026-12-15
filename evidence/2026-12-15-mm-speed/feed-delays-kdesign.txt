@@ -1,0 +1,7 @@
+Arrival delay at the recorder, ms, 2026-11-26T20 to 2026-11-27T01 UTC
+feed                              messages    floor   median      p75      p90      p99
+Coinbase trades                    153,090      6.9     16.0     45.7    292.9   4792.0
+Kalshi book                      6,448,953     14.5     21.7     24.6     30.3     70.8
+PM US book snapshot                321,941     18.6     55.2     89.8    185.5   2859.6
+PM US time between snapshots       321,861      0.3    100.9    105.5    146.0    504.6
+PM US trade print                  417,640     26.7     59.1    154.8    659.7   3804.6
