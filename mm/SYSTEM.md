@@ -118,3 +118,32 @@ Anything that fails a stage is recorded and not retried with small changes.
 4. Scanner across all markets.
 5. Forecast ledger for slow markets.
 6. First strategy through the ladder.
+
+## Shared rules for the two builds
+
+Two builds work on this system. They stay separate codebases and share these rules.
+
+| | Neon | Ohio |
+|---|---|---|
+| Repo | `atlas-os`, branch `feat/neon-system-v1` | `atlas-omega`, `main` |
+| Host | Apex (New York) | AWS Ohio |
+| Planes | Data archive, operations, scanner, forecast ledger, research | Execution, risk, live recording of PM US and Kalshi, forward tests |
+
+1. **One owner per host.** A build changes only its own host. Neon's watchdog runs on both;
+   any other change on the other host is requested, not made.
+2. **Sealed periods.** Nobody reads or summarises archive data from 2026-11-27 01:00 to
+   2026-11-28 03:00 UTC or from 2026-12-03 00:00 to 2026-12-08 12:00 UTC. Offline checks use
+   2026-11-28 03:00 to 2026-12-03 00:00 UTC, or data recorded from 2026-12-15 onward.
+3. **Keys.** No trading key is read outside a signer. Recording uses read-only access. The
+   file `pmus-riskd-retail-trading-key.cred` is never read.
+4. **No orders** from either build until a strategy has passed the promotion ladder and the
+   owner approves in writing for that strategy.
+5. **Rules before results.** A pass rule and sample are committed before any score is read,
+   and sent to the research agent for review. A code change restarts the count.
+6. **One data path.** Ohio records and ships to Apex `ohio-archive/`. Apex archives and
+   prunes. Research gets data as dated exports from Apex.
+7. **One handoff into execution.** Research produces a rule as code plus a replay that the
+   execution engine must match exactly, as was done for `jumpdef.py`. Strategy code never
+   sends orders; it asks Ohio's risk gate.
+8. **Reports** give measured numbers only, each with host, time and sample size, and say
+   plainly what was not done.
