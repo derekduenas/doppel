@@ -42,6 +42,9 @@ class Book:
     ask_px: np.ndarray
     ask_qty: np.ndarray
     open_: np.ndarray  # bool
+    tt_lag_ms: np.ndarray | None = (
+        None  # venue transactTime minus receive time, ms (negative)
+    )
 
 
 @dataclass
@@ -119,6 +122,7 @@ class Cache:
             ask_px=b[:, 2 * K : 3 * K].astype(np.int64),
             ask_qty=b[:, 3 * K : 4 * K],
             open_=b[:, 4 * K] > 0.5,
+            tt_lag_ms=b[:, 4 * K + 1],
         )
         t = np.concatenate(tr) if tr else np.zeros((0, 3))
         trades = Trades(

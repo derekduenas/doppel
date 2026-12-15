@@ -1,0 +1,61 @@
+binance_perp signal, W 200 ms, cap 100; covered 2.42 days
+optim. thr 2c lat  10ms 15m signals  12535 fills  11724 ( 94%) contracts   798323 mk5 +0.49 gross +0.58 net_reb +0.14 CI90 [-0.59,+0.89] $/day reb    +452 base   -2965
+optim. thr 2c lat  10ms 5m  signals  17820 fills  16531 ( 93%) contracts  1207179 mk5 +0.89 gross +1.35 net_reb +0.94 CI90 [+0.40,+1.46] $/day reb   +4689 base     -92
+optim. thr 2c lat  50ms 15m signals  12535 fills   8617 ( 69%) contracts   601060 mk5 -0.12 gross +0.58 net_reb +0.14 CI90 [-0.88,+1.03] $/day reb    +340 base   -2232
+optim. thr 2c lat  50ms 5m  signals  17820 fills  12013 ( 67%) contracts   910162 mk5 +0.12 gross +0.65 net_reb +0.24 CI90 [-0.44,+0.92] $/day reb    +893 base   -2709
+optim. thr 2c lat 150ms 15m signals  12535 fills   5826 ( 46%) contracts   466665 mk5 -0.89 gross +0.09 net_reb -0.36 CI90 [-1.54,+0.71] $/day reb    -691 base   -2693
+optim. thr 2c lat 150ms 5m  signals  17820 fills   8201 ( 46%) contracts   732634 mk5 -0.98 gross -0.16 net_reb -0.57 CI90 [-1.39,+0.24] $/day reb   -1739 base   -4649
+optim. thr 4c lat  10ms 15m signals   3157 fills   2958 ( 94%) contracts   198643 mk5 +0.99 gross +1.73 net_reb +1.28 CI90 [-0.34,+2.99] $/day reb   +1054 base    +203
+optim. thr 4c lat  10ms 5m  signals   7645 fills   7076 ( 93%) contracts   512305 mk5 +1.46 gross +2.37 net_reb +1.95 CI90 [+1.07,+2.89] $/day reb   +4131 base   +2057
+optim. thr 4c lat  50ms 15m signals   3157 fills   2131 ( 68%) contracts   147544 mk5 +0.07 gross +1.06 net_reb +0.62 CI90 [-1.15,+2.51] $/day reb    +379 base    -252
+optim. thr 4c lat  50ms 5m  signals   7645 fills   5085 ( 67%) contracts   386156 mk5 +0.41 gross +1.36 net_reb +0.94 CI90 [-0.16,+2.08] $/day reb   +1499 base     -60
+optim. thr 4c lat 150ms 15m signals   3157 fills   1361 ( 43%) contracts   113703 mk5 -1.16 gross -0.68 net_reb -1.12 CI90 [-3.38,+1.18] $/day reb    -529 base   -1015
+optim. thr 4c lat 150ms 5m  signals   7645 fills   3332 ( 44%) contracts   296861 mk5 -1.16 gross +0.02 net_reb -0.40 CI90 [-1.81,+1.01] $/day reb    -490 base   -1692
+optim. thr 6c lat  10ms 15m signals   1079 fills   1008 ( 93%) contracts    66862 mk5 +1.16 gross +2.86 net_reb +2.41 CI90 [-0.41,+4.99] $/day reb    +668 base    +382
+optim. thr 6c lat  10ms 5m  signals   3457 fills   3183 ( 92%) contracts   229640 mk5 +2.07 gross +2.18 net_reb +1.77 CI90 [+0.48,+3.09] $/day reb   +1678 base    +749
+optim. thr 6c lat  50ms 15m signals   1079 fills    719 ( 67%) contracts    49910 mk5 -0.25 gross +2.05 net_reb +1.61 CI90 [-1.69,+4.74] $/day reb    +332 base    +119
+optim. thr 6c lat  50ms 5m  signals   3457 fills   2221 ( 64%) contracts   168253 mk5 +0.62 gross +0.59 net_reb +0.17 CI90 [-1.45,+1.82] $/day reb    +120 base    -561
+optim. thr 6c lat 150ms 15m signals   1079 fills    429 ( 40%) contracts    36654 mk5 -2.38 gross +1.99 net_reb +1.54 CI90 [-2.08,+4.83] $/day reb    +234 base     +77
+optim. thr 6c lat 150ms 5m  signals   3457 fills   1392 ( 40%) contracts   123926 mk5 -1.74 gross -1.27 net_reb -1.69 CI90 [-3.59,+0.27] $/day reb    -868 base   -1372
+optim. thr 8c lat  10ms 15m signals    524 fills    485 ( 93%) contracts    32994 mk5 +1.25 gross +4.52 net_reb +4.08 CI90 [+0.41,+7.92] $/day reb    +557 base    +419
+optim. thr 8c lat  10ms 5m  signals   1780 fills   1632 ( 92%) contracts   119889 mk5 +2.87 gross +2.39 net_reb +1.97 CI90 [+0.08,+4.01] $/day reb    +978 base    +500
+optim. thr 8c lat  50ms 15m signals    524 fills    352 ( 67%) contracts    24791 mk5 -0.76 gross +3.66 net_reb +3.22 CI90 [-0.96,+7.47] $/day reb    +331 base    +227
+optim. thr 8c lat  50ms 5m  signals   1780 fills   1145 ( 64%) contracts    88394 mk5 +1.07 gross +0.73 net_reb +0.32 CI90 [-1.72,+2.47] $/day reb    +115 base    -238
+optim. thr 8c lat 150ms 15m signals    524 fills    205 ( 39%) contracts    17924 mk5 -3.47 gross +0.07 net_reb -0.37 CI90 [-5.49,+4.70] $/day reb     -27 base    -103
+optim. thr 8c lat 150ms 5m  signals   1780 fills    716 ( 40%) contracts    63780 mk5 -1.67 gross -1.16 net_reb -1.57 CI90 [-4.02,+1.23] $/day reb    -415 base    -670
+strict thr 2c lat  10ms 15m signals  12535 fills   5814 ( 46%) contracts   459157 mk5 -0.90 gross +0.21 net_reb -0.24 CI90 [-1.44,+0.85] $/day reb    -448 base   -2418
+strict thr 2c lat  10ms 5m  signals  17820 fills   8014 ( 45%) contracts   711354 mk5 -0.90 gross -0.31 net_reb -0.72 CI90 [-1.53,+0.07] $/day reb   -2121 base   -4942
+strict thr 2c lat  50ms 15m signals  12535 fills   5629 ( 45%) contracts   455709 mk5 -0.98 gross +0.15 net_reb -0.29 CI90 [-1.54,+0.81] $/day reb    -553 base   -2509
+strict thr 2c lat  50ms 5m  signals  17820 fills   7934 ( 45%) contracts   717075 mk5 -1.08 gross -0.34 net_reb -0.75 CI90 [-1.65,+0.01] $/day reb   -2230 base   -5078
+strict thr 2c lat 150ms 15m signals  12535 fills   5365 ( 43%) contracts   451960 mk5 -1.15 gross +0.16 net_reb -0.28 CI90 [-1.42,+0.80] $/day reb    -532 base   -2472
+strict thr 2c lat 150ms 5m  signals  17820 fills   7810 ( 44%) contracts   722846 mk5 -1.37 gross -0.57 net_reb -0.98 CI90 [-1.75,-0.23] $/day reb   -2937 base   -5813
+strict thr 4c lat  10ms 15m signals   3157 fills   1313 ( 42%) contracts   108612 mk5 -1.24 gross -0.52 net_reb -0.96 CI90 [-3.11,+1.16] $/day reb    -433 base    -900
+strict thr 4c lat  10ms 5m  signals   7645 fills   3219 ( 42%) contracts   287762 mk5 -1.18 gross -0.21 net_reb -0.63 CI90 [-2.01,+0.73] $/day reb    -748 base   -1913
+strict thr 4c lat  50ms 15m signals   3157 fills   1299 ( 41%) contracts   109477 mk5 -1.35 gross -0.42 net_reb -0.86 CI90 [-3.16,+1.21] $/day reb    -390 base    -860
+strict thr 4c lat  50ms 5m  signals   7645 fills   3169 ( 41%) contracts   287431 mk5 -1.41 gross -0.47 net_reb -0.89 CI90 [-2.41,+0.54] $/day reb   -1057 base   -2221
+strict thr 4c lat 150ms 15m signals   3157 fills   1232 ( 39%) contracts   108292 mk5 -1.55 gross +0.19 net_reb -0.25 CI90 [-2.57,+2.08] $/day reb    -114 base    -580
+strict thr 4c lat 150ms 5m  signals   7645 fills   3118 ( 41%) contracts   291201 mk5 -1.63 gross -1.09 net_reb -1.51 CI90 [-2.85,-0.15] $/day reb   -1825 base   -3006
+strict thr 6c lat  10ms 15m signals   1079 fills    417 ( 39%) contracts    35723 mk5 -2.17 gross +1.98 net_reb +1.53 CI90 [-2.04,+5.40] $/day reb    +227 base     +73
+strict thr 6c lat  10ms 5m  signals   3457 fills   1322 ( 38%) contracts   118714 mk5 -1.57 gross -1.40 net_reb -1.83 CI90 [-3.86,+0.02] $/day reb    -897 base   -1381
+strict thr 6c lat  50ms 15m signals   1079 fills    415 ( 38%) contracts    36419 mk5 -2.46 gross +2.30 net_reb +1.86 CI90 [-2.16,+5.63] $/day reb    +280 base    +124
+strict thr 6c lat  50ms 5m  signals   3457 fills   1314 ( 38%) contracts   119302 mk5 -1.94 gross -1.58 net_reb -2.00 CI90 [-3.97,-0.02] $/day reb    -989 base   -1475
+strict thr 6c lat 150ms 15m signals   1079 fills    396 ( 37%) contracts    35095 mk5 -2.51 gross +3.02 net_reb +2.58 CI90 [-1.59,+6.69] $/day reb    +374 base    +225
+strict thr 6c lat 150ms 5m  signals   3457 fills   1275 ( 37%) contracts   119100 mk5 -2.34 gross -2.65 net_reb -3.07 CI90 [-5.23,-0.82] $/day reb   -1515 base   -2000
+strict thr 8c lat  10ms 15m signals    524 fills    201 ( 38%) contracts    17467 mk5 -3.26 gross +0.84 net_reb +0.41 CI90 [-4.96,+6.09] $/day reb     +29 base     -44
+strict thr 8c lat  10ms 5m  signals   1780 fills    684 ( 38%) contracts    61367 mk5 -1.29 gross -2.00 net_reb -2.42 CI90 [-5.04,+0.18] $/day reb    -614 base    -860
+strict thr 8c lat  50ms 15m signals    524 fills    195 ( 37%) contracts    17530 mk5 -3.73 gross +1.43 net_reb +0.99 CI90 [-4.53,+6.30] $/day reb     +72 base      -1
+strict thr 8c lat  50ms 5m  signals   1780 fills    671 ( 38%) contracts    61093 mk5 -1.78 gross -1.71 net_reb -2.12 CI90 [-4.85,+0.44] $/day reb    -537 base    -780
+strict thr 8c lat 150ms 15m signals    524 fills    185 ( 35%) contracts    16874 mk5 -3.62 gross +1.50 net_reb +1.06 CI90 [-4.04,+6.13] $/day reb     +74 base      +3
+strict thr 8c lat 150ms 5m  signals   1780 fills    649 ( 36%) contracts    59517 mk5 -2.33 gross -2.91 net_reb -3.32 CI90 [-6.21,-0.16] $/day reb    -818 base   -1056
+
+by day, thr 4c, 5m+15m pooled, net_reb c/ct (contracts):
+(False, 4.0, 10) d0 +1.92 (81796) | d1 +5.18 (35777) | d2 +2.11 (311895) | d3 -1.41 (67508) | d4 +1.62 (213972)
+(True, 4.0, 10) d0 -2.58 (43793) | d1 +3.00 (16865) | d2 -0.95 (181448) | d3 -1.27 (37370) | d4 -0.04 (116897)
+(True, 4.0, 50) d0 -2.86 (43383) | d1 +3.44 (16380) | d2 -1.10 (182522) | d3 -2.53 (37744) | d4 +0.13 (116879)
+
+by side and price band, strict thr 4c lat 10ms:
+  buy YES   contracts   198099 gross +1.75 mk5 -1.08
+  sell YES  contracts   198275 gross -2.34 mk5 -1.31
+  px<35     contracts   112322 gross -0.36 mk5 -1.41
+  35-65     contracts   180240 gross +0.51 mk5 -0.86
+  px>65     contracts   103812 gross -1.61 mk5 -1.55
