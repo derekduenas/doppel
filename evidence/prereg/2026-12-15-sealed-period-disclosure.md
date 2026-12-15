@@ -33,3 +33,18 @@ by me. No profit, fill or win rate for any rule on TEST2b exists.
 Both builds have been given the closed list: 2026-11-27 01:00 to 2026-11-28 03:00 UTC and
 2026-12-03 00:00 to 2026-12-08 12:00 UTC. Offline checks use 2026-11-28 03:00 to
 2026-12-03 00:00 UTC (DESIGN2) or data recorded from 2026-12-15 onward.
+
+## Second disclosure, same day: a Kalshi backtest inside TEST2b
+
+The Neon build (repo `atlas-os`) reported that, before it was given the closed list, it ran a
+backtest on Kalshi `KXBTC15M` for 2026-12-06 to 2026-12-07, inside TEST2b.
+
+- I have not been shown the rule, the data read or the result, and I have not asked for the
+  result. Neon has been asked to write down what was read and computed, and who saw it,
+  without restating any score to me.
+- This is a heavier look than the Coinbase one: it used venue data and outcomes from the
+  sealed period.
+- Consequence: TEST2b can no longer serve as an untouched test for any rule on Kalshi BTC
+  15-minute markets, or for any rule that the Neon backtest could have informed. For PM US
+  rules designed only by the research agent it remains unopened, and any such use must cite
+  this file and Neon's written account.
