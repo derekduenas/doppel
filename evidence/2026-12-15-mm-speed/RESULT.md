@@ -235,3 +235,26 @@ correction changes the earlier maker results by 0.0 to 0.1 cents a contract and 
 - `../../mm/EXECUTION.md`: the execution design and build order.
 - `jumpdef.py` (the jump trigger), `jumps.py`, `jumprace.py`, `jumptake.py`: sections 2 to 4.
 - `speed.py`, `speed_report.py`, `speedk.py`: sections 5 and 6. `mm/mmx/feedlag.py`: section 1.
+
+## Addendum, 2026-12-15: smaller triggers at the measured order latency
+
+Reported by the operations agent after this study, not verified by me: a 50-order post-only test
+from AWS Ohio gave a 52 ms median order round trip (about 20 ms network, about 31 ms inside
+PM US), and Binance futures is about 68 ms one way from Ohio. An order triggered by Binance
+would therefore reach PM US about 79 to 111 ms after the Binance trade.
+
+Question: does firing on a smaller first move help at those arrival times? Same replay as
+section 4 (`jump-taker-binance-{1,1.5,2,3}.txt`), 15m and 5m together, full taker fee, 5 s
+mark, dollars a day, high bound / low bound:
+
+| Trigger | Events a day | Arrive 80 ms | Arrive 95 ms | Arrive 110 ms |
+|---|---|---|---|---|
+| 1 bp | 5,541 | +80 / −2,218 | −1,703 / −3,294 | −3,532 / −4,484 |
+| 1.5 bp | 1,665 | +803 / −537 | +68 / −935 | −629 / −1,380 |
+| 2 bp | 690 | +899 / −118 | +556 / −327 | +202 / −489 |
+| 3 bp | 236 | +650 / +19 | +512 / −42 | +375 / −101 |
+
+No. A smaller trigger adds many small moves that do not cover the fee by the time the order
+arrives. 3 bp remains the best setting, and its low bound is about zero or negative at every
+arrival time Ohio can reach. Design data, one 5-day period, no selection test: read these as
+the shape of the trade-off, not as a forecast.
