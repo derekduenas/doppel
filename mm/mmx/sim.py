@@ -36,6 +36,8 @@ class SimParams:
     stale_ms: float = 1500.0
     maker_fee_c: float = 0.0  # cents per contract
     max_inv: int = 200  # absolute contracts; orders that could exceed it are clipped
+    queue_frac: float = 1.0  # share of the size shown at our price that is ahead of us when
+    # we join: 1.0 = back of the queue (default), 0.0 = always first (upper bound, research only)
     cross_needs_print: bool = (
         False  # stress only: a cross fills us only if a hitting print at or
     )
@@ -196,7 +198,7 @@ def run_window(
                     continue
                 o.live = True
                 if cur >= 0:
-                    o.queue = (
+                    o.queue = p.queue_frac * (
                         _level_qty(b.bid_px[cur], b.bid_qty[cur], o.px)
                         if o.side == BUY
                         else _level_qty(b.ask_px[cur], b.ask_qty[cur], o.px)

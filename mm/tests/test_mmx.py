@@ -374,3 +374,34 @@ def test_kalshi_book_top_and_ticker_end():
     b.delta({"side": "no", "price_dollars": "0.4950", "delta_fp": "2"})
     bid_px, _, ask_px, ask_q = b.top()
     assert bid_px[0] == 48.0 and ask_px[0] == 50.5 and ask_q[0] == 2.0
+
+
+def test_queue_frac_moves_our_place_in_the_queue() -> None:
+    book = mk_book([(S0 - 1, 40, 30.0, 45, 10.0), (S0 + 5, 40, 30.0, 45, 10.0)])
+    trades = mk_trades([(S0 + 2, 40, 25.0, False)])
+    w = win(book, trades)
+
+    def filled(frac: float) -> float:
+        sp = SimParams(latency_ms=100.0, stale_ms=5000, queue_frac=frac)
+        r = run_window(w, Fixed(bid=(40, 10.0)), sp, 100, S0 * NS, (S0 + 20) * NS, 100.0)
+        return sum(f.qty for f in r.fills)
+
+    assert filled(1.0) == 0.0  # 30 ahead, 25 traded
+    assert filled(0.5) == 10.0  # 15 ahead, 25 traded -> our 10 fill
+    assert filled(0.0) == 10.0
+
+
+def test_queue_position_split_of_a_print():
+    from mmx.queuepos import FRAC_NAMES, frac_split
+
+    r = {
+        "rank": np.array([0, 0, -1]),
+        "q0": np.array([100.0, 100.0, 0.0]),
+        "ahead": np.array([5.0, 90.0, 0.0]),
+        "q": np.array([20.0, 30.0, 7.0]),
+    }
+    s = frac_split(r)
+    assert FRAC_NAMES[0] == "first 10%" and FRAC_NAMES[-1] == "not shown"
+    assert list(s[0]) == [5.0, 15.0, 0.0, 0.0, 0.0, 0.0]  # contracts 5-25 of 100 shown
+    assert list(s[1]) == [0.0, 0.0, 0.0, 0.0, 10.0, 20.0]  # 10 inside the level, 20 beyond it
+    assert list(s[2]) == [0.0, 0.0, 0.0, 0.0, 0.0, 7.0]  # price not in the book before the burst

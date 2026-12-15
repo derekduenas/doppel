@@ -1,0 +1,55 @@
+periods ['2026112522-2026112701', '2026112803-2026120300']: 3.51 days of 15-minute blocks. Simulation-free measurement on public prints.
+
+=== 15m windows: 29,926,868 printed contracts (8,525,161/day). Resting side, all makers: 5 s $+53,451/day (+0.63c/ct), 30 s $+58,624/day (+0.69c/ct), settlement $-27,713/day (-0.33c/ct)
+  -- by position in the queue at the price when the burst started
+    first 10%                         36.1% of volume | 5 s  +0.63c $ +19,291/day t +23.4 | 30 s  +0.70c $ +21,538/day t +11.4 | settle  +0.17c $  +5,223/day t  +0.6
+    10-25%                            20.5% of volume | 5 s  +0.60c $ +10,523/day t +16.0 | 30 s  +0.67c $ +11,740/day t  +7.7 | settle  -0.23c $  -4,004/day t  -0.6
+    25-50%                            18.6% of volume | 5 s  +0.57c $  +9,047/day t +11.4 | 30 s  +0.62c $  +9,822/day t  +5.3 | settle  -0.62c $  -9,867/day t  -1.3
+    50-75%                            11.3% of volume | 5 s  +0.61c $  +5,846/day t +11.1 | 30 s  +0.64c $  +6,147/day t  +5.2 | settle  -0.89c $  -8,597/day t  -1.7
+    last 25%                           7.4% of volume | 5 s  +0.73c $  +4,594/day t +11.3 | 30 s  +0.79c $  +4,988/day t  +5.0 | settle  -1.14c $  -7,231/day t  -1.8
+    not shown                          6.1% of volume | 5 s  +0.79c $  +4,150/day t  +4.0 | 30 s  +0.84c $  +4,391/day t  +2.1 | settle  -0.62c $  -3,238/day t  -0.5
+  -- by what the burst did
+    level not cleared by the burst    71.7% of volume | 5 s  +0.53c $ +32,675/day t +15.3 | 30 s  +0.59c $ +35,963/day t  +7.8 | settle  -0.06c $  -3,647/day t  -0.2
+    level cleared by the burst        24.8% of volume | 5 s  +0.87c $ +18,292/day t +11.7 | 30 s  +1.00c $ +21,035/day t  +5.4 | settle  -1.25c $ -26,370/day t  -1.6
+    at the best price                 63.9% of volume | 5 s  +0.16c $  +8,756/day t  +4.9 | 30 s  +0.23c $ +12,688/day t  +4.0 | settle  -0.57c $ -30,836/day t  -1.5
+    behind the best price             32.6% of volume | 5 s  +1.52c $ +42,210/day t +18.7 | 30 s  +1.59c $ +44,310/day t  +7.7 | settle  +0.03c $    +819/day t  +0.0
+  -- fills at the best price, by how long that price had been the best
+    <0.25 s                           15.2% of volume | 5 s  +0.13c $  +1,744/day t  +2.1 | 30 s  +0.12c $  +1,620/day t  +0.9 | settle  -0.60c $  -7,765/day t  -1.3
+    0.25-1 s                          15.2% of volume | 5 s  +0.25c $  +3,291/day t  +6.4 | 30 s  +0.29c $  +3,796/day t  +3.0 | settle  -0.88c $ -11,346/day t  -1.5
+    1-5 s                             21.5% of volume | 5 s  +0.18c $  +3,382/day t  +5.4 | 30 s  +0.32c $  +5,890/day t  +4.4 | settle  -0.43c $  -7,939/day t  -0.8
+    >5 s                              11.9% of volume | 5 s  +0.03c $    +339/day t  +0.3 | 30 s  +0.14c $  +1,382/day t  +1.8 | settle  -0.37c $  -3,786/day t  -0.7
+  -- one contract always resting at the best price on both sides, by place in the queue (119,962 bursts/day)
+       0% of the way back: filled in 100.0% of bursts (119,962 fills/day) | 5 s  +0.28c per fill, $+336.11/day t +18.9 | 30 s  +0.29c per fill, $+344.05/day t  +6.5 | settle  -0.16c per fill, $-188.38/day t  -0.4
+      10% of the way back: filled in  43.6% of bursts (52,272 fills/day) | 5 s  +0.11c per fill, $ +59.15/day t  +6.0 | 30 s  +0.20c per fill, $+105.62/day t  +2.8 | settle  -0.38c per fill, $-196.30/day t  -1.0
+      25% of the way back: filled in  30.5% of bursts (36,548 fills/day) | 5 s  +0.04c per fill, $ +14.23/day t  +1.7 | 30 s  +0.14c per fill, $ +51.31/day t  +1.6 | settle  -0.62c per fill, $-227.80/day t  -1.4
+      50% of the way back: filled in  21.7% of bursts (26,032 fills/day) | 5 s  -0.01c per fill, $  -1.51/day t  -0.2 | 30 s  +0.13c per fill, $ +34.35/day t  +1.3 | settle  -0.68c per fill, $-176.30/day t  -1.4
+      75% of the way back: filled in  17.3% of bursts (20,755 fills/day) | 5 s  -0.05c per fill, $  -9.61/day t  -1.5 | 30 s  +0.10c per fill, $ +20.59/day t  +0.8 | settle  -0.74c per fill, $-153.00/day t  -1.5
+      90% of the way back: filled in  15.4% of bursts (18,433 fills/day) | 5 s  -0.05c per fill, $  -9.13/day t  -1.6 | 30 s  +0.12c per fill, $ +21.45/day t  +0.9 | settle  -0.71c per fill, $-130.21/day t  -1.4
+      99% of the way back: filled in  14.1% of bursts (16,931 fills/day) | 5 s  -0.04c per fill, $  -6.64/day t  -1.2 | 30 s  +0.12c per fill, $ +20.82/day t  +0.9 | settle  -0.62c per fill, $-104.77/day t  -1.2
+
+=== 5m windows: 109,039,569 printed contracts (31,061,717/day). Resting side, all makers: 5 s $+222,184/day (+0.72c/ct), 30 s $+236,097/day (+0.76c/ct), settlement $+284,646/day (+0.92c/ct)
+  -- by position in the queue at the price when the burst started
+    first 10%                         38.4% of volume | 5 s  +0.63c $ +74,816/day t +32.6 | 30 s  +0.61c $ +73,132/day t +13.7 | settle  +0.75c $ +88,983/day t  +7.7
+    10-25%                            19.7% of volume | 5 s  +0.67c $ +40,797/day t +20.9 | 30 s  +0.71c $ +43,700/day t +11.0 | settle  +0.76c $ +46,726/day t  +4.8
+    25-50%                            16.9% of volume | 5 s  +0.71c $ +37,079/day t +14.9 | 30 s  +0.80c $ +41,994/day t  +9.1 | settle  +0.95c $ +49,915/day t  +4.5
+    50-75%                             9.9% of volume | 5 s  +0.83c $ +25,477/day t +16.6 | 30 s  +0.99c $ +30,455/day t  +9.3 | settle  +1.16c $ +35,626/day t  +4.1
+    last 25%                           6.3% of volume | 5 s  +0.95c $ +18,716/day t +15.1 | 30 s  +1.17c $ +23,131/day t  +9.0 | settle  +1.36c $ +26,706/day t  +3.9
+    not shown                          8.8% of volume | 5 s  +0.92c $ +25,299/day t  +9.9 | 30 s  +0.86c $ +23,685/day t  +4.3 | settle  +1.34c $ +36,689/day t  +3.5
+  -- by what the burst did
+    level not cleared by the burst    72.2% of volume | 5 s  +0.59c $+133,169/day t +22.9 | 30 s  +0.61c $+137,545/day t +10.8 | settle  +0.71c $+158,259/day t  +5.8
+    level cleared by the burst        22.3% of volume | 5 s  +1.03c $ +71,041/day t +14.7 | 30 s  +1.17c $ +81,235/day t  +8.3 | settle  +1.58c $+109,628/day t  +4.2
+    at the best price                 62.7% of volume | 5 s  +0.32c $ +62,136/day t +13.6 | 30 s  +0.29c $ +55,818/day t  +5.7 | settle  +0.46c $ +89,164/day t  +3.8
+    behind the best price             31.8% of volume | 5 s  +1.44c $+142,074/day t +20.9 | 30 s  +1.65c $+162,962/day t +11.7 | settle  +1.81c $+178,723/day t  +5.0
+  -- fills at the best price, by how long that price had been the best
+    <0.25 s                           22.5% of volume | 5 s  +0.37c $ +26,175/day t +10.4 | 30 s  +0.35c $ +24,218/day t  +4.2 | settle  +0.65c $ +45,626/day t  +3.5
+    0.25-1 s                          17.1% of volume | 5 s  +0.42c $ +22,120/day t +12.9 | 30 s  +0.37c $ +19,657/day t  +4.7 | settle  +0.36c $ +18,866/day t  +1.7
+    1-5 s                             16.1% of volume | 5 s  +0.26c $ +12,943/day t +10.0 | 30 s  +0.24c $ +12,219/day t  +2.6 | settle  +0.30c $ +14,995/day t  +1.4
+    >5 s                               6.9% of volume | 5 s  +0.04c $    +897/day t  +0.3 | 30 s  -0.01c $    -276/day t  -0.1 | settle  +0.45c $  +9,677/day t  +2.0
+  -- one contract always resting at the best price on both sides, by place in the queue (329,064 bursts/day)
+       0% of the way back: filled in 100.0% of bursts (329,064 fills/day) | 5 s  +0.43c per fill, $+1421.97/day t +40.3 | 30 s  +0.40c per fill, $+1322.30/day t +13.5 | settle  +0.53c per fill, $+1759.44/day t  +6.6
+      10% of the way back: filled in  39.0% of bursts (128,261 fills/day) | 5 s  +0.27c per fill, $+344.27/day t +14.2 | 30 s  +0.30c per fill, $+384.65/day t  +4.4 | settle  +0.67c per fill, $+856.02/day t  +3.0
+      25% of the way back: filled in  27.1% of bursts (89,023 fills/day) | 5 s  +0.17c per fill, $+151.22/day t  +7.2 | 30 s  +0.24c per fill, $+214.96/day t  +2.8 | settle  +0.68c per fill, $+605.73/day t  +2.4
+      50% of the way back: filled in  19.7% of bursts (64,940 fills/day) | 5 s  +0.10c per fill, $ +63.94/day t  +3.6 | 30 s  +0.17c per fill, $+111.26/day t  +1.7 | settle  +0.64c per fill, $+414.92/day t  +1.9
+      75% of the way back: filled in  16.1% of bursts (52,867 fills/day) | 5 s  +0.06c per fill, $ +32.88/day t  +2.0 | 30 s  +0.14c per fill, $ +74.31/day t  +1.2 | settle  +0.63c per fill, $+334.17/day t  +1.8
+      90% of the way back: filled in  14.5% of bursts (47,611 fills/day) | 5 s  +0.06c per fill, $ +26.59/day t  +1.7 | 30 s  +0.14c per fill, $ +64.86/day t  +1.1 | settle  +0.59c per fill, $+280.65/day t  +1.6
+      99% of the way back: filled in  13.5% of bursts (44,281 fills/day) | 5 s  +0.05c per fill, $ +23.96/day t  +1.6 | 30 s  +0.14c per fill, $ +61.23/day t  +1.1 | settle  +0.60c per fill, $+266.32/day t  +1.6
