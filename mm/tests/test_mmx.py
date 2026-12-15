@@ -357,3 +357,20 @@ def test_verified_take_counts_only_liquidity_proven_after_arrival():
     q, cost, _ = take(levels=1)
     assert q == 70.0 and cost == 40 * 50 + 30 * 51  # plus what is still shown at 51
     assert take(jn=2)[0] == 0.0  # no snapshot after arrival: nothing proven
+
+
+def test_kalshi_book_top_and_ticker_end():
+    from mmx.kalshi import KBook, ticker_end
+
+    # 15:15 New York on 2026-11-26 (EST) is 20:15 UTC
+    assert ticker_end("KXBTC15M-26NOV261515-15") == 1795724100
+    b = KBook()
+    b.snapshot({"yes_dollars_fp": [["0.4800", "10"], ["0.5000", "5"]],
+                "no_dollars_fp": [["0.4700", "7"], ["0.4900", "3"]]})  # fmt: skip
+    bid_px, bid_q, ask_px, ask_q = b.top()
+    assert bid_px[:2] == (50.0, 48.0) and bid_q[:2] == (5.0, 10.0)
+    assert ask_px[:2] == (51.0, 53.0) and ask_q[:2] == (3.0, 7.0)  # YES ask = 100 - NO bid
+    b.delta({"side": "yes", "price_dollars": "0.5000", "delta_fp": "-5"})
+    b.delta({"side": "no", "price_dollars": "0.4950", "delta_fp": "2"})
+    bid_px, _, ask_px, ask_q = b.top()
+    assert bid_px[0] == 48.0 and ask_px[0] == 50.5 and ask_q[0] == 2.0

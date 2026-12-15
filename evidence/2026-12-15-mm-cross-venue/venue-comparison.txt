@@ -1,0 +1,17 @@
+windows matched 20 grid points 344974 valid share 0.871
+Kalshi spread c pcts [0.1 0.1 1.  1.  1.  1.  1. ] | PM spread [1. 1. 1. 1. 1. 2. 4.]
+Kalshi mid - PM mid: mean -0.164 sd 1.413 pcts [-3.  -2.  -1.   0.   0.5  1.   3. ]
+  mid 15-85 only: mean -0.204 sd 1.480 [-3.5 -2.  -1.   0.   0.5  1.   3. ]
+Kalshi top size pcts bid [   25.4    516.99  1574.52  4211.74  7069.7  10649.69 19847.76] ask [   26.     508.8   1526.57  4118.28  7025.23 10360.16 20607.92] | PM bid [1.1200e+00 7.4200e+00 4.7370e+01 1.6000e+02 6.9856e+02 1.3020e+03
+ 4.4375e+03] ask [1.00000e+00 9.63000e+00 6.30100e+01 1.81000e+02 7.69050e+02 1.33978e+03
+ 3.92814e+03]
+Kalshi price on whole cents share 0.838
+
+lead-lag: corr of Kalshi mid change (100 ms) with PM mid change shifted by lag (positive = PM later)
+  -1000ms +0.012  -900ms -0.014  -800ms -0.011  -700ms -0.005  -600ms -0.001  -500ms +0.002  -400ms +0.008  -300ms +0.013  -200ms -0.006  -100ms +0.010  +0ms +0.213  +100ms +0.435  +200ms +0.097  +300ms +0.046  +400ms +0.011  +500ms +0.039  +600ms +0.038  +700ms +0.022  +800ms +0.027  +900ms +0.012  +1000ms +0.003
+
+buy PM / sell Kalshi: gross gap c pcts [-1.  0.  2.  7.] | share of time gap>0 0.0777, >=1c 0.0535, >=2c 0.0125
+   net of both fees >0: PM rebated 0.01751  PM full 0.00653 | net>=1c: rebated 0.00450 full 0.00251
+
+buy Kalshi / sell PM: gross gap c pcts [-1.   0.7  2.   6. ] | share of time gap>0 0.1224, >=1c 0.0984, >=2c 0.0178
+   net of both fees >0: PM rebated 0.01920  PM full 0.00729 | net>=1c: rebated 0.00526 full 0.00294

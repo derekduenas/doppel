@@ -1,0 +1,11 @@
+30 s before the end: Kalshi on the side of the index settlement in 19/20 windows; Kalshi mid - PM mid then: max abs 10.0c
+
+PM taker prints in 20 windows: 1569835 contracts. Resting side of those trades (all makers together), before fees: 5 s markout +0.72c/ct ($+11304), 30 s +1.30c/ct ($+20444)
+
+If a maker pulled its quote whenever Kalshi had just moved against it (move over the look-back, known `react` ms before the trade):
+  Kalshi moved >=1c in 250 ms, 20 ms to react         : avoids 14% of fills; avoided fills +0.39c/ct at 5 s (t +0.8), +3.06c at 30 s | kept fills +0.78c/ct at 5 s (t +4.3), +1.00c at 30 s (t +3.3)
+  Kalshi moved >=1c in 250 ms, 50 ms to react         : avoids 14% of fills; avoided fills +0.48c/ct at 5 s (t +0.8), +3.42c at 30 s | kept fills +0.76c/ct at 5 s (t +4.4), +0.96c at 30 s (t +3.0)
+  Kalshi moved >=1c in 250 ms, 100 ms to react        : avoids 13% of fills; avoided fills +0.28c/ct at 5 s (t +0.5), +2.88c at 30 s | kept fills +0.78c/ct at 5 s (t +4.4), +1.07c at 30 s (t +3.6)
+  Kalshi moved >=1c in 1 s, 50 ms to react            : avoids 26% of fills; avoided fills +0.75c/ct at 5 s (t +1.2), +2.16c at 30 s | kept fills +0.71c/ct at 5 s (t +5.9), +1.00c at 30 s (t +3.2)
+  Kalshi moved >=2c in 1 s, 50 ms to react            : avoids 14% of fills; avoided fills +0.47c/ct at 5 s (t +0.6), +3.30c at 30 s | kept fills +0.76c/ct at 5 s (t +4.7), +0.97c at 30 s (t +3.1)
+  PM own mid moved >=1c in 1 s (no Kalshi), 50 ms to react: avoids 22% of fills; avoided fills +1.19c/ct at 5 s (t +2.0), +1.96c at 30 s | kept fills +0.59c/ct at 5 s (t +5.1), +1.12c at 30 s (t +2.7)

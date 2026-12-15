@@ -1,0 +1,21 @@
+== crossed books on a 50 ms grid (share of time), 20 windows
+  buy PM / sell Kalshi: gap>0 7.77%  after both fees (PM rebated) >0 1.751%  (PM full) >0 0.653%  >=1c 0.251%
+  buy Kalshi / sell PM: gap>0 12.24%  after both fees (PM rebated) >0 1.920%  (PM full) >0 0.729%  >=1c 0.294%
+
+== take PM when Kalshi is theta cents through PM (cap 100, 500 ms cooldown). L = ms from Kalshi update seen to order at PM
+  theta 1 L  10: signals 7390 (1478/h) fills 4048 (55%) contracts 235762 | PM markout before fee: 1s -0.43c (t -5.1) 5s -0.21c (t -0.9) 30s -0.50c (t -0.8)
+      30s markout after PM fee: rebated $-2196 (t -1.4), full $-4581 (t -2.6) | hedged on Kalshi: gross +1.05c, after both fees rebated $-1995 (-0.85c, t -4.9), full $-4384 (-1.86c, t -5.5) | to settlement rebated $+2206 (t +0.1)
+  theta 2 L  10: signals 2500 (500/h) fills 442 (18%) contracts 23709 | PM markout before fee: 1s -0.35c (t -1.1) 5s +0.02c (t +0.0) 30s -2.18c (t -1.2)
+      30s markout after PM fee: rebated $-625 (t -1.4), full $-879 (t -1.8) | hedged on Kalshi: gross +2.16c, after both fees rebated $+29 (+0.12c, t +0.7), full $-230 (-0.97c, t -3.7) | to settlement rebated $-1778 (t -1.0)
+  theta 3 L  10: signals 1255 (251/h) fills 69 (5%) contracts 3319 | PM markout before fee: 1s -0.37c (t -0.6) 5s -0.93c (t -0.6) 30s -5.98c (t -1.7)
+      30s markout after PM fee: rebated $-212 (t -1.8), full $-244 (t -1.9) | hedged on Kalshi: gross +3.33c, after both fees rebated $+47 (+1.40c, t +1.9), full $+12 (+0.36c, t +0.6) | to settlement rebated $-789 (t -2.5)
+  theta 4 L  10: signals 747 (149/h) fills 37 (5%) contracts 2126 | PM markout before fee: 1s -1.71c (t -1.2) 5s -5.22c (t -1.4) 30s -14.47c (t -1.9)
+      30s markout after PM fee: rebated $-315 (t -1.9), full $-331 (t -1.9) | hedged on Kalshi: gross +3.69c, after both fees rebated $+37 (+1.72c, t +1.9), full $+15 (+0.70c, t +1.0) | to settlement rebated $-642 (t -2.5)
+  theta 1 L  50: signals 7390 (1478/h) fills 3894 (53%) contracts 231848 | PM markout before fee: 1s -0.48c (t -5.2) 5s -0.24c (t -1.0) 30s -0.47c (t -0.8)
+      30s markout after PM fee: rebated $-2090 (t -1.4), full $-4435 (t -2.6) | hedged on Kalshi: gross +1.09c, after both fees rebated $-1867 (-0.81c, t -4.8), full $-4218 (-1.82c, t -5.4) | to settlement rebated $+3103 (t +0.2)
+  theta 2 L  50: signals 2500 (500/h) fills 418 (17%) contracts 23502 | PM markout before fee: 1s -0.71c (t -2.1) 5s -0.33c (t -0.3) 30s -1.95c (t -1.0)
+      30s markout after PM fee: rebated $-565 (t -1.2), full $-812 (t -1.7) | hedged on Kalshi: gross +2.32c, after both fees rebated $+69 (+0.29c, t +0.9), full $-185 (-0.79c, t -2.3) | to settlement rebated $-1661 (t -1.0)
+  theta 3 L  50: signals 1255 (251/h) fills 62 (5%) contracts 2834 | PM markout before fee: 1s -2.08c (t -2.0) 5s -0.37c (t -0.2) 30s -4.41c (t -1.7)
+      30s markout after PM fee: rebated $-137 (t -1.9), full $-164 (t -2.2) | hedged on Kalshi: gross +4.48c, after both fees rebated $+73 (+2.56c, t +1.6), full $+44 (+1.54c, t +1.1) | to settlement rebated $-651 (t -3.0)
+  theta 4 L  50: signals 747 (149/h) fills 34 (5%) contracts 1959 | PM markout before fee: 1s -4.60c (t -1.4) 5s -5.71c (t -1.3) 30s -11.08c (t -1.7)
+      30s markout after PM fee: rebated $-223 (t -1.7), full $-239 (t -1.8) | hedged on Kalshi: gross +4.56c, after both fees rebated $+51 (+2.58c, t +1.9), full $+31 (+1.60c, t +1.5) | to settlement rebated $-383 (t -2.7)

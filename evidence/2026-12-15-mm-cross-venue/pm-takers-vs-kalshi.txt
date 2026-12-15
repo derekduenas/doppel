@@ -1,0 +1,14 @@
+== outcome check: mids 5 s before the end
+  Kalshi price 5 s before end on the same side as the index settlement: 20/20
+
+== do PM takers trade in the direction Kalshi has already moved? (20 windows, taker prints, volume-weighted)
+  Kalshi mid   0 ms before the trade minus PM mid, in the taker's direction: mean +0.43c | share of volume with gap >=1c: 0.33, <=-1c: 0.21 | Kalshi move over prior 1 s in taker direction +0.44c
+  Kalshi mid  50 ms before the trade minus PM mid, in the taker's direction: mean +0.39c | share of volume with gap >=1c: 0.33, <=-1c: 0.22 | Kalshi move over prior 1 s in taker direction +0.36c
+  Kalshi mid 100 ms before the trade minus PM mid, in the taker's direction: mean +0.39c | share of volume with gap >=1c: 0.32, <=-1c: 0.23 | Kalshi move over prior 1 s in taker direction +0.31c
+  Kalshi mid 200 ms before the trade minus PM mid, in the taker's direction: mean +0.30c | share of volume with gap >=1c: 0.31, <=-1c: 0.24 | Kalshi move over prior 1 s in taker direction +0.19c
+  PM taker 30 s markout (before fee) by Kalshi gap 50 ms before the trade:
+    gap (-99,-1]c: volume share 0.22 contracts    354151 markout -0.73c/ct (t -0.6)
+    gap (-1,-0]c: volume share 0.10 contracts    164892 markout -1.19c/ct (t -2.8)
+    gap (-0,+1]c: volume share 0.35 contracts    554089 markout -1.06c/ct (t -2.1)
+    gap (+1,+2]c: volume share 0.17 contracts    276882 markout -0.59c/ct (t -0.8)
+    gap (+2,+99]c: volume share 0.15 contracts    243364 markout -3.49c/ct (t -1.5)
