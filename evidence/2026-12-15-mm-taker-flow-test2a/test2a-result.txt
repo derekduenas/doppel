@@ -1,0 +1,23 @@
+TEST2a 2026-12-03 00:00Z to 2026-12-06 00:00Z. Simulation; no orders.
+15m windows in table 288, blocks 288 of 288 (0 dropped: no recorded 15m window); 5m windows 860
+
+PRIMARY (frozen): flow60 >= 5000, 15m, cap 100, 3 per window, strict 50 ms
+  orders   700 fills   623 contracts    53093 gross  -2.48c/ct | rebated $   -1506 t -1.19 | full fee $   -1946 t -1.54
+  rule 1  t rebated >= +1.65 : -1.19  FAIL
+  rule 2  full-fee P&L > 0   : $-1946  FAIL
+  rule 3  fills >= 150       : 623  PASS
+  VERDICT: DEAD
+  by day (rebated): 12-03 $+133  12-04 $-1030  12-05 $-610
+  winning blocks 98, losing 148, best $+202, worst $-180
+
+SECONDARY (reported, not decisive)
+  markout  10 s: -0.31c/ct t -1.69
+  markout  60 s: -0.29c/ct t -0.42
+  markout 180 s: -1.17c/ct t -0.88
+  flow60 >= 8000            orders   342 fills   294 contracts    24486 gross  -5.28c/ct | rebated $   -1377 t -1.45 | full fee $   -1574 t -1.65
+  flow10 >= 2000            orders   805 fills   698 contracts    61677 gross  -3.25c/ct | rebated $   -2222 t -2.08 | full fee $   -2738 t -2.56
+  flow60 >= 5000 on 5m      orders  2476 fills  2019 contracts   176957 gross  +0.15c/ct | rebated $    -448 t -0.16 | full fee $   -2113 t -0.76
+  cap  500, 10 per window  orders  1773 fills  1593 contracts   464143 gross  -4.01c/ct | rebated $  -20088 t -2.16 | full fee $  -23515 t -2.52
+  cap 2000, 10 per window  orders  1773 fills  1593 contracts   961269 gross  -4.15c/ct | rebated $  -42745 t -2.11 | full fee $  -49400 t -2.44
+  latency  250 ms           orders   700 fills   566 contracts    49289 gross  -2.83c/ct | rebated $   -1570 t -1.32 | full fee $   -1974 t -1.66
+  latency 1000 ms           orders   700 fills   460 contracts    41591 gross  -3.64c/ct | rebated $   -1660 t -1.59 | full fee $   -1996 t -1.91
