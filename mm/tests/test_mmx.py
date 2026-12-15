@@ -306,3 +306,54 @@ def test_sentinel_pulls_only_the_side_at_risk_and_reads_lead_causally():
     s2 = Sentinel(q, ft, lead, start, end)
     wb2, wa2 = s2.decide(mv(t - 60_000_000, t - 200_000_000))
     assert wb2 == (48, 10.0) and wa2 == (52, 10.0)
+
+
+def test_verified_take_counts_only_liquidity_proven_after_arrival():
+    from mmx.takerule import verified_take
+
+    ms = 1_000_000
+    t = 1000 * NS
+
+    def book(ask_rows):
+        n = len(ask_rows)
+        ap = np.zeros((n, K), dtype=np.int64)
+        aq = np.zeros((n, K))
+        for r, levels in enumerate(ask_rows):
+            for c, (px, q) in enumerate(levels):
+                ap[r, c], aq[r, c] = px, q
+        z = np.zeros((n, K), dtype=np.int64)
+        return Book(
+            tw=np.array([t - 50 * ms, t + 100 * ms][:n], dtype=np.int64),
+            bid_px=z, bid_qty=np.zeros((n, K)), ask_px=ap, ask_qty=aq,
+            open_=np.ones(n, bool), tt_lag_ms=np.full(n, -40.0),
+        )  # fmt: skip
+
+    # decision at t on ask 50 x 100; next snapshot (venue time t+60ms): 50 is gone, 51 x 30 shown
+    b = book([[(50, 100.0)], [(51, 30.0)]])
+    arrive = t + 10 * ms
+    tex = np.array([t + 5 * ms, t + 20 * ms, t + 30 * ms, t + 80 * ms], dtype=np.int64)
+    tpx = np.array([50, 50, 50, 50])
+    tq = np.array([25.0, 40.0, 7.0, 99.0])
+    tb = np.array([True, True, False, True])  # third is a taker sell: not our side
+
+    def take(**kw):
+        a = {
+            "jn": 1,
+            "s": 1,
+            "px0": 50,
+            "levels": 0,
+            "cap": 1000.0,
+            "arrive": arrive,
+            "margin_ms": 0,
+            "t": t,
+        }
+        a.update(kw)
+        return verified_take(b, tex, tpx, tq, tb, **a)
+
+    # before arrival (25) and after the snapshot's venue time (99) do not count; 40 does
+    assert take()[0] == 40.0
+    assert take(cap=15.0)[0] == 15.0
+    assert take(margin_ms=15)[0] == 0.0  # print at +20 ms is inside arrival + margin
+    q, cost, _ = take(levels=1)
+    assert q == 70.0 and cost == 40 * 50 + 30 * 51  # plus what is still shown at 51
+    assert take(jn=2)[0] == 0.0  # no snapshot after arrival: nothing proven

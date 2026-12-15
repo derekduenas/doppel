@@ -1,0 +1,67 @@
+420 strategy x window-type cells with >=30 fills on DESIGN2 (232 blocks)
+t_reb: share>0 0.35 median -0.47 p90 +0.94 max +2.33 min -3.67 | t_base: share>0 0.26 median -0.79 max +2.13
+noise benchmark: largest t expected from 420 independent zero-edge tries ~ 3.48
+
+TOP 25 by t at the rebated fee
+dmid5       15m  {"x": 4, "dir": "fade", "tte": "30-120"}                   fills   230 ct     16623 gross +7.66c | reb $   +1228 t +2.33 | base $   +1121 t +2.13 | DEV+SPENT fills    86 reb     -486 t -2.03 base t -2.16
+price_band  15m  {"band": "35-65", "tte": "120-300", "side": "buy"}         fills    84 ct      6810 gross +12.94c | reb $    +847 t +2.18 | base $    +768 t +1.99 | DEV+SPENT fills    30 reb     -197 t -0.91 base t -1.02
+dmid5       15m  {"x": 8, "dir": "follow", "tte": "30-120"}                 fills   160 ct     11430 gross +10.94c | reb $   +1209 t +2.17 | base $   +1113 t +2.01 | DEV+SPENT fills    51 reb      -64 t -0.26 base t -0.38
+flow60      15m  {"x": 5000, "dir": "follow", "tte": "all"}                 fills   543 ct     45521 gross +6.33c | reb $   +2735 t +2.14 | base $   +2393 t +1.88 | DEV+SPENT fills   156 reb    +1286 t +1.65 base t +1.53
+flow60      15m  {"x": 5000, "dir": "follow", "tte": ">120"}                fills   482 ct     40948 gross +6.69c | reb $   +2598 t +2.05 | base $   +2268 t +1.79 | DEV+SPENT fills   147 reb    +1308 t +1.68 base t +1.57
+imbalance   15m  {"x": 0.8, "dir": "fade", "tte": "30-120"}                 fills   371 ct     35000 gross +4.84c | reb $   +1618 t +2.03 | base $   +1435 t +1.81 | DEV+SPENT fills   115 reb     -456 t -1.39 base t -1.56
+flow10      15m  {"x": 2000, "dir": "follow", "tte": "all"}                 fills   594 ct     49464 gross +4.44c | reb $   +2028 t +1.98 | base $   +1636 t +1.60 | DEV+SPENT fills   190 reb     +788 t +1.46 base t +1.22
+imbalance   15m  {"x": 0.5, "dir": "fade", "tte": "30-120"}                 fills   377 ct     35420 gross +4.35c | reb $   +1466 t +1.90 | base $   +1288 t +1.67 | DEV+SPENT fills   116 reb     -429 t -1.36 base t -1.54
+flow10      15m  {"x": 2000, "dir": "follow", "tte": ">120"}                fills   551 ct     46690 gross +4.47c | reb $   +1921 t +1.87 | base $   +1538 t +1.50 | DEV+SPENT fills   176 reb     +771 t +1.42 base t +1.20
+dmid30      15m  {"x": 4, "dir": "fade", "tte": "30-120"}                   fills   305 ct     24609 gross +5.07c | reb $   +1189 t +1.76 | base $   +1049 t +1.56 | DEV+SPENT fills   104 reb     -325 t -1.13 base t -1.27
+price_band  5m   {"band": "80-95", "tte": "30-120", "side": "buy"}          fills   230 ct     19516 gross +3.58c | reb $    +656 t +1.75 | base $    +555 t +1.48 | DEV+SPENT fills    83 reb     +378 t +1.87 base t +1.71
+flow60      15m  {"x": 2000, "dir": "follow", "tte": ">120"}                fills   630 ct     53091 gross +5.61c | reb $   +2738 t +1.69 | base $   +2175 t +1.34 | DEV+SPENT fills   221 reb     +360 t +0.41 base t +0.21
+price_band  15m  {"band": "80-95", "tte": "300-1000000000", "side": "sell"} fills    82 ct      7248 gross +9.15c | reb $    +640 t +1.69 | base $    +585 t +1.55 | DEV+SPENT fills    32 reb     -100 t -0.55 base t -0.66
+dmid30      15m  {"x": 8, "dir": "fade", "tte": "30-120"}                   fills   257 ct     20828 gross +5.95c | reb $   +1182 t +1.65 | base $   +1049 t +1.47 | DEV+SPENT fills    87 reb     -263 t -0.96 base t -1.10
+flow60      15m  {"x": 2000, "dir": "follow", "tte": "all"}                 fills   631 ct     53191 gross +5.49c | reb $   +2678 t +1.65 | base $   +2113 t +1.30 | DEV+SPENT fills   224 reb     +368 t +0.42 base t +0.22
+dmid5       15m  {"x": 2, "dir": "fade", "tte": "30-120"}                   fills   291 ct     20849 gross +3.85c | reb $    +751 t +1.61 | base $    +634 t +1.36 | DEV+SPENT fills    96 reb     -559 t -2.30 base t -2.43
+dmid60      15m  {"x": 4, "dir": "fade", "tte": "30-120"}                   fills   336 ct     27717 gross +4.69c | reb $   +1238 t +1.61 | base $   +1094 t +1.43 | DEV+SPENT fills   114 reb     -639 t -1.98 base t -2.11
+price_band  15m  {"band": "20-35", "tte": "120-300", "side": "buy"}         fills    67 ct      5427 gross +10.60c | reb $    +552 t +1.55 | base $    +499 t +1.40 | DEV+SPENT fills    19 reb      -67 t -0.44 base t -0.53
+dmid5       5m   {"x": 8, "dir": "follow", "tte": "<30"}                    fills    76 ct      5945 gross +5.35c | reb $    +307 t +1.50 | base $    +281 t +1.38 | DEV+SPENT fills    23 reb       +8 t +0.10 base t -0.00
+dmid30      15m  {"x": 2, "dir": "fade", "tte": "30-120"}                   fills   337 ct     27446 gross +3.58c | reb $    +922 t +1.46 | base $    +783 t +1.25 | DEV+SPENT fills   107 reb     -491 t -2.13 base t -2.27
+lead1       15m  {"x": 2, "dir": "fade", "tte": "30-120"}                   fills   242 ct     18227 gross +3.78c | reb $    +646 t +1.39 | base $    +546 t +1.18 | DEV+SPENT n/a
+dmid5       5m   {"x": 2, "dir": "follow", "tte": "all"}                    fills  1776 ct    156079 gross +2.20c | reb $   +2703 t +1.38 | base $   +1006 t +0.51 | DEV+SPENT fills   647 reb     -368 t -0.37 base t -0.94
+dmid5       5m   {"x": 2, "dir": "follow", "tte": ">120"}                   fills  1775 ct    155979 gross +2.17c | reb $   +2651 t +1.35 | base $    +955 t +0.49 | DEV+SPENT fills   644 reb     -347 t -0.35 base t -0.92
+dmid60      15m  {"x": 8, "dir": "fade", "tte": "30-120"}                   fills   285 ct     23381 gross +4.57c | reb $   +1014 t +1.35 | base $    +886 t +1.18 | DEV+SPENT fills    95 reb     -686 t -2.12 base t -2.22
+dmid60      15m  {"x": 2, "dir": "fade", "tte": "30-120"}                   fills   359 ct     29387 gross +3.47c | reb $    +956 t +1.27 | base $    +811 t +1.08 | DEV+SPENT fills   121 reb     -816 t -2.63 base t -2.74
+
+TOP 12 by t at the full fee
+dmid5       15m  {"x": 4, "dir": "fade", "tte": "30-120"}                   fills   230 ct     16623 gross +7.66c | reb $   +1228 t +2.33 | base $   +1121 t +2.13 | DEV+SPENT fills    86 reb     -486 t -2.03 base t -2.16
+dmid5       15m  {"x": 8, "dir": "follow", "tte": "30-120"}                 fills   160 ct     11430 gross +10.94c | reb $   +1209 t +2.17 | base $   +1113 t +2.01 | DEV+SPENT fills    51 reb      -64 t -0.26 base t -0.38
+price_band  15m  {"band": "35-65", "tte": "120-300", "side": "buy"}         fills    84 ct      6810 gross +12.94c | reb $    +847 t +2.18 | base $    +768 t +1.99 | DEV+SPENT fills    30 reb     -197 t -0.91 base t -1.02
+flow60      15m  {"x": 5000, "dir": "follow", "tte": "all"}                 fills   543 ct     45521 gross +6.33c | reb $   +2735 t +2.14 | base $   +2393 t +1.88 | DEV+SPENT fills   156 reb    +1286 t +1.65 base t +1.53
+imbalance   15m  {"x": 0.8, "dir": "fade", "tte": "30-120"}                 fills   371 ct     35000 gross +4.84c | reb $   +1618 t +2.03 | base $   +1435 t +1.81 | DEV+SPENT fills   115 reb     -456 t -1.39 base t -1.56
+flow60      15m  {"x": 5000, "dir": "follow", "tte": ">120"}                fills   482 ct     40948 gross +6.69c | reb $   +2598 t +2.05 | base $   +2268 t +1.79 | DEV+SPENT fills   147 reb    +1308 t +1.68 base t +1.57
+imbalance   15m  {"x": 0.5, "dir": "fade", "tte": "30-120"}                 fills   377 ct     35420 gross +4.35c | reb $   +1466 t +1.90 | base $   +1288 t +1.67 | DEV+SPENT fills   116 reb     -429 t -1.36 base t -1.54
+flow10      15m  {"x": 2000, "dir": "follow", "tte": "all"}                 fills   594 ct     49464 gross +4.44c | reb $   +2028 t +1.98 | base $   +1636 t +1.60 | DEV+SPENT fills   190 reb     +788 t +1.46 base t +1.22
+dmid30      15m  {"x": 4, "dir": "fade", "tte": "30-120"}                   fills   305 ct     24609 gross +5.07c | reb $   +1189 t +1.76 | base $   +1049 t +1.56 | DEV+SPENT fills   104 reb     -325 t -1.13 base t -1.27
+price_band  15m  {"band": "80-95", "tte": "300-1000000000", "side": "sell"} fills    82 ct      7248 gross +9.15c | reb $    +640 t +1.69 | base $    +585 t +1.55 | DEV+SPENT fills    32 reb     -100 t -0.55 base t -0.66
+flow10      15m  {"x": 2000, "dir": "follow", "tte": ">120"}                fills   551 ct     46690 gross +4.47c | reb $   +1921 t +1.87 | base $   +1538 t +1.50 | DEV+SPENT fills   176 reb     +771 t +1.42 base t +1.20
+price_band  5m   {"band": "80-95", "tte": "30-120", "side": "buy"}          fills   230 ct     19516 gross +3.58c | reb $    +656 t +1.75 | base $    +555 t +1.48 | DEV+SPENT fills    83 reb     +378 t +1.87 base t +1.71
+
+by family: cells, share t_reb>0, best t_reb, best t_base
+  model_edge    31  0.29  +1.14  +0.76
+  dmid5         43  0.28  +2.33  +2.13
+  dmid30        45  0.44  +1.76  +1.56
+  dmid60        45  0.40  +1.61  +1.43
+  flow10        43  0.33  +1.98  +1.60
+  flow60        43  0.35  +2.14  +1.88
+  lead1         42  0.40  +1.39  +1.18
+  lead5         42  0.24  +1.14  +0.91
+  imbalance     30  0.33  +2.03  +1.81
+  price_band    51  0.39  +2.18  +1.99
+  late_lock      1  0.00  +0.00  -0.05
+  coherence      4  0.75  +1.22  +1.20
+
+coherence:
+  {'fam': 'coherence', 'params': {'theta': 0}, 'dur': 'pair', 'orders': 118, 'contracts': 13278.99, 'paired': 3327.81, 'usd_reb': 437.03, 't_reb': 0.71, 'usd_base': 340.93, 't_base': 0.56}
+  {'fam': 'coherence', 'params': {'theta': 1}, 'dur': 'pair', 'orders': 57, 'contracts': 5520.35, 'paired': 997.73, 'usd_reb': 547.36, 't_reb': 1.1, 'usd_base': 498.93, 't_base': 1.01}
+  {'fam': 'coherence', 'params': {'theta': 2}, 'dur': 'pair', 'orders': 19, 'contracts': 1447.44, 'paired': 231.2, 'usd_reb': -71.43, 't_reb': -0.49, 'usd_base': -86.12, 't_base': -0.58}
+  {'fam': 'coherence', 'params': {'theta': 3}, 'dur': 'pair', 'orders': 5, 'contracts': 403.17, 'paired': 0.0, 'usd_reb': 129.45, 't_reb': 1.22, 'usd_base': 126.22, 't_base': 1.2}
+
+replication: top-decile cells on DESIGN2 (42), 32 testable on DEV+SPENT: share positive there 0.31, mean t -0.48
+rank correlation of t (DESIGN2 vs DEV+SPENT) over 322 cells: +0.03

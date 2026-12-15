@@ -1,0 +1,44 @@
+--- follow taker flow, 15m windows
+flow10>=1000 follow, tte>=20                   cap  100 | D2 fills  625 gross  +2.71c t_reb +0.99 | DEV+SP fills  223 gross  +2.84c t_reb +0.60 | POOLED 317 blocks: reb $  +1641 ($  +497/day) t +1.16 | base $   +893 t +0.63
+flow10>=2000 follow, tte>=20                   cap  100 | D2 fills  594 gross  +4.44c t_reb +1.98 | DEV+SP fills  190 gross  +5.31c t_reb +1.46 | POOLED 317 blocks: reb $  +2816 ($  +853/day) t +2.43 | base $  +2298 t +1.99
+flow10>=3000 follow, tte>=20                   cap  100 | D2 fills  444 gross  +3.34c t_reb +1.50 | DEV+SP fills  144 gross  +8.27c t_reb +1.98 | POOLED 317 blocks: reb $  +2088 ($  +632/day) t +2.33 | base $  +1767 t +1.97
+flow10>=5000 follow, tte>=20                   cap  100 | D2 fills  197 gross  +2.68c t_reb +0.94 | DEV+SP fills   62 gross +11.05c t_reb +1.99 | POOLED 317 blocks: reb $   +959 ($  +290/day) t +1.87 | base $   +826 t +1.62
+flow60>=2000 follow, tte>=20                   cap  100 | D2 fills  631 gross  +5.49c t_reb +1.65 | DEV+SP fills  224 gross  +2.65c t_reb +0.42 | POOLED 317 blocks: reb $  +3045 ($  +922/day) t +1.65 | base $  +2305 t +1.25
+flow60>=3000 follow, tte>=20                   cap  100 | D2 fills  615 gross  +7.39c t_reb +2.40 | DEV+SP fills  203 gross  -1.29c t_reb -0.31 | POOLED 317 blocks: reb $  +3345 ($ +1013/day) t +1.91 | base $  +2711 t +1.55
+flow60>=5000 follow, tte>=20                   cap  100 | D2 fills  543 gross  +6.33c t_reb +2.14 | DEV+SP fills  156 gross +10.64c t_reb +1.65 | POOLED 317 blocks: reb $  +4021 ($ +1218/day) t +2.69 | base $  +3582 t +2.40
+flow60>=8000 follow, tte>=20                   cap  100 | D2 fills  316 gross  +8.71c t_reb +2.49 | DEV+SP fills   72 gross +17.52c t_reb +2.05 | POOLED 317 blocks: reb $  +3149 ($  +954/day) t +3.15 | base $  +2951 t +2.97
+flow60>=12000 follow, tte>=20                  cap  100 | D2 fills   99 gross  -3.67c t_reb -0.80 | DEV+SP fills   37 gross +33.47c t_reb +2.07 | POOLED 317 blocks: reb $   +594 ($  +180/day) t +0.96 | base $   +526 t +0.85
+--- same on 5m windows
+flow10>=2000 follow 5m                         cap  100 | D2 fills 1767 gross  -1.39c t_reb -1.50 | DEV+SP fills  614 gross  -3.86c t_reb -1.93 | POOLED 317 blocks: reb $  -4859 ($ -1471/day) t -2.28 | base $  -6758 t -3.18
+flow60>=5000 follow 5m                         cap  100 | D2 fills 1701 gross  -1.58c t_reb -1.17 | DEV+SP fills  570 gross  -1.82c t_reb -0.83 | POOLED 317 blocks: reb $  -3828 ($ -1159/day) t -1.42 | base $  -5455 t -2.03
+flow60>=8000 follow 5m                         cap  100 | D2 fills 1334 gross  -0.83c t_reb -0.66 | DEV+SP fills  466 gross  -1.63c t_reb -0.70 | POOLED 317 blocks: reb $  -1975 ($  -598/day) t -0.91 | base $  -3040 t -1.41
+--- size and frequency, flow60>=5000 follow 15m
+flow60>=5000 follow, max 1/window              cap  100 | D2 fills  187 gross  +7.65c t_reb +2.32 | DEV+SP fills   60 gross  +8.18c t_reb +1.19 | POOLED 317 blocks: reb $  +1561 ($  +473/day) t +2.60 | base $  +1394 t +2.32
+flow60>=5000 follow, max 3/window              cap  100 | D2 fills  543 gross  +6.33c t_reb +2.14 | DEV+SP fills  156 gross +10.64c t_reb +1.65 | POOLED 317 blocks: reb $  +4021 ($ +1218/day) t +2.69 | base $  +3582 t +2.40
+flow60>=5000 follow, max 10/window             cap  100 | D2 fills 1401 gross  +4.61c t_reb +1.78 | DEV+SP fills  368 gross +11.00c t_reb +1.96 | POOLED 317 blocks: reb $  +8166 ($ +2473/day) t +2.52 | base $  +7126 t +2.21
+flow60>=5000 follow, max 1/window              cap  500 | D2 fills  187 gross  +6.77c t_reb +2.06 | DEV+SP fills   60 gross +10.87c t_reb +1.28 | POOLED 317 blocks: reb $  +4933 ($ +1494/day) t +2.41 | base $  +4455 t +2.19
+flow60>=5000 follow, max 3/window              cap  500 | D2 fills  543 gross  +5.04c t_reb +1.80 | DEV+SP fills  156 gross +10.63c t_reb +1.55 | POOLED 317 blocks: reb $ +11380 ($ +3446/day) t +2.36 | base $ +10063 t +2.09
+flow60>=5000 follow, max 10/window             cap  500 | D2 fills 1401 gross  +3.93c t_reb +1.60 | DEV+SP fills  368 gross  +9.72c t_reb +1.82 | POOLED 317 blocks: reb $ +23723 ($ +7184/day) t +2.30 | base $ +20560 t +2.00
+flow60>=5000 follow, max 1/window              cap 2000 | D2 fills  187 gross  +3.78c t_reb +0.95 | DEV+SP fills   60 gross  +8.78c t_reb +0.94 | POOLED 317 blocks: reb $  +5939 ($ +1799/day) t +1.33 | base $  +5121 t +1.15
+flow60>=5000 follow, max 3/window              cap 2000 | D2 fills  543 gross  +3.05c t_reb +1.15 | DEV+SP fills  156 gross  +9.26c t_reb +1.35 | POOLED 317 blocks: reb $ +15327 ($ +4641/day) t +1.73 | base $ +13041 t +1.47
+flow60>=5000 follow, max 10/window             cap 2000 | D2 fills 1401 gross  +2.79c t_reb +1.25 | DEV+SP fills  368 gross  +6.25c t_reb +1.39 | POOLED 317 blocks: reb $ +32074 ($ +9713/day) t +1.77 | base $ +26581 t +1.47
+--- buy the favourite late, 5m windows (one order per window)
+favourite 70-95, tte 30-120                    cap  100 | D2 fills  418 gross  -0.72c t_reb -0.57 | DEV+SP fills  164 gross  +3.43c t_reb +1.15 | POOLED 317 blocks: reb $    +44 ($   +13/day) t +0.06 | base $   -259 t -0.37
+favourite 70-95, tte 60-120                    cap  100 | D2 fills  416 gross  -0.81c t_reb -0.62 | DEV+SP fills  162 gross  +3.26c t_reb +1.07 | POOLED 317 blocks: reb $    -12 ($    -4/day) t -0.02 | base $   -313 t -0.44
+favourite 70-95, tte 30-60                     cap  100 | D2 fills  159 gross  -2.31c t_reb -0.77 | DEV+SP fills   61 gross  +2.21c t_reb +0.38 | POOLED 317 blocks: reb $   -189 ($   -57/day) t -0.45 | base $   -276 t -0.66
+favourite 70-95, tte 120-300                   cap  100 | D2 fills  567 gross  +3.09c t_reb +1.31 | DEV+SP fills  209 gross  -6.61c t_reb -2.00 | POOLED 317 blocks: reb $   +161 ($   +49/day) t +0.14 | base $   -466 t -0.40
+favourite 80-95, tte 30-120                    cap  100 | D2 fills  417 gross  +0.59c t_reb +0.24 | DEV+SP fills  156 gross  +3.30c t_reb +1.26 | POOLED 317 blocks: reb $   +497 ($  +150/day) t +0.80 | base $   +248 t +0.40
+favourite 80-95, tte 60-120                    cap  100 | D2 fills  405 gross  +0.85c t_reb +0.41 | DEV+SP fills  150 gross  +3.17c t_reb +1.18 | POOLED 317 blocks: reb $   +563 ($  +171/day) t +0.92 | base $   +321 t +0.53
+favourite 80-95, tte 30-60                     cap  100 | D2 fills  159 gross  -1.66c t_reb -0.61 | DEV+SP fills   61 gross  -0.84c t_reb -0.21 | POOLED 317 blocks: reb $   -265 ($   -80/day) t -0.63 | base $   -345 t -0.83
+favourite 80-95, tte 120-300                   cap  100 | D2 fills  522 gross  +0.92c t_reb +0.35 | DEV+SP fills  185 gross  +3.64c t_reb +1.12 | POOLED 317 blocks: reb $   +802 ($  +243/day) t +0.88 | base $   +365 t +0.40
+favourite 85-95, tte 30-120                    cap  100 | D2 fills  414 gross  -1.44c t_reb -1.06 | DEV+SP fills  159 gross  +2.10c t_reb +0.85 | POOLED 317 blocks: reb $   -362 ($  -110/day) t -0.58 | base $   -576 t -0.92
+favourite 85-95, tte 60-120                    cap  100 | D2 fills  381 gross  -1.39c t_reb -0.99 | DEV+SP fills  144 gross  +1.49c t_reb +0.54 | POOLED 317 blocks: reb $   -386 ($  -117/day) t -0.64 | base $   -582 t -0.96
+favourite 85-95, tte 30-60                     cap  100 | D2 fills  166 gross  -0.76c t_reb -0.36 | DEV+SP fills   65 gross  -3.80c t_reb -0.78 | POOLED 317 blocks: reb $   -288 ($   -87/day) t -0.73 | base $   -361 t -0.91
+favourite 85-95, tte 120-300                   cap  100 | D2 fills  470 gross  +1.39c t_reb +0.76 | DEV+SP fills  155 gross  +0.39c t_reb +0.05 | POOLED 317 blocks: reb $   +511 ($  +155/day) t +0.69 | base $   +197 t +0.27
+favourite 90-97, tte 30-120                    cap  100 | D2 fills  463 gross  -1.49c t_reb -1.28 | DEV+SP fills  169 gross  +1.08c t_reb +0.53 | POOLED 317 blocks: reb $   -548 ($  -166/day) t -0.91 | base $   -727 t -1.21
+favourite 90-97, tte 60-120                    cap  100 | D2 fills  406 gross  -1.76c t_reb -1.39 | DEV+SP fills  140 gross  +2.32c t_reb +1.27 | POOLED 317 blocks: reb $   -436 ($  -132/day) t -0.78 | base $   -592 t -1.06
+favourite 90-97, tte 30-60                     cap  100 | D2 fills  212 gross  +0.39c t_reb +0.16 | DEV+SP fills   69 gross  -3.98c t_reb -0.99 | POOLED 317 blocks: reb $   -180 ($   -55/day) t -0.48 | base $   -245 t -0.66
+favourite 90-97, tte 120-300                   cap  100 | D2 fills  406 gross  +1.11c t_reb +0.71 | DEV+SP fills  133 gross  +0.63c t_reb +0.20 | POOLED 317 blocks: reb $   +423 ($  +128/day) t +0.71 | base $   +229 t +0.39
+--- favourite late, 15m windows
+favourite 80-95, tte 30-120                    cap  100 | D2 fills   95 gross  -0.45c t_reb -0.16 | DEV+SP fills   34 gross  +0.91c t_reb +0.10 | POOLED 317 blocks: reb $    -24 ($    -7/day) t -0.08 | base $    -69 t -0.23
+favourite 80-95, tte 120-300                   cap  100 | D2 fills  149 gross  -1.30c t_reb -0.50 | DEV+SP fills   51 gross  -2.51c t_reb -0.51 | POOLED 317 blocks: reb $   -298 ($   -90/day) t -0.69 | base $   -390 t -0.90

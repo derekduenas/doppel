@@ -1,0 +1,41 @@
+y values: [  0. 100.]
+
+== 1. P&L by day (rebated fee, cap 100, max 3 per window), 15m flow60 follow
+  >=5000 design2: 11-28 $-225  11-29 $+0  11-30 $+439  12-01 $+1945  12-02 $+576 | blocks with a trade 203/232, winning blocks 114, losing 89, best block $+260, worst $-202
+  >=5000 devspent: 11-25 $+202  11-26 $+1084 | blocks with a trade 64/85, winning blocks 33, losing 31, best block $+246, worst $-192
+  >=8000 design2: 11-28 $-82  11-29 $+0  11-30 $+296  12-01 $+1288  12-02 $+708 | blocks with a trade 133/232, winning blocks 83, losing 47, best block $+260, worst $-161
+  >=8000 devspent: 11-25 $+137  11-26 $+802 | blocks with a trade 34/85, winning blocks 18, losing 15, best block $+199, worst $-69
+
+== 2. Latency (ms from decision to arrival; fill only at the price seen or better)
+  lat   50 flow60>=5000: orders   747 fills   699 ( 94%) contracts    57999 gross  +7.26c/ct | reb $  +4021 t +2.69 | full fee $  +3582 t +2.40
+  lat   50 flow60>=8000: orders   417 fills   388 ( 93%) contracts    31623 gross +10.23c/ct | reb $  +3149 t +3.15 | full fee $  +2951 t +2.97
+  lat  250 flow60>=5000: orders   747 fills   657 ( 88%) contracts    55592 gross  +7.73c/ct | reb $  +4115 t +2.86 | full fee $  +3696 t +2.57
+  lat  250 flow60>=8000: orders   417 fills   359 ( 86%) contracts    30731 gross +10.87c/ct | reb $  +3257 t +3.23 | full fee $  +3063 t +3.05
+  lat 1000 flow60>=5000: orders   747 fills   563 ( 75%) contracts    48807 gross  +7.82c/ct | reb $  +3657 t +2.83 | full fee $  +3284 t +2.55
+  lat 1000 flow60>=8000: orders   417 fills   317 ( 76%) contracts    26984 gross  +9.89c/ct | reb $  +2594 t +2.76 | full fee $  +2422 t +2.58
+  lat 3000 flow60>=5000: orders   747 fills     0 (  0%) contracts        0 gross  +0.00c/ct | reb $     +0 t +0.00 | full fee $     +0 t +0.00
+  lat 3000 flow60>=8000: orders   417 fills     0 (  0%) contracts        0 gross  +0.00c/ct | reb $     +0 t +0.00 | full fee $     +0 t +0.00
+
+== 3. Markout instead of settlement: (mid H seconds after entry - price paid), pooled, block t
+  flow60>=5000 H= 10s: contracts   55578 markout -0.86c/ct (before fee ~0.5c rebated, ~1.6c full) t -4.20
+  flow60>=5000 H= 60s: contracts   50104 markout -0.97c/ct (before fee ~0.5c rebated, ~1.6c full) t -1.64
+  flow60>=5000 H=180s: contracts   43376 markout -0.43c/ct (before fee ~0.5c rebated, ~1.6c full) t -0.40
+  flow60>=8000 H= 10s: contracts   28911 markout -0.64c/ct (before fee ~0.5c rebated, ~1.6c full) t -2.60
+  flow60>=8000 H= 60s: contracts   24127 markout -1.67c/ct (before fee ~0.5c rebated, ~1.6c full) t -1.65
+  flow60>=8000 H=180s: contracts   18818 markout -0.57c/ct (before fee ~0.5c rebated, ~1.6c full) t -0.38
+
+== 4. Where it works (flow60>=5000, pooled)
+  mid 20-80                                  orders   512 fills   475 ( 93%) contracts    37670 gross +11.31c/ct | reb $  +4095 t +2.93 | full fee $  +3705 t +2.66
+  mid outside 20-80                          orders   648 fills   599 ( 92%) contracts    51018 gross  +3.15c/ct | reb $  +1508 t +1.41 | full fee $  +1279 t +1.20
+  first 5 min                                orders   367 fills   351 ( 96%) contracts    29343 gross  +9.49c/ct | reb $  +2663 t +2.18 | full fee $  +2380 t +1.95
+  middle 5 min                               orders   403 fills   380 ( 94%) contracts    32175 gross  +5.20c/ct | reb $  +1570 t +1.46 | full fee $  +1332 t +1.25
+  last 5 min                                 orders   520 fills   473 ( 91%) contracts    38914 gross  +0.16c/ct | reb $     -4 t -0.00 | full fee $   -161 t -0.19
+  price already moved >=3c with flow (60s)   orders   616 fills   564 ( 92%) contracts    46876 gross  +5.30c/ct | reb $  +2352 t +2.18 | full fee $  +2047 t +1.90
+  price moved <3c with flow (60s)            orders   608 fills   570 ( 94%) contracts    46907 gross  +8.24c/ct | reb $  +3698 t +2.64 | full fee $  +3310 t +2.37
+  buying the favourite (flow toward >50)     orders   554 fills   511 ( 92%) contracts    43006 gross  +2.34c/ct | reb $   +910 t +1.05 | full fee $   +690 t +0.80
+  buying the underdog                        orders   545 fills   513 ( 94%) contracts    42852 gross  +9.34c/ct | reb $  +3837 t +2.68 | full fee $  +3448 t +2.42
+
+== 5. Controls
+  price move only, dmid60 follow >=4c, 15m   orders   945 fills   872 ( 92%) contracts    75456 gross  -4.69c/ct | reb $  -3894 t -2.08 | full fee $  -4728 t -2.53
+  fade the flow (flow60>=5000)               orders   747 fills   695 ( 93%) contracts    62101 gross  -9.00c/ct | reb $  -5790 t -3.64 | full fee $  -6266 t -3.93
+  spread any (no tight filter) flow60>=5000  orders   747 fills   698 ( 93%) contracts    57950 gross  +7.16c/ct | reb $  +3962 t +2.66 | full fee $  +3523 t +2.37

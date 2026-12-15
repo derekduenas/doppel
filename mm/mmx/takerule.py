@@ -14,6 +14,10 @@ Fill models (what is there to hit on arrival):
           the snapshot's venue time and our arrival: takers who got there first are netted out;
           maker cancels in that gap are not (still optimistic about cancels).
   strict  the first snapshot received after arrival: only what nobody took or pulled.
+  verified  liquidity that provably existed at or after our arrival: what is still shown at that
+          price in the first snapshot after arrival, plus public prints on our side at that price
+          with venue time between our arrival (+ margin) and that snapshot's venue time. Quotes a
+          maker pulled in that gap without being hit are not counted.
 
 P&L per order = side * (settle * q - cost) - fee. Fee = THETA * sum(q * p * (1 - p)), rounded UP to
 a whole cent per order (rounding direction unverified); rebated tier pays 30% of the rounded fee.
@@ -47,6 +51,39 @@ def feed_at(f: LeadFeed, t: np.ndarray) -> np.ndarray:
     return np.where(i >= 0, f.px[np.clip(i, 0, None)], np.nan)
 
 
+def verified_take(
+    b, tex, tpx, tq, tb, jn: int, s: int, px0: int, levels: int, cap: float,
+    arrive: int, margin_ms: int, t: int,
+) -> tuple[float, float, float]:  # fmt: skip
+    """Contracts, cost (cents) and sum q*p*(1-p) fillable under the `verified` model.
+
+    jn is the first snapshot received after arrival. Counted per price level from the best
+    seen at decision time out to `levels` cents through: size still shown at that price in
+    snapshot jn, plus prints on our side at that price with venue time in
+    (arrive + margin, venue time of snapshot jn]."""
+    q = cost = feesum = 0.0
+    if jn >= len(b.tw) or b.tw[jn] - t >= 1_500_000_000:
+        return q, cost, feesum
+    lag = b.tt_lag_ms[jn] if b.tt_lag_ms is not None else float("nan")
+    content = int(b.tw[jn]) + int((lag if math.isfinite(lag) else -50.0) * 1e6)
+    a, z = np.searchsorted(tex, [arrive + margin_ms * 1_000_000, content], side="right")
+    npx = b.ask_px[jn] if s > 0 else b.bid_px[jn]
+    nq = b.ask_qty[jn] if s > 0 else b.bid_qty[jn]
+    room = cap
+    for step in range(levels + 1):
+        px_l = px0 + s * step
+        if not 1 <= px_l <= 99 or room <= 0:
+            break
+        still = float(nq[npx == px_l].sum())
+        hit = (tpx[a:z] == px_l) & (tb[a:z] == (s > 0))
+        take = min(room, still + float(tq[a:z][hit].sum()))
+        q += take
+        cost += take * px_l
+        feesum += take * (px_l / 100) * (1 - px_l / 100)
+        room -= take
+    return q, cost, feesum
+
+
 def run_rule(
     cache: Cache,
     tracks: dict,
@@ -60,6 +97,7 @@ def run_rule(
     model: str = "optim",
     cap: float = 100.0,
     levels: int = 0,
+    margin_ms: int = 0,
 ) -> dict[str, np.ndarray]:
     brti = cache.brti_raw(t0 - 3600, t1 + 3600)
     rows: list[tuple] = []
@@ -97,34 +135,51 @@ def run_rule(
             limit = px0 + s * levels
             arrive = t + lat_ms * 1_000_000
             j = int(np.searchsorted(b.tw, arrive, side="right")) - 1
-            if model == "strict":
-                j += 1
-            lpx = b.ask_px[j] if s > 0 else b.bid_px[j]
-            lq = b.ask_qty[j] if s > 0 else b.bid_qty[j]
             shown0 = float((b.ask_qty if s > 0 else b.bid_qty)[i[k], 0])
             q = cost = feesum = 0.0
-            if j < len(b.tw) and b.tw[j] - t < 1_500_000_000:
-                room = cap
-                for px_l, q_l in zip(lpx, lq, strict=True):
-                    px_l = int(px_l)
-                    if px_l <= 0 or room <= 0:
-                        break
-                    if (s > 0 and px_l > limit) or (s < 0 and px_l < limit):
-                        break
-                    avail = float(q_l)
-                    if model == "race":
-                        lag = b.tt_lag_ms[j]
-                        content = b.tw[j] + int(
-                            (lag if math.isfinite(lag) else -50.0) * 1e6
-                        )
-                        a, z = np.searchsorted(tex, [content, arrive], side="right")
-                        m = (tpx[a:z] == px_l) & (tb[a:z] == (s > 0))
-                        avail -= float(tq[a:z][m].sum())
-                    take = min(room, max(avail, 0.0))
-                    q += take
-                    cost += take * px_l
-                    feesum += take * (px_l / 100) * (1 - px_l / 100)
-                    room -= take
+            if model == "verified":
+                q, cost, feesum = verified_take(
+                    b,
+                    tex,
+                    tpx,
+                    tq,
+                    tb,
+                    j + 1,
+                    s,
+                    px0,
+                    levels,
+                    cap,
+                    arrive,
+                    margin_ms,
+                    t,
+                )
+            else:
+                if model == "strict":
+                    j += 1
+                if j < len(b.tw) and b.tw[j] - t < 1_500_000_000:
+                    lpx = b.ask_px[j] if s > 0 else b.bid_px[j]
+                    lq = b.ask_qty[j] if s > 0 else b.bid_qty[j]
+                    room = cap
+                    for px_l, q_l in zip(lpx, lq, strict=True):
+                        px_l = int(px_l)
+                        if px_l <= 0 or room <= 0:
+                            break
+                        if (s > 0 and px_l > limit) or (s < 0 and px_l < limit):
+                            break
+                        avail = float(q_l)
+                        if model == "race":
+                            lag = b.tt_lag_ms[j]
+                            content = b.tw[j] + int(
+                                (lag if math.isfinite(lag) else -50.0) * 1e6
+                            )
+                            a, z = np.searchsorted(tex, [content, arrive], side="right")
+                            m = (tpx[a:z] == px_l) & (tb[a:z] == (s > 0))
+                            avail -= float(tq[a:z][m].sum())
+                        take = min(room, max(avail, 0.0))
+                        q += take
+                        cost += take * px_l
+                        feesum += take * (px_l / 100) * (1 - px_l / 100)
+                        room -= take
             fee = (
                 math.ceil(THETA * feesum * 100 - 1e-9) if q > 0 else 0.0
             )  # cents per order
@@ -141,6 +196,23 @@ def run_rule(
             )  # fmt: skip
     a = np.array(rows, dtype=float).reshape(-1, len(COLS))
     return dict(zip(COLS, a.T, strict=True))
+
+
+def block_t(
+    r: dict[str, np.ndarray], m: np.ndarray, n_blocks: int, fee_w: float
+) -> dict:
+    """P&L per 15-minute block (5m and 15m windows pooled) and its t-score over all blocks."""
+    pnl = (r["gross"] - fee_w * r["fee"]) * m / 100.0
+    blk = (r["t"] // (900 * NS)).astype(np.int64)
+    _, inv = np.unique(blk, return_inverse=True)
+    per = np.bincount(inv, weights=pnl)
+    per = np.concatenate([per, np.zeros(max(n_blocks - len(per), 0))])
+    sd = per.std(ddof=1)
+    return {
+        "usd": float(per.sum()),
+        "t": float(per.mean() / (sd / math.sqrt(len(per)))) if sd > 0 else 0.0,
+        "n_blocks": len(per),
+    }
 
 
 def summarize(r: dict[str, np.ndarray], days: float, m: np.ndarray) -> str:
