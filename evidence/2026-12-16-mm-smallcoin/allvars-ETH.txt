@@ -1,0 +1,57 @@
+ETH DESIGN, SIMULATION on tape proxies. 225 windows, 28,908 decision rows; fit on first 17,305 rows (135 windows), tested on last 11,603 rows (90 windows).
+
+1. Does the model beat the market price at predicting the outcome? (test windows; Brier, lower is better)
+  market mid               Brier 0.2029   vs market +0.0000 (t +nan)
+  mid recalibrated         Brier 0.2013   vs market -0.0017 (t -0.6)
+  all variables, linear    Brier 0.2004   vs market -0.0025 (t -0.8)
+  all variables, trees     Brier 0.2097   vs market +0.0067 (t +0.8)
+
+   largest linear weights (standardised):  lgm +0.82, z +0.43, kvol30 -0.10, kf30 -0.10, kf30_x_m +0.07, btc30 -0.06, r30 +0.05, vol +0.04
+
+2. TAKER with "all variables, linear": buy when model value beats the next real taker price by fee + margin. Cents per contract, 1 lot per signal.
+   margin c    set  signals  windows   to settlement (t)   to mid 60 s later (t)
+          0    fit   13,235      135       +4.05 ( +1.3)           -1.47 ( -4.5)
+          0   TEST    9,005       90       +3.31 ( +0.9)           -0.84 ( -2.2)
+          1    fit   10,543      135       +4.58 ( +1.3)           -1.46 ( -3.9)
+          1   TEST    7,175       90       +4.02 ( +0.9)           -0.73 ( -1.7)
+          2    fit    8,019      135       +4.80 ( +1.2)           -1.52 ( -3.5)
+          2   TEST    5,463       90       +4.44 ( +1.0)           -0.82 ( -1.6)
+          4    fit    4,087      131       +3.42 ( +0.7)           -1.54 ( -2.5)
+          4   TEST    2,747       89       +4.46 ( +0.8)           -0.64 ( -0.9)
+
+3. MAKER with "all variables, linear": rest at the bid (or ask) proxy on the side the model favours by the margin; filled only if traded through within 30 s; fee 0.
+   margin c    set   quotes   filled  windows   to settlement (t)   to mid 60 s later (t)
+        any    fit   34,610   28,730      135       -1.38 ( -9.0)           -1.23 (-24.4)
+        any   TEST   23,206   19,038       90       -1.53 ( -6.8)           -1.33 (-22.7)
+          0    fit   17,105   13,967      135       +3.66 ( +1.4)           -1.02 ( -3.6)
+          0   TEST   11,485    9,224       90       +3.35 ( +1.0)           -0.62 ( -1.8)
+          1    fit   15,342   12,472      135       +3.95 ( +1.3)           -1.09 ( -3.4)
+          1   TEST   10,311    8,266       90       +3.91 ( +1.0)           -0.63 ( -1.7)
+          2    fit   12,763   10,362      135       +4.69 ( +1.4)           -1.02 ( -2.9)
+          2   TEST    8,539    6,825       90       +4.36 ( +1.0)           -0.57 ( -1.3)
+          4    fit    8,078    6,473      134       +5.36 ( +1.3)           -1.20 ( -2.6)
+          4   TEST    5,545    4,402       90       +4.96 ( +1.0)           -0.54 ( -1.1)
+
+2. TAKER with "all variables, trees": buy when model value beats the next real taker price by fee + margin. Cents per contract, 1 lot per signal.
+   margin c    set  signals  windows   to settlement (t)   to mid 60 s later (t)
+          0    fit   15,731      135      +13.18 ( +6.1)           -0.82 ( -2.8)
+          0   TEST   10,680       90       +1.46 ( +0.4)           -1.20 ( -3.4)
+          1    fit   14,559      135      +14.00 ( +6.1)           -0.80 ( -2.6)
+          1   TEST    9,836       90       +1.56 ( +0.4)           -1.24 ( -3.3)
+          2    fit   13,296      135      +15.03 ( +6.2)           -0.76 ( -2.4)
+          2   TEST    9,003       90       +1.78 ( +0.4)           -1.25 ( -3.1)
+          4    fit   10,992      135      +16.99 ( +6.3)           -0.64 ( -1.9)
+          4   TEST    7,584       90       +1.30 ( +0.3)           -1.21 ( -2.7)
+
+3. MAKER with "all variables, trees": rest at the bid (or ask) proxy on the side the model favours by the margin; filled only if traded through within 30 s; fee 0.
+   margin c    set   quotes   filled  windows   to settlement (t)   to mid 60 s later (t)
+        any    fit   34,610   28,730      135       -1.38 ( -9.0)           -1.23 (-24.4)
+        any   TEST   23,206   19,038       90       -1.53 ( -6.8)           -1.33 (-22.7)
+          0    fit   17,238   14,215      135      +12.63 ( +6.2)           -0.44 ( -1.6)
+          0   TEST   11,564    9,443       90       +1.19 ( +0.4)           -0.95 ( -2.7)
+          1    fit   16,498   13,582      135      +13.11 ( +6.0)           -0.41 ( -1.4)
+          1   TEST   11,052    9,017       90       +1.52 ( +0.4)           -0.91 ( -2.5)
+          2    fit   15,337   12,609      135      +13.94 ( +6.0)           -0.40 ( -1.3)
+          2   TEST   10,279    8,397       90       +1.73 ( +0.5)           -0.93 ( -2.4)
+          4    fit   13,003   10,672      135      +15.66 ( +6.1)           -0.29 ( -0.9)
+          4   TEST    8,785    7,187       90       +2.07 ( +0.5)           -0.84 ( -2.0)

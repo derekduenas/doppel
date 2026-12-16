@@ -1,0 +1,34 @@
+ETH DESIGN: 225 windows, 48% settled yes. MEASUREMENT.
+
+1. Calibration: share settling yes against the price (t by window)
+         price    rows  windows  mean price  settled yes       gap c (t)
+   0.05-0.20     3,535      130        12.4         11.0     -1.43 (-0.5)
+   0.20-0.35     4,816      163        27.9         24.8     -3.11 (-0.8)
+   0.35-0.50     5,795      202        42.6         38.5     -4.08 (-1.0)
+   0.50-0.65     5,879      205        57.3         53.0     -4.31 (-1.0)
+   0.65-0.80     4,860      168        72.1         66.0     -6.15 (-1.3)
+   0.80-0.95     4,023      136        87.5         85.1     -2.34 (-0.6)
+
+2. Buy the favourite as a taker (yes above the price shown, no below 1 - price), cents per contract after fee, by time left
+   favourite at  time left s    rows  windows   to settlement (t)
+    0.55-0.65      60-240       510       76       -6.60 ( -1.4)
+    0.55-0.65     240-480     1,469      121       -8.38 ( -2.2)
+    0.55-0.65     480-880     5,562      219       -0.64 ( -0.2)
+    0.55-0.65      60-880     7,541      220       -2.55 ( -1.1)
+    0.65-0.75      60-240       574       91       -7.84 ( -1.6)
+    0.65-0.75     240-480     1,783      159       -3.16 ( -0.8)
+    0.65-0.75     480-880     4,387      221       -3.33 ( -1.0)
+    0.65-0.75      60-880     6,744      225       -3.67 ( -1.3)
+    0.75-0.85      60-240       736      117       -4.38 ( -1.1)
+    0.75-0.85     240-480     2,106      172       -2.63 ( -0.7)
+    0.75-0.85     480-880     2,646      166       -1.70 ( -0.4)
+    0.75-0.85      60-880     5,488      223       -2.42 ( -0.8)
+    0.85-0.95      60-240     1,246      151       -2.25 ( -0.7)
+    0.85-0.95     240-480     2,419      168       -0.27 ( -0.1)
+    0.85-0.95     480-880     1,315       82       -0.27 ( -0.1)
+    0.85-0.95      60-880     4,980      221       -0.77 ( -0.3)
+
+3. Model value from spot, strike, volatility and time left (no market price used) against the market, by time left: Brier
+    60-240  market 0.0924  model 0.0928  model minus market +0.0005 (t +0.2)
+   240-480  market 0.1445  model 0.1443  model minus market -0.0002 (t -0.1)
+   480-880  market 0.2072  model 0.2062  model minus market -0.0010 (t -0.6)
