@@ -1,0 +1,62 @@
+DESIGN2 rows 61167, days 5; SIMULATION, walk-forward by day
+
+=== set three: whole-period fit, per 1 sd of each term (t clustered by 15-minute block)
+  mom300:+0.093(t+1.4)  ls:-0.178(t-1.1)  ls5:+0.190(t+1.5)
+
+lin / three: test rows 54092, blocks 203; log loss market 0.5482, model 0.5533 (t of the gain -1.55)
+  margin orders fills contracts gross c/ct $ full fee      t $ rebated      t  days(full fee)
+       1   1644  1428    124167       1.55        276   0.11      1428   0.58  [0, -52, 1076, 23, -770]
+       2   1339  1161     98621       0.12      -1088  -0.54      -246  -0.12  [0, -366, -987, 240, 24]
+       3    447   404     33755      -0.73       -723  -0.57      -389  -0.31  [0, -686, -345, 334, -26]
+       5    378   348     29776       0.45       -256  -0.24        17   0.02  [0, -310, 13, 0, 42]
+
+=== set base: whole-period fit, per 1 sd of each term (t clustered by 15-minute block)
+  gap:+0.126(t+1.5)  cross:+0.030(t+0.7)  mom60:+0.035(t+1.1)  mom300:+0.090(t+1.4)  flow60:+0.052(t+1.3)  flow10:+0.003(t+0.4)  dm30:+0.001(t+0.0)  imb:+0.007(t+0.5)  ls:-0.189(t-1.1)  ls5:+0.262(t+2.0)  lslate:-0.008(t-0.2)
+
+lin / base: test rows 54092, blocks 203; log loss market 0.5482, model 0.5590 (t of the gain -2.48)
+  margin orders fills contracts gross c/ct $ full fee      t $ rebated      t  days(full fee)
+       1   2190  1830    152022       0.22      -1776  -0.69      -300  -0.12  [0, -347, -2002, 380, 192]
+       2   1802  1498    123523      -1.37      -3421  -1.42     -2213  -0.92  [0, -260, -2909, -332, 80]
+       3   1533  1272    101860       0.12      -1323  -0.60      -308  -0.14  [0, -311, -2264, 219, 1033]
+       5   1179   987     78704       0.30       -853  -0.47       -91  -0.05  [0, -862, -414, 126, 298]
+
+gbm / base: test rows 54092, blocks 203; log loss market 0.5482, model 0.5868 (t of the gain -2.92)
+  margin orders fills contracts gross c/ct $ full fee      t $ rebated      t  days(full fee)
+       1   2416  2092    186450      -0.83      -4374  -1.34     -2397  -0.73  [0, 703, -1570, -271, -3237]
+       2   2329  2008    180109      -1.26      -4950  -1.54     -3072  -0.95  [0, 406, -948, -535, -3873]
+       3   2146  1869    166429      -0.86      -3885  -1.28     -2168  -0.72  [0, 501, -1017, -476, -2893]
+       5   1731  1524    134811      -0.56      -2758  -0.99     -1353  -0.48  [0, 306, -1323, -262, -1478]
+
+=== set flow: whole-period fit, per 1 sd of each term (t clustered by 15-minute block)
+  bofi1:-0.000(t-0.0)  bofi5:+0.039(t+1.9)  bofi30:+0.068(t+2.2)  bofi120:-0.095(t-1.6)  sv5:-0.010(t-0.6)  br1:+0.029(t+1.5)  br5:-0.096(t-1.7)  br30:-0.054(t-2.1)  br120:+0.072(t+1.5)  hofi5:+0.024(t+1.2)  hofi30:+0.049(t+1.4)  hlead5:+0.003(t+0.4)  cbr5:+0.074(t+1.5)  bdev:+0.040(t+1.0)
+
+lin / flow: test rows 54092, blocks 203; log loss market 0.5482, model 0.5487 (t of the gain -0.55)
+  margin orders fills contracts gross c/ct $ full fee      t $ rebated      t  days(full fee)
+       1   1899  1614    136306       2.63       1581   0.64      2985   1.20  [0, -565, -258, 563, 1841]
+       2   1437  1190     99523       1.14       -349  -0.16       692   0.32  [0, -920, -298, 652, 216]
+       3   1066   864     68893       0.06       -995  -0.58      -269  -0.16  [0, -497, -753, 186, 68]
+       5    563   448     34150      -1.80      -1113  -1.16      -765  -0.80  [0, -219, -963, -60, 130]
+
+gbm / flow: test rows 54092, blocks 203; log loss market 0.5482, model 0.5764 (t of the gain -2.40)
+  margin orders fills contracts gross c/ct $ full fee      t $ rebated      t  days(full fee)
+       1   2433  2086    183261      -0.85      -4423  -1.31     -2421  -0.72  [0, 444, -1215, -72, -3580]
+       2   2420  2101    184183      -1.63      -5840  -1.70     -3859  -1.12  [0, 162, -1647, -169, -4186]
+       3   2351  2045    179581      -1.52      -5401  -1.67     -3532  -1.09  [0, 83, -2129, 191, -3547]
+       5   1703  1498    131889      -0.77      -2927  -1.14     -1586  -0.62  [0, 383, -2030, 372, -1651]
+
+=== set all: whole-period fit, per 1 sd of each term (t clustered by 15-minute block)
+  gap:+0.135(t+1.6)  cross:+0.029(t+0.7)  mom60:-0.001(t-0.0)  mom300:+0.101(t+1.5)  flow60:+0.051(t+1.3)  flow10:+0.003(t+0.4)  dm30:-0.022(t-0.3)  imb:+0.007(t+0.5)  ls:-0.187(t-1.1)  ls5:+0.274(t+2.1)  lslate:+0.007(t+0.2)  bofi1:+0.004(t+0.2)  bofi5:+0.042(t+2.0)  bofi30:+0.072(t+2.3)  bofi120:-0.110(t-1.8)  sv5:-0.012(t-0.7)  br1:+0.037(t+1.7)  br5:-0.094(t-1.7)  br30:-0.046(t-0.8)  br120:+0.053(t+1.0)  hofi5:+0.026(t+1.4)  hofi30:+0.053(t+1.5)  hlead5:+0.006(t+0.6)  cbr5:+0.066(t+1.3)  bdev:+0.046(t+1.1)
+
+lin / all: test rows 54092, blocks 203; log loss market 0.5482, model 0.5592 (t of the gain -2.50)
+  margin orders fills contracts gross c/ct $ full fee      t $ rebated      t  days(full fee)
+       1   2379  2020    170017       0.38      -1913  -0.70      -116  -0.04  [0, -1168, -1594, 394, 456]
+       2   2220  1894    157669       1.56        116   0.04      1759   0.68  [0, -544, -1136, 207, 1588]
+       3   2005  1705    140204       1.77        388   0.16      1853   0.75  [0, -804, -900, 699, 1393]
+       5   1584  1316    105156       2.17        747   0.35      1818   0.85  [0, -875, 220, 573, 829]
+
+gbm / all: test rows 54092, blocks 203; log loss market 0.5482, model 0.5839 (t of the gain -2.87)
+  margin orders fills contracts gross c/ct $ full fee      t $ rebated      t  days(full fee)
+       1   2432  2103    184401      -1.96      -6483  -1.95     -4480  -1.35  [0, 347, -1462, -669, -4699]
+       2   2410  2086    184148      -2.03      -6517  -1.95     -4568  -1.37  [0, 325, -1733, -853, -4255]
+       3   2317  2018    177317      -1.95      -6069  -1.91     -4241  -1.34  [0, 631, -2092, -982, -3626]
+       5   1843  1598    140452      -1.89      -4689  -1.68     -3264  -1.17  [0, -161, -2240, -411, -1877]
