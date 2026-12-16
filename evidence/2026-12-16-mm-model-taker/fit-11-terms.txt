@@ -1,0 +1,23 @@
+features: ['gap', 'cross', 'mom60', 'mom300', 'flow60', 'flow10', 'dm30', 'imb', 'ls', 'ls5', 'lslate']
+
+design2: 61989 rows, 232 blocks. log loss: market 0.5421, model (in sample) 0.5390
+  const:+0.096(t+0.9)  gap:+0.755(t+1.6)  cross:+0.243(t+0.8)  mom60:+0.058(t+1.1)  mom300:+0.164(t+1.4)  flow60:+0.056(t+1.4)  flow10:+0.010(t+0.5)  dm30:+0.010(t+0.2)  imb:+0.008(t+0.4)  ls:-0.231(t-1.2)  ls5:+0.458(t+2.1)  lslate:-0.067(t-0.3)
+
+devspent: 22370 rows, 85 blocks. log loss: market 0.5381, model (in sample) 0.5314
+  const:+0.100(t+0.6)  gap:-0.561(t-0.9)  cross:+1.057(t+2.5)  mom60:+0.075(t+0.9)  mom300:+0.498(t+2.0)  flow60:+0.064(t+1.0)  flow10:-0.082(t-2.1)  dm30:-0.036(t-0.5)  imb:-0.009(t-0.2)  ls:-0.302(t-0.9)  ls5:+0.486(t+1.2)  lslate:+0.315(t+0.8)
+
+pooled: 84359 rows, 317 blocks. log loss: market 0.5410, model (in sample) 0.5379
+  const:+0.094(t+1.1)  gap:+0.399(t+1.1)  cross:+0.466(t+1.9)  mom60:+0.056(t+1.2)  mom300:+0.235(t+2.3)  flow60:+0.059(t+1.7)  flow10:-0.014(t-0.8)  dm30:-0.002(t-0.1)  imb:+0.005(t+0.3)  ls:-0.247(t-1.4)  ls5:+0.455(t+2.4)  lslate:+0.011(t+0.1)
+
+Out of period: coefficients from the OTHER design period. Orders: buy when model - ask - fee >= margin (cents), sell when bid - model - fee >= margin.
+fit on    trade on  margin orders fills contracts gross c/ct $ full fee t full $ rebated  t reb  days(full)   | log loss mkt / model
+devspent  design2      0.5   2691  2352    204779       2.68       2370   0.65      4550   1.24  [1009, 980, 498, 442, -560]   | 0.5421 / 0.5440
+devspent  design2        1   2597  2285    198425       2.72       2416   0.67      4500   1.25  [1480, 1268, -272, 1109, -1169]   | 0.5421 / 0.5440
+devspent  design2        2   2323  2067    176320       2.30       1483   0.46      3280   1.01  [1444, 966, -548, 1247, -1627]   | 0.5421 / 0.5440
+devspent  design2        3   1898  1668    140380       2.61       1671   0.58      3067   1.06  [1361, 995, -409, 930, -1205]   | 0.5421 / 0.5440
+devspent  design2        5    963   853     68512       1.91        375   0.20      1028   0.54  [1037, 903, -1540, 1222, -1246]   | 0.5421 / 0.5440
+design2   devspent     0.5    982   812     64165       0.51       -624  -0.31        42   0.02  [-624]   | 0.5381 / 0.5359
+design2   devspent       1    935   775     59587       0.81       -376  -0.19       223   0.12  [-376]   | 0.5381 / 0.5359
+design2   devspent       2    757   608     44311       3.98       1129   0.74      1574   1.04  [1129]   | 0.5381 / 0.5359
+design2   devspent       3    556   436     30677       4.50        953   0.88      1252   1.15  [953]   | 0.5381 / 0.5359
+design2   devspent       5    194   139      9309       9.21        726   1.28       818   1.44  [726]   | 0.5381 / 0.5359

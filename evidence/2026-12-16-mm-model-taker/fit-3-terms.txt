@@ -1,0 +1,23 @@
+features: ['mom300', 'ls', 'ls5']
+
+design2: 61989 rows, 232 blocks. log loss: market 0.5421, model (in sample) 0.5401
+  const:+0.089(t+0.9)  mom300:+0.170(t+1.5)  ls:-0.214(t-1.1)  ls5:+0.327(t+1.5)
+
+devspent: 22370 rows, 85 blocks. log loss: market 0.5381, model (in sample) 0.5327
+  const:+0.097(t+0.6)  mom300:+0.486(t+2.0)  ls:-0.283(t-0.8)  ls5:+0.479(t+1.2)
+
+pooled: 84359 rows, 317 blocks. log loss: market 0.5410, model (in sample) 0.5385
+  const:+0.092(t+1.0)  mom300:+0.239(t+2.3)  ls:-0.225(t-1.3)  ls5:+0.360(t+1.9)
+
+Out of period: coefficients from the OTHER design period. Orders: buy when model - ask - fee >= margin (cents), sell when bid - model - fee >= margin.
+fit on    trade on  margin orders fills contracts gross c/ct $ full fee t full $ rebated  t reb  days(full)   | log loss mkt / model
+devspent  design2      0.5   2258  1938    164902       2.72       1919   0.57      3716   1.10  [1019, 1206, 1008, 941, -2255]   | 0.5421 / 0.5423
+devspent  design2        1   2168  1872    158875       3.48       3127   0.98      4810   1.51  [1279, 742, 1049, 1081, -1024]   | 0.5421 / 0.5423
+devspent  design2        2   1791  1528    127794       3.53       2773   1.09      3987   1.56  [578, 1231, 800, 365, -202]   | 0.5421 / 0.5423
+devspent  design2        3    642   586     48382       4.38       1439   0.96      1914   1.27  [422, 984, 161, 976, -1103]   | 0.5421 / 0.5423
+devspent  design2        5    511   480     40474       4.77       1382   1.02      1766   1.29  [344, 815, -283, 1037, -532]   | 0.5421 / 0.5423
+design2   devspent     0.5    757   641     49058       3.46        972   0.59      1481   0.89  [972]   | 0.5381 / 0.5345
+design2   devspent       1    639   546     39682       4.27       1153   0.83      1531   1.10  [1153]   | 0.5381 / 0.5345
+design2   devspent       2    169   146     12113       2.24         97   0.13       219   0.28  [97]   | 0.5381 / 0.5345
+design2   devspent       3    122   107      8123       5.82        361   0.53       439   0.65  [361]   | 0.5381 / 0.5345
+design2   devspent       5     46    38      2520      12.71        284   0.86       309   0.93  [284]   | 0.5381 / 0.5345
