@@ -1,0 +1,26 @@
+SIMULATED [cb] trig=coinbase period=design2 hours=61 flip=1 late=0s last60=False kappa=1.0 margin=2.0 cap=100; signals 11813 (4648/day); 15m+5m together; full 2027 fee
+  arrive  bound orders contracts  c/ct 5s     t  $/d 5s $/d 30s $/d 60s $/d settle     t days+  top1%
+    0 ms  upper   6805   537,662    +1.72 +11.6  +3,631  +2,363  +2,026     +2,346  +1.4 5/5      26%
+    0 ms prints   2853   198,770    -0.77  -3.2    -606    -565    -574        -59  -0.1 1/5   8563693741891100%
+    0 ms  lower   2430   187,655    -0.96  -3.8    -711    -610    -555        +90  +0.1 1/5   7672226459111103%
+   15 ms  upper   6044   477,281    +1.42  +9.3  +2,672  +1,727  +1,683     +1,697  +1.1 4/5      30%
+   15 ms prints   2455   184,838    -1.04  -4.1    -754    -644    -564        +49  +0.1 1/5   7525764009111102%
+   15 ms  lower   2332   180,956    -1.07  -4.1    -760    -632    -528        +95  +0.1 1/5   7308076459111103%
+   30 ms  upper   5288   417,078    +1.15  +7.1  +1,891  +1,278  +1,363     +1,397  +1.0 4/5      36%
+   30 ms prints   2372   180,835    -1.14  -4.7    -811    -604    -590       -177  -0.2 0/5   6953899509111102%
+   30 ms  lower   2281   178,137    -1.17  -4.8    -817    -610    -552       -149  -0.2 0/5   6738209559111102%
+   50 ms  upper   4314   339,335    +0.70  +3.9    +933    +649    +432     +1,084  +0.9 3/5      59%
+   50 ms prints   2303   177,458    -1.16  -4.8    -810    -670    -707       -370  -0.4 0/5   6968301809111102%
+   50 ms  lower   2229   175,291    -1.19  -4.8    -822    -692    -711       -399  -0.4 0/5   6750669859111102%
+   80 ms  upper   3118   246,495    -0.20  -0.9    -195    -252    -209        +82  +0.1 1/5   9869383008015000%
+   80 ms prints   2233   173,950    -1.29  -5.5    -884    -747    -770       -846  -0.9 0/5   6093444995291103%
+   80 ms  lower   2155   171,559    -1.30  -5.5    -880    -693    -736       -834  -0.9 0/5   5889457795291102%
+
+calibration: realised 5 s mid change in our direction (c) by predicted shift (c)
+  predicted    0-4      n   3779  mean predicted   3.57  realised  +3.24  ratio +0.91
+  predicted    4-6      n   7514  mean predicted   4.51  realised  +4.82  ratio +1.07
+  predicted    6-9      n    435  mean predicted   7.04  realised  +7.24  ratio +1.03
+  predicted    9-14     n     67  mean predicted  10.20  realised  +9.48  ratio +0.93
+  predicted   14-25     n      5  mean predicted  16.48  realised  +1.20  ratio +0.07
+  predicted   25-1e+09  n      2  mean predicted  30.97  realised  +0.00  ratio +0.00
+  slope through origin +1.014   by seconds left: 5-60s +0.00  60-120s +1.11  120-300s +1.03  300-900s +0.84

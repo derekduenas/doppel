@@ -1,0 +1,35 @@
+SIMULATED [last60] trig=binance period=design2 hours=61 flip=1 late=0s last60=True kappa=1.0 margin=2.0 cap=100; signals 11523 (4534/day); 15m+5m together; full 2027 fee
+  arrive  bound orders contracts  c/ct 5s     t  $/d 5s $/d 30s $/d 60s $/d settle     t days+  top1%
+  -50 ms  upper   7250   538,084    +4.09 +18.7  +8,650  +5,943  +4,661     +8,429  +5.8 5/5      15%
+  -50 ms prints   4788   297,653    +3.55 +13.7  +4,160  +2,309  +2,134     +3,813  +3.8 5/5      19%
+  -50 ms  lower   3891   275,679    +3.47 +12.9  +3,766  +2,036  +1,914     +3,076  +3.2 5/5      17%
+    0 ms  upper   6194   459,967    +3.80 +16.4  +6,871  +4,164  +3,382     +6,595  +4.9 5/5      15%
+    0 ms prints   3186   153,806    +3.07  +8.6  +1,855    +857    +906     +1,207  +1.8 5/5      28%
+    0 ms  lower   1703   117,790    +3.04  +7.6  +1,407    +561    +697       +927  +1.5 5/5      22%
+   30 ms  upper   5598   415,002    +3.63 +14.8  +5,931  +3,396  +2,764     +5,098  +4.0 5/5      16%
+   30 ms prints   2132    87,985    +2.83  +6.1    +980    +408    +406       +216  +0.4 5/5      34%
+   30 ms  lower    831    57,195    +2.66  +4.7    +598    +275    +353       +486  +1.1 5/5      24%
+   65 ms  upper   4290   317,374    +3.39 +12.7  +4,227  +2,356  +2,221     +3,561  +3.4 5/5      17%
+   65 ms prints    476    31,883    +1.57  +1.8    +196     +55     +79        +34  +0.1 4/5      38%
+   65 ms  lower    415    30,159    +1.65  +1.9    +196     +56     +78        +24  +0.1 4/5      38%
+   80 ms  upper   3516   257,365    +3.31 +11.7  +3,348  +1,954  +1,940     +2,127  +2.4 5/5      18%
+   80 ms prints    404    28,783    +1.65  +1.8    +186     +14     +71        +16  +0.1 4/5      40%
+   80 ms  lower    387    28,192    +1.60  +1.7    +177      +8     +70        -12  -0.0 4/5      35%
+   95 ms  upper   2769   199,899    +3.27 +10.2  +2,573  +1,472  +1,466     +1,577  +2.0 5/5      18%
+   95 ms prints    379    27,416    +1.46  +1.6    +157      +3     +45        -65  -0.2 4/5      39%
+   95 ms  lower    364    26,937    +1.45  +1.6    +154      +1     +45        -82  -0.3 4/5      40%
+  110 ms  upper   1975   143,637    +3.08  +8.6  +1,738    +911  +1,187     +1,470  +2.3 5/5      18%
+  110 ms prints    364    26,499    +1.44  +1.6    +150     +10      +4        -95  -0.3 4/5      42%
+  110 ms  lower    351    26,058    +1.45  +1.6    +148      +5      +3       -108  -0.4 4/5      42%
+  135 ms  upper   1006    73,217    +2.86  +5.6    +823    +520    +693       +669  +1.4 5/5      21%
+  135 ms prints    331    24,800    +0.96  +1.0     +94     -52     +26       -177  -0.7 3/5      67%
+  135 ms  lower    323    24,569    +0.98  +1.0     +95     -50     +25       -174  -0.6 3/5      66%
+
+calibration: realised 5 s mid change in our direction (c) by predicted shift (c)
+  predicted    0-4      n   4786  mean predicted   3.56  realised  +4.82  ratio +1.35
+  predicted    4-6      n   6109  mean predicted   4.33  realised  +6.45  ratio +1.49
+  predicted    6-9      n    398  mean predicted   7.25  realised +12.48  ratio +1.72
+  predicted    9-14     n    126  mean predicted  10.53  realised +14.04  ratio +1.33
+  predicted   14-25     n     22  mean predicted  16.71  realised +23.95  ratio +1.43
+  predicted   25-1e+09  n      2  mean predicted  25.53  realised  +8.00  ratio +0.31
+  slope through origin +1.458   by seconds left: 5-60s +1.66  60-120s +1.56  120-300s +1.42  300-900s +1.10

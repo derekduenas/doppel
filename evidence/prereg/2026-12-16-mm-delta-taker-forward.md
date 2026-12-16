@@ -30,3 +30,17 @@ Lower-bound mean <= 0, or upper-bound t < 2. Anything else is "inconclusive".
 ## What a pass unlocks
 A request to the owner for a tiny live test, and a shadow run of this rule on Ohio. Nothing
 else. No retuning after the look.
+
+## Amendment, 2026-12-16, before any data from 2026-12-16 onward was read
+
+The red team on design data showed the upper and lower bounds above are biased (see
+`evidence/2026-12-16-mm-delta-taker/RESULT.md`). The pass rule above is withdrawn. The one
+look is replaced by this:
+
+- Estimator: `instant.py` (exact-instant, exchange stamps unclipped), same frozen rule.
+- Primary: orders arriving 80-120 ms after the Binance trade, P&L at settlement, 15m and 5m
+  together, per 15-minute block.
+- Pass: mean > 0 with t >= 2 and positive on at least 4 of 5 days. Otherwise fail.
+- Also reported: the 20 ms arrival bins from 0 to 200 ms, to date when stale quotes disappear.
+- A pass unlocks a shadow run on Ohio only. No live-test request follows from this look.
+- Expected result on the design evidence: fail.

@@ -1,0 +1,13 @@
+SIMULATED exact-instant estimator. DESIGN2 61 hours, kappa 1.0 margin 2.0 cap 100, clip 1e+09 ms, signals 11812 (4647/day), 15m+5m, full 2027 fee.
+Each row: orders that would arrive at a book stamp falling in that 20 ms bin after the Binance trade; $/day = mean per observed signal x signals per day.
+ arrive ms    obs filled ct/sig   $/d 5s  $/d 60s $/d settle t settle c/ct settle
+   0-20      2307    21%   17.2     -778     -235       +587     +0.3       +0.73
+  20-40      2647    23%   18.3   -1,288     -950        -23     -0.0       -0.03
+  40-60      2362    19%   15.3     -942   -1,376     -1,735     -0.9       -2.43
+  60-80      2394    21%   17.2   -1,577   -1,828     -1,556     -0.9       -1.95
+  80-100     2191    18%   15.1   -1,013   -1,254       -815     -0.4       -1.16
+ 100-120     2353    20%   16.9   -1,374      -30       -540     -0.3       -0.69
+ 120-140     2448    18%   15.2   -1,190   -1,112     -3,258     -2.1       -4.61
+ 140-160     2356    18%   15.2   -1,201     -998     -1,150     -0.7       -1.63
+ 160-180     2388    19%   16.4   -1,929   -1,548     -2,860     -1.6       -3.76
+ 180-200     2272    18%   15.7     -946     -806       +932     +0.5       +1.28
