@@ -1,0 +1,7 @@
+Kalshi close in 18.65 h. spot 44705, Deribit forward 44662
+ strike Kalshi bid/ask fair@spot  no-skew fair@fwd  vol % edge buy edge sell  (edges vs fair@spot, after taker fee, cents)
+  43250     82/83           84.9     78.8     84.3     88      0.9      -3.9
+  44250     63/64           68.2     60.6     67.2     77      2.6      -6.9
+  44750     51/52           54.4     48.1     53.1     73      0.6      -5.1
+  45250     37/38           40.8     34.6     39.4     69      1.2      -5.5
+  46250     15/16           11.6     12.9     10.9     66     -5.3       2.5
