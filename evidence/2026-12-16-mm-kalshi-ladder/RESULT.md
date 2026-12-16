@@ -1,66 +1,78 @@
-> **Superseded 2026-12-16.** The numbers below came from a download that chose strikes by the settlement value (see `download-window-flaw.txt`). They are not evidence. Clean-data results: `clean-design-*.txt`; the rewrite follows the replication look.
+# Kalshi hourly BTC ladder as a model taker: FAIL
 
-# Kalshi hourly BTC ladder (KXBTCD): design-half result. No mispricing; one weak lead being replicated.
+Date: 2026-12-16. Everything here is a simulation on public history. No orders, no account.
 
-Date: 2026-12-16. Public Kalshi history, simulation only. No orders, no account.
-Split: `evidence/prereg/2026-12-16-mm-kalshi-ladder-split.md`. TEST (2026-12-08 to 12-15) is unopened.
-Scripts: `fetch.py`, `analyze.py`. Outputs: `design-5-terms.txt`, `design-mom-only.txt`.
+## Verdict
 
-## Data
+No price-correction equation built from the ladder's own quotes and Binance one-minute bars makes
+a taker profit that survives a fresh fortnight. The best equation on seen data failed its one look
+at the test set, and the fade that had passed one replication reversed sign there. Taker work on
+this ladder stops.
 
-360 hourly events with a usable ladder (A: 248, 2026-11-16 to 11-26; B: 112, 2026-11-28 to
-12-02), 6,314 strike-snapshots at 45, 30, 15 and 5 minutes before the close. Bitcoin fell from
-$65,315 to $58,884 over the period; 162 of 373 hours closed up.
+## What was tested
 
-## 1. Are the ladder's prices right? Yes, as far as this sample can tell.
+Venue: Kalshi KXBTCD hourly events ("BTC above K at the top of the hour", settled on the 60-second
+BRTI average). Snapshots 45, 30, 15 and 5 minutes before each close. Model form:
+logit P(yes) = logit(mid) + Σ β·x, standard errors clustered by event. Order rule: buy at the quoted
+ask (or sell at the bid) when the model's edge after the full fee 7·p·(1−p)¢ clears a margin; best
+single order per event and snapshot; 100 contracts; held to settlement.
 
-| Price of YES | Rows | Mean price | YES won | Difference | t (by event) |
-|---|---|---|---|---|---|
-| 5–20¢ | 1,509 | 11.2 | 11.5% | +0.3¢ | +0.2 |
-| 20–40¢ | 1,090 | 29.6 | 25.8% | −3.8¢ | −2.0 |
-| 40–60¢ | 997 | 49.7 | 47.3% | −2.4¢ | −1.1 |
-| 60–80¢ | 1,161 | 70.5 | 69.7% | −0.9¢ | −0.4 |
-| 80–95¢ | 1,555 | 88.9 | 89.1% | +0.3¢ | +0.2 |
-
-- No longshot bias and no volatility premium: the ladder's own width is 0.94 times the width
-  realised over the previous hour (median).
-- The middle buckets run slightly against YES. In a market that fell 10% this is what drift
-  looks like, and one bucket in five at t = −2 is close to chance.
-
-## 2. Price-offset model, five terms (`design-5-terms.txt`)
-
-| Term | A | B | A+B |
+| Set | Events closing | Events with data | BTC settlement, first to last |
 |---|---|---|---|
-| ls (favourites mispriced) | +0.075 (t +0.7) | −0.039 (−0.2) | +0.039 (+0.4) |
-| vr (ladder width vs realised) | +0.265 (+0.6) | −0.925 (−1.3) | −0.062 (−0.2) |
-| resid (strike off the ladder's own curve) | −1.346 (−1.5) | −0.147 (−0.1) | −0.922 (−1.2) |
-| mom (ladder centre's move over 30 min) | −0.067 (−1.5) | −0.168 (−2.3) | −0.088 (−2.3) |
-| ls5 (favourites, last 5 min) | +0.036 (+0.2) | +0.239 (+0.6) | +0.040 (+0.2) |
+| R | 2026-10-31 to 11-16 | 376 | 77,394 to 65,315 |
+| Design A and B | 2026-11-16 to 12-03 (without the sealed 11-27) | 372 | 64,890 to 58,884 |
+| TEST | 2026-12-08 to 12-16 | 175 | 47,623 to 44,226 |
 
-Taker test with all five terms, coefficients from one half and orders on the other, 2¢ margin,
-full fee: A→B +$258 on 26 orders (t 1.1); B→A −$367 on 413 orders (t −0.4). Nothing.
+BTC fell in every set, so nothing here has seen a rising market.
 
-## 3. The one term with a consistent sign: fade the last 30 minutes (`design-mom-only.txt`)
+## A flaw in the first download, found before any replication look
 
-| Fit on | Trade on | Margin | Orders | Per contract | P&L | t (event) | t (day) |
-|---|---|---|---|---|---|---|---|
-| A | B | 1¢ | 29 | +13.0¢ | +$376 | 1.6 | 3.1 |
-| A | B | 2¢ | 18 | +18.8¢ | +$339 | 2.1 | 2.7 |
-| B | A | 1¢ | 279 | +0.8¢ | +$230 | 0.3 | 0.4 |
-| B | A | 2¢ | 217 | +3.1¢ | +$674 | 0.9 | 1.1 |
+The first download kept strikes within 0.7% of the settlement value, so a strike's presence
+depended on the outcome (26% of live strikes missing 45 minutes out). Detail:
+`download-window-flaw.txt`. All sets were downloaded again with a window fixed an hour before each
+close (`fetch.py exante`), and every number below comes from the clean files. On clean data the
+earlier three-term candidate (ladder width against realised volatility, plus ladder centre against
+Binance) fell to about zero out of half and was withdrawn.
 
-- Positive both ways, but it was picked from five terms after seeing both halves, and the
-  larger half has t below 1.
-- Size: about $1,000 over 15 days at 100 contracts an order. Candles carry no depth, so
-  whether more than 100 contracts could be had at the quoted price is not known.
-- Status: a lead. Rule and pass mark are fixed in
-  `evidence/prereg/2026-12-16-mm-kalshi-ladder-fade.md` and it is being replicated on an older,
-  unseen fortnight (2026-10-31 to 11-16) before TEST is touched.
+## Results, in the order they were run
 
-## 4. The options snapshot lead is not supported
+| Step | Rule | Result | Verdict |
+|---|---|---|---|
+| Design, 12 terms | all | only z (+0.153, t 2.2), bdev (+1.79, t 2.2) and mom (−0.059, t −1.4) of any size | leads only |
+| R, frozen | −0.086·mom, 2¢ | coefficient on R −0.090 (t −1.9); P&L +$181, 115 orders, t 0.3 | pass, small |
+| R, frozen | 0.159·z + 1.908·bdev, 1¢ | strength 0.47 (t 1.1); P&L −$908, 709 orders | fail |
+| Design + R pooled | z and mom | +0.162 (t 3.0), −0.078 (t −2.3); set-to-set P&L at 1¢ +$1,361 and +$367, t 1.3 and 0.4 | frozen for TEST |
+| TEST, frozen (T1) | 0.162·z − 0.078·mom, 1¢ | strength −0.39 (t −0.6); P&L −$840, 207 orders, t −1.2 | fail |
+| TEST, frozen (T2) | −0.072·mom, 2¢ | strength −2.28 (t −2.3); P&L −$419, 35 orders | fail, sign reversed |
 
-The live snapshot (`options-snapshot-2026-12-16T0320Z.txt`) suggested Kalshi prices only half of
-the options skew, which would make YES too cheap around the money. Over the design half YES
-around the money won slightly less often than priced, not more. That comparison is confounded
-by the falling market and uses no options history, so it does not refute the idea; it gives
-no support for it either.
+z = the price as a normal score (positive coefficient = favourites under-priced). mom = change in
+the ladder's centre over 30 minutes, in ladder stds. bdev = ladder centre minus Binance perp, less
+its own mean over the prior hour, in ladder stds.
+
+On TEST the free fit was z +0.059 (t 0.5) and mom +0.168 (t 2.4): prices kept moving the way they
+had been moving, the opposite of the fade seen in the two earlier sets.
+
+## What holds up
+
+- The ladder is priced close to right. Before fee and spread the largest steady error is the
+  favourites term, about 0.15 in logit units on two of three sets (t 2.2 and 2.1) and 0.06 on the
+  third. At a 90¢ price that is about 1.4¢, and the fee plus half the spread is about 1.1¢.
+  A taker cannot live on it. A maker pays neither, so the finding goes to the maker work.
+- The 30-minute fade is not stable: −0.090, −0.058, then +0.168.
+
+## Limits
+
+- Candles carry no depth. One live look (`depth-snapshot-2026-12-16T0450Z.txt`) showed 68 to 3,188
+  contracts at the best price on three strikes.
+- Fills are assumed at the minute-close quote with no delay.
+- Three sets, 34 plus 7.5 days, all in a falling market.
+- TEST had about an even chance of passing a true effect of the pooled size; its fail is evidence
+  against, not proof.
+
+## Files
+
+`fetch.py` (download), `analyze.py` (rules above), `analyze2.py` (Binance-bar terms),
+`clean-design-*.txt`, `R-*.txt`, `pool-R-design.txt`, `TEST-T1.txt`, `TEST-T2.txt`,
+`options-snapshot-*.txt`. Preregistrations and amendments: `evidence/prereg/2026-12-16-mm-kalshi-ladder-*.md`.
+Files `design-5-terms.txt` and `design-mom-only.txt` are from the flawed first download and are
+kept only as a record.

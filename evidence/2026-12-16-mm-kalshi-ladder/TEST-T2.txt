@@ -1,0 +1,20 @@
+events 167 (A 75, B 92), rows 3207; ladder std / realised std: median 0.97
+
+Calibration by price (all snapshots): mid bucket, rows, mean mid, share yes, difference (cents), t by event
+   5-20    869   10.8    8.1  -2.77  t -1.4
+  20-40    505   29.1   23.2  -5.96  t -1.9
+  40-60    463   49.5   41.7  -7.86  t -2.2
+  60-80    513   70.9   66.5  -4.42  t -1.2
+  80-95    855   89.0   87.7  -1.32  t -0.6
+
+fit on A: mom:+0.278(t+2.8)
+
+fit on B: mom:+0.013(t+0.1)
+
+fit on A+B: mom:+0.164(t+2.3)
+
+frozen index strength: lam -2.284 (t -2.28); 1.0 = as strong as where it was fitted
+
+Out of half taker test (100 contracts per order, full Kalshi fee, held to settlement)
+ fit trade margin orders events c/contract        $ t(event)  t(day)
+froz  TEST      2     35     33     -11.98     -419    -1.35   -0.95
