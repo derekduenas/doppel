@@ -1,0 +1,14 @@
+x86 container, hardware AES auto-detected:
+message bytes: 178
+byte parser as written (ETH: scans for BTCUSDT first)         687.8 ns
+serde_json::Value parse (what S1 does per message)           1311.7 ns
+String alloc + UTF-8 check (tungstenite Text)                  30.1 ns
+RustCrypto AES-128-GCM open, one record                       349.7 ns
+ring AES-128-GCM open, one record                             140.1 ns
+window min/max full scan, 600 ticks in window                 877.7 ns
+window min/max monotonic deques, 600 ticks in window           10.8 ns
+window min/max full scan, 5000 ticks in window               8075.2 ns
+window min/max monotonic deques, 5000 ticks in window          17.6 ns
+
+same, software AES forced (--cfg aes_force_soft --cfg polyval_force_soft):
+RustCrypto AES-128-GCM open, one record                      5025.7 ns
