@@ -65,8 +65,8 @@ elif step == 'exante':
     import numpy as np
     from zoneinfo import ZoneInfo
     name = sys.argv[2]; lim = int(sys.argv[3]) if len(sys.argv) > 3 else 10 ** 9
-    spans = {'design': SPANS[:2], 'R': [(ts(2026, 10, 31), ts(2026, 11, 16))]}[name]
-    bn = np.load(OUT.parent / 'bn' / 'perp1m.npy'); p0 = dict(zip(bn[:, 0].astype(int).tolist(), bn[:, 1].tolist()))
+    spans = {'design': SPANS[:2], 'R': [(ts(2026, 10, 31), ts(2026, 11, 16))], 'TEST': SPANS[2:]}[name]   # TEST: only after amendment 2 is pushed
+    bn = np.load(OUT.parent / 'bn' / ('perp1m_test.npy' if name == 'TEST' else 'perp1m.npy')); p0 = dict(zip(bn[:, 0].astype(int).tolist(), bn[:, 1].tolist()))
     xs = {}
     if (OUT / 'markets.jsonl').exists():
         for line in open(OUT / 'markets.jsonl'):

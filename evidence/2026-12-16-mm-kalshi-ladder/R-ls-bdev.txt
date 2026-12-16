@@ -1,0 +1,8 @@
+set R: events 357, rows 7060; terms ['ls', 'bdev']
+fit on R    ls:+0.156(t+2.1) bdev:-0.180(t-0.2)
+frozen index on R: lam +0.466 (t +1.13); 1.0 = as strong as in design
+  first half: lam +0.940 (t +1.46)
+  second half: lam +0.160 (t +0.30)
+
+            mrg orders events   c/contr        $   t(ev) t(day)
+frozen->R      1    709    320     -1.28     -908   -0.70  -0.81   win days 7/17   log loss 0.4455 -> 0.4456

@@ -25,15 +25,21 @@ L = '/tmp/claude-0/s/731705863877/scratchpad/ladder/'
 ts = lambda *a: int(datetime(*a, tzinfo=UTC).timestamp())
 TEST0 = ts(2026, 12, 8, 13); SPLIT = ts(2026, 11, 27, 12)
 TAUS = (45, 30, 15, 5)
+POOL = 'POOL' in sys.argv[2:]                                 # design and R together (both seen); out-of-set = R <-> design
+SET_T = 'TEST' in sys.argv[2:]                                # the one look: needs frozen=name:coef,... (amendment 2)
+FROZEN = next((dict((k, float(v)) for k, v in (kv.split(':') for kv in a[7:].split(','))) for a in sys.argv[2:] if a.startswith('frozen=')), None)
 SET_R = 'R' in sys.argv[2:]                                   # replication set, frozen rule (prereg ...-ladder-fade.md)
 # Clean data only (fetch.py exante): the strike window is fixed an hour before the close, so which
 # strikes are present does not depend on the outcome. The first download (strikes within 0.7% of the
 # settlement value) is no longer read; see download-window-flaw.txt.
 mk = {}; quotes = defaultdict(dict)                           # (event, close, x) -> minute ts -> list of (K, bid, ask)
-for line in open(L + ('x-R.jsonl' if SET_R else 'x-design.jsonl')):
+import itertools
+if SET_T: assert FROZEN, 'TEST is read only with a frozen rule'
+FILES = ['x-TEST.jsonl'] if SET_T else ['x-R.jsonl', 'x-design.jsonl'] if POOL else ['x-R.jsonl' if SET_R else 'x-design.jsonl']
+for line in itertools.chain(*(open(L + f) for f in FILES)):
     e = json.loads(line)
     if e['x'] is None: continue
-    assert e['close'] < TEST0, 'TEST is not read here'
+    assert (e['close'] > TEST0) if SET_T else (e['close'] < TEST0), 'TEST is read only in TEST mode'
     for mm in e['m']:
         K = float(mm['ticker'].rsplit('-T', 1)[1])
         for t, b, a, v in mm['c']:
@@ -41,6 +47,8 @@ for line in open(L + ('x-R.jsonl' if SET_R else 'x-design.jsonl')):
             b, a = float(b) * 100, float(a) * 100
             if 0 < b < a < 100: quotes[(e['event'], e['close'], e['x'])].setdefault(int(t), []).append((K, b, a))
 if SET_R: SPLIT = ts(2026, 11, 8)
+if POOL: SPLIT = ts(2026, 11, 16) + 1
+if SET_T: SPLIT = ts(2026, 12, 12)
 def ladder(rows):
     r = [(K, b, a) for K, b, a in rows if 5 <= (a + b) / 2 <= 95 and a - b <= 4]
     if len(r) < 3: return None
@@ -89,18 +97,24 @@ def fit(rows):
 for name, rows in (('A', isA), ('B', ~isA), ('A+B', np.ones(len(R), bool))):
     if rows.sum() < 200: continue
     b, se = fit(rows); print(f'\nfit on {name}: ' + '  '.join(f'{n}:{v:+.3f}(t{v / e:+.1f})' for n, v, e in zip(NAMES, b, se)))
+if FROZEN:                                                    # strength of the frozen index: logit p = logit(mid) + lam * index
+    FE['idx'] = sum(FROZEN[n] * FE[n] for n in NAMES); _N = NAMES; NAMES = ['idx']; b, se = fit(np.ones(len(R), bool)); NAMES = _N
+    print(f'\nfrozen index strength: lam {b[0]:+.3f} (t {b[0] / se[0]:+.2f}); 1.0 = as strong as where it was fitted')
 fee = lambda p: 7.0 * (p / 100) * (1 - p / 100)
 print('\nOut of half taker test (100 contracts per order, full Kalshi fee, held to settlement)')
 print(f"{'fit':>4s} {'trade':>5s} {'margin':>6s} {'orders':>6s} {'events':>6s} {'c/contract':>10s} {'$':>8s} {'t(event)':>8s} {'t(day)':>7s}")
 ALL = np.ones(len(R), bool)
-for src, dst in (((ALL, ALL),) if SET_R else ((isA, ~isA), (~isA, isA))):
+ONE = SET_R or SET_T
+MARGINS = next(([float(v) for v in a[8:].split(',')] for a in sys.argv[2:] if a.startswith('margins=')), [1, 2, 3, 5])
+for src, dst in (((ALL, ALL),) if ONE else ((isA, ~isA), (~isA, isA))):
     if src.sum() < 200 or dst.sum() < 200: continue
     b, _ = fit(src)
     if SET_R: b = np.array([-0.086]); assert NAMES == ['mom']
+    if FROZEN: assert list(FROZEN) == NAMES; b = np.array([FROZEN[n] for n in NAMES])
     p = 100 / (1 + np.exp(-(off + sum(bb * FE[n] for bb, n in zip(b, NAMES)))))
     eb = p - ask - fee(ask); es = bid - p - fee(bid); best = np.maximum(eb, es)
     pnl_b = 100 * y - ask - fee(ask); pnl_s = bid - 100 * y - fee(bid)
-    for mg in (1, 2, 3, 5):
+    for mg in MARGINS:
         pick = {}
         for i in np.nonzero(dst & (best >= mg))[0]:
             key = (c[i], tau[i])
@@ -111,4 +125,4 @@ for src, dst in (((ALL, ALL),) if SET_R else ((isA, ~isA), (~isA, isA))):
         for cc, v in zip(c[idx], pl): ev[cc] += v; dy[int(cc // 86400)] += v
         allev = sorted(set(c[dst])); g = np.array([ev.get(e, 0.0) for e in allev]); gd = np.array([dy.get(d_, 0.0) for d_ in sorted({int(e // 86400) for e in allev})])
         tt = lambda v: v.mean() / (v.std(ddof=1) / math.sqrt(len(v))) if v.std() > 0 else 0.0
-        print(f"{'froz' if SET_R else 'A' if src is isA else 'B':>4s} {'R' if SET_R else 'B' if src is isA else 'A':>5s} {mg:>6g} {len(idx):>6d} {len(ev):>6d} {pl.mean():>10.2f} {pl.sum():>8.0f} {tt(g):>8.2f} {tt(gd):>7.2f}")
+        print(f"{'froz' if ONE else 'A' if src is isA else 'B':>4s} {'TEST' if SET_T else 'R' if SET_R else 'B' if src is isA else 'A':>5s} {mg:>6g} {len(idx):>6d} {len(ev):>6d} {pl.mean():>10.2f} {pl.sum():>8.0f} {tt(g):>8.2f} {tt(gd):>7.2f}")

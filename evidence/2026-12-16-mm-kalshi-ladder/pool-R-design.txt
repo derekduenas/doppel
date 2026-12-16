@@ -1,0 +1,37 @@
+=== mom POOL (A = set R, B = design)
+events 691 (A 333, B 358), rows 14734; ladder std / realised std: median 0.95
+fit on A: mom:-0.090(t-1.9)
+fit on B: mom:-0.058(t-1.4)
+fit on A+B: mom:-0.072(t-2.3)
+Out of half taker test (100 contracts per order, full Kalshi fee, held to settlement)
+ fit trade margin orders events c/contract        $ t(event)  t(day)
+   A     B      1    220    163       0.86      190     0.24    0.24
+   A     B      2    146    117       0.27       40     0.06    0.07
+   A     B      3    101     88      -1.29     -130    -0.27   -0.26
+   A     B      5     49     47      -1.18      -58    -0.16   -0.18
+   B     A      1     96     83      -0.64      -62    -0.12   -0.12
+   B     A      2     46     41       2.42      111     0.34    0.37
+   B     A      3     26     25      -4.47     -116    -0.47   -0.62
+   B     A      5      6      6       2.84       17     0.15    0.20
+=== ls,mom POOL (A = set R, B = design)
+events 691 (A 333, B 358), rows 14734; ladder std / realised std: median 0.95
+fit on A: ls:+0.170(t+2.1)  mom:-0.098(t-1.8)
+fit on B: ls:+0.157(t+2.2)  mom:-0.062(t-1.4)
+fit on A+B: ls:+0.162(t+3.0)  mom:-0.078(t-2.3)
+Out of half taker test (100 contracts per order, full Kalshi fee, held to settlement)
+ fit trade margin orders events c/contract        $ t(event)  t(day)
+   A     B      1    648    337       2.10     1361     1.26    1.33
+   A     B      2    311    216       1.68      523     0.66    0.64
+   A     B      3    171    135       2.77      474     0.74    0.77
+   A     B      5     75     69       5.83      437     1.00    0.92
+   B     A      1    362    225       1.01      367     0.44    0.58
+   B     A      2    125    101       2.34      292     0.56    0.70
+   B     A      3     48     43       1.46       70     0.21    0.19
+   B     A      5      9      9      18.46      166     1.44    1.23
+=== ls POOL (A = set R, B = design)
+events 691 (A 333, B 358), rows 14734; ladder std / realised std: median 0.95
+fit on A: ls:+0.164(t+2.1)
+fit on B: ls:+0.155(t+2.2)
+fit on A+B: ls:+0.159(t+3.0)
+Out of half taker test (100 contracts per order, full Kalshi fee, held to settlement)
+ fit trade margin orders events c/contract        $ t(event)  t(day)

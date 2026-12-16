@@ -1,0 +1,21 @@
+events 333 (A 163, B 170), rows 6718; ladder std / realised std: median 0.95
+
+Calibration by price (all snapshots): mid bucket, rows, mean mid, share yes, difference (cents), t by event
+   5-20   1759   10.8    8.1  -2.74  t -2.6
+  20-40   1088   29.3   25.3  -3.99  t -1.9
+  40-60    957   49.7   49.7  -0.01  t -0.0
+  60-80   1103   70.6   70.1  -0.51  t -0.2
+  80-95   1806   89.2   89.4  +0.16  t +0.1
+
+fit on A: mom:-0.103(t-1.1)
+
+fit on B: mom:-0.083(t-1.5)
+
+fit on A+B: mom:-0.090(t-1.9)
+
+Out of half taker test (100 contracts per order, full Kalshi fee, held to settlement)
+ fit trade margin orders events c/contract        $ t(event)  t(day)
+froz     R      1    180    136       3.88      698     1.03    1.57
+froz     R      2    115     95       1.57      181     0.33    0.35
+froz     R      3     73     62       0.99       72     0.17    0.17
+froz     R      5     34     30      -4.27     -145    -0.54   -0.63
