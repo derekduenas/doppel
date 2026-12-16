@@ -1,7 +1,7 @@
 """Who is paid among Kalshi takers, by how long after a Binance move they trade. MEASUREMENT of
 public trades (no orders simulated). Exchange clocks on both sides.
 
-  delay.py COIN [SET] [bp=5] [win=500] [quiet=2000] [pmin=0.05] [pmax=0.95] [trig=BTC]
+  delay.py COIN [SET] [bp=5] [win=500] [quiet=2000] [pmin=0.05] [pmax=0.95] [trig=BTC] [led=1.5]
 
 trig= names another coin whose Binance move is the trigger (cross-coin test).
 
@@ -15,13 +15,15 @@ import numpy as np
 from fetch import OUT, SETS
 
 def args():
-    coin = sys.argv[1]; name = 'DESIGN'; kw = dict(bp=5.0, win=500, quiet=2000, pmin=0.05, pmax=0.95, trig='')
+    coin = sys.argv[1]; name = 'DESIGN'; kw = dict(bp=5.0, win=500, quiet=2000, pmin=0.05, pmax=0.95, trig='', led=0.0)
     for a in sys.argv[2:]:
         if '=' in a: k, v = a.split('='); kw[k] = v if k == 'trig' else float(v)
         else: name = a
     return coin, name, kw
 
 def load_binance(coin, name):
+    if coin.startswith('CB'):                 # Coinbase spot trades, microsecond exchange time kept as fractional ms
+        z = np.load(f"{OUT}/cb/{coin[2:]}-USD-{name}.npz"); return z['t'] / 1000.0, z['p']
     a, b = SETS[name]; T, P = [], []; d = a
     while d < b:
         z = np.load(f"{OUT}/bn/{coin}USDT-{d.strftime('%Y-%m-%d')}.npz"); T.append(z['t']); P.append(z['p']); d += dt.timedelta(days=1)
@@ -32,7 +34,7 @@ def triggers(t, p, bp, win, quiet):
     r = np.zeros(len(t)); r[ok] = np.log(p[ok] / p[i[ok]]) * 1e4
     c = np.flatnonzero(np.abs(r) >= bp)
     keep = np.r_[True, np.diff(t[c]) > quiet]
-    c = c[keep]; return t[c] * 1000, np.sign(r[c])          # microseconds, direction
+    c = c[keep]; return np.round(t[c] * 1000).astype('i8'), np.sign(r[c])          # microseconds, direction
 
 def load_kalshi(coin, name, pmin, pmax):
     ms = json.load(open(f'{OUT}/{coin}/markets-{name}.json')); rows = []
@@ -67,11 +69,17 @@ def line(lab, X, days):
 if __name__ == '__main__':
     coin, name, kw = args(); a, b = SETS[name]
     src = kw['trig'] or coin; bt, bp_ = load_binance(src, name); tt, td = triggers(bt, bp_, kw['bp'], int(kw['win']), int(kw['quiet']))
+    if kw['led'] and src.startswith('CB'):   # keep Coinbase-led moves: Binance futures moved under `led` bp the same way over the same win, as of the trigger time
+        xt, xp = load_binance(src[2:], name); q = tt / 1000.0
+        i1 = np.searchsorted(xt, q, 'right') - 1; i0 = np.searchsorted(xt, q - kw['win'], 'right') - 1
+        rb = np.log(xp[np.clip(i1, 0, None)] / xp[np.clip(i0, 0, None)]) * 1e4 * td
+        keep = rb < kw['led']; print(f"Coinbase-led filter: Binance moved under {kw['led']:g} bp the same way: kept {keep.sum():,} of {len(tt):,} triggers")
+        tt, td = tt[keep], td[keep]
     K = load_kalshi(coin, name, kw['pmin'], kw['pmax']); t = K[:, 0]
     nw = len(np.unique(K[:, 5])); days = nw * 900 / 86400
     print(f"{coin} {name}, MEASUREMENT of public trades. {nw} windows ({days:.2f} days), {len(K):,} trades, {K[:, 2].sum() / days:,.0f} contracts/day, "
           f"price {kw['pmin']:.2f}-{kw['pmax']:.2f}, 15 s after open to 90 s before close.")
-    print(f"Trigger: Binance {src} futures {kw['bp']:g} bp in {kw['win']:g} ms, first after {kw['quiet']:g} ms quiet: {len(tt):,} ({len(tt) / ((b - a).days):,.0f} a day)")
+    print(f"Trigger: {src} (CB = Coinbase spot, else Binance futures) {kw['bp']:g} bp in {kw['win']:g} ms, first after {kw['quiet']:g} ms quiet: {len(tt):,} ({len(tt) / ((b - a).days):,.0f} a day)")
     hdr = f"  {'':<22}{'trades':>8}{'contr/day':>12}{'price':>7}{'fee':>6}{'later px c (t)':>16}{'settle c (t)':>16}{'$/day':>10}"
     print(hdr); print(line('all takers', K, days))
     j = np.searchsorted(tt, t, 'right') - 1
@@ -81,8 +89,9 @@ if __name__ == '__main__':
     delay = np.where(usep, dprev, np.where(usen, dnext, np.nan)); dirn = np.where(usep, td[np.clip(j, 0, None)], np.where(usen, td[jn], 0.0))
     print(line('no trigger near', K[np.isnan(delay)], days))
     edges = [-1000, -500, -200, -100, -50, 0, 25, 50, 75, 100, 150, 200, 300, 500, 1000, 2000, 5000]
+    if os.environ.get('FINE'): edges = list(range(-40, 141, 10))    # 10 ms bins around the trigger
     for lab, sgn in (('WITH the move', 1), ('AGAINST the move', -1)):
-        print(f'\n takers trading {lab}, by ms after the Binance trigger'); print(hdr)
+        print(f'\n takers trading {lab}, by ms after the trigger'); print(hdr)
         for lo, hi in zip(edges[:-1], edges[1:]):
             k = (delay >= lo) & (delay < hi) & (K[:, 1] * dirn == sgn); print(line(f'{lo:>6} to {hi:<6}', K[k], days))
         for lo, hi in ((0, 100), (100, 500), (100, 5000)):

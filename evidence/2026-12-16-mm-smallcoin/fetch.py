@@ -4,6 +4,7 @@ evidence/prereg/2026-12-16-mm-smallcoin-split.md. No account, no orders.
 
   fetch.py kalshi COIN SET     COIN in ETH SOL XRP; SET in DESIGN REPLICATION
   fetch.py binance COIN SET
+  fetch.py coinbase COIN SET
 """
 import sys, os, json, time, io, zipfile, urllib.request, urllib.error, datetime as dt
 import numpy as np
@@ -75,8 +76,40 @@ def binance(coin, name):
             print(sym, s, len(t), 'trades', 'time unit digits', len(str(int(t[0]))), flush=True)
         day += dt.timedelta(days=1)
 
+def coinbase(coin, name):
+    """Coinbase Exchange public trade history (exchange time, microseconds), paged back by trade id."""
+    a, b = SETS[name]; d = f'{OUT}/cb'; os.makedirs(d, exist_ok=True); prod = coin + '-USD'
+    CB = 'https://api.exchange.coinbase.com/products/' + prod + '/trades'
+    def page(after, limit=1000):
+        for k in range(30):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f'{CB}?limit={limit}&after={after}', headers={'User-Agent': 'research-client'}), timeout=40) as r:
+                    return json.load(r)
+            except Exception:
+                time.sleep(min(20, 1 + k))
+        raise SystemExit('coinbase gave up')
+    top = page(2_000_000_000, 1)[0]['trade_id']; lo, hi = 1, top; end = int(b.timestamp()) * 1_000_000; start = int(a.timestamp()) * 1_000_000
+    while hi - lo > 500:                      # smallest id whose trade is at or after the end of the set
+        mid = (lo + hi) // 2
+        if us(page(mid + 1, 1)[0]['time']) >= end: hi = mid
+        else: lo = mid
+        time.sleep(0.1)
+    T, P, Q, S = [], [], [], []; cur = hi + 1; n = 0
+    while True:
+        rows = page(cur)
+        if not rows: break
+        for x in rows:
+            T.append(us(x['time'])); P.append(float(x['price'])); Q.append(float(x['size'])); S.append(x['side'] == 'buy')   # side = maker side
+        cur = rows[-1]['trade_id']; n += 1
+        if n % 100 == 0: print(prod, n, 'pages, back to', rows[-1]['time'], flush=True)
+        if T[-1] < start: break
+        time.sleep(0.11)
+    t = np.array(T, 'i8'); k = (t >= start) & (t < end); o = np.argsort(t[k], kind='stable')
+    np.savez_compressed(f'{d}/{prod}-{name}.tmp.npz', t=t[k][o], p=np.array(P)[k][o], q=np.array(Q, 'f4')[k][o], sell=np.array(S)[k][o])
+    os.replace(f'{d}/{prod}-{name}.tmp.npz', f'{d}/{prod}-{name}.npz'); print('done', prod, name, int(k.sum()), 'trades', flush=True)
+
 if __name__ == '__main__':
     step, coin, name = sys.argv[1:4]
-    assert name in SETS and (coin in ('ETH', 'SOL', 'XRP') or (coin == 'BTC' and step == 'binance'))   # BTC: Binance side only
+    assert name in SETS and (coin in ('ETH', 'SOL', 'XRP') or (coin == 'BTC' and step in ('binance', 'coinbase')))   # BTC: reference side only
     if name == 'REPLICATION': assert os.environ.get('RULE_FROZEN') == 'yes', 'freeze the rule in an amendment first'
-    {'kalshi': kalshi, 'binance': binance}[step](coin, name)
+    {'kalshi': kalshi, 'binance': binance, 'coinbase': coinbase}[step](coin, name)
