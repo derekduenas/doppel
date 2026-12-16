@@ -9,8 +9,10 @@ T = minutes left; P = Binance perp close; all inputs known at the snapshot minut
   flow30  Binance taker-buy share over 30 min, centred               (order flow)
   bdev    (ladder centre - Binance) minus its own 60-min mean, in ladder stds
   resid   strike vs the ladder's own fitted curve
+  mom     (ladder centre now - 30 min ago) / s; 0 when the earlier centre is missing  (the v1 fade term)
 Sets: default = DESIGN A and B (out-of-half tests). `set=R`, `set=R2` = older replication sets,
-only with `frozen=name:coef,...` (no fitting on them except the reported check fit).
+read only with `frozen=name:coef,...`; the only fits on them are the reported check fits of the frozen terms.
+Data: the clean download (fetch.py exante), strike window fixed an hour before the close.
 TEST (closing 2026-12-08T13Z or later) is refused.
 """
 import json, sys, math
@@ -35,22 +37,16 @@ def bars(t):
 def rv(i, h):
     n = cn[i + 1] - cn[i + 1 - h]
     return math.sqrt((c2[i + 1] - c2[i + 1 - h]) / n) if n >= 0.8 * h else None
+# Clean data only (fetch.py exante): strikes on the $100 grid within 2% of the Binance perp close an hour
+# before the event closes, so which strikes are present does not depend on the outcome.
 mk = {}; src = []
-if SET == 'design':
-    for line in open(L + 'markets.jsonl'):
-        m = json.loads(line); c = int(datetime.fromisoformat(m['close_time'].replace('Z', '+00:00')).timestamp())
-        if c >= TEST0: continue
-        try: mk[m['ticker']] = (m['event_ticker'], c, float(m['floor_strike']), float(m['expiration_value']))
-        except (TypeError, ValueError): pass
-    src = (json.loads(x) for x in open(L + 'candles.jsonl')); SPLIT = ts(2026, 11, 27, 12)
-else:
-    rows = []
-    for line in open(L + {'R': 'candlesR.jsonl', 'R2': 'candlesR2.jsonl'}[SET]):
-        e = json.loads(line)
-        if e['x'] is None: continue
-        assert e['close'] < ts(2026, 11, 16) + 1
-        for mm in e['m']: mk[mm['ticker']] = (e['event'], e['close'], float(mm['ticker'].rsplit('-T', 1)[1]) + 0.01 - 0.01, e['x']); rows.append(mm)
-    src = rows; SPLIT = None
+for line in open(L + {'design': 'x-design.jsonl', 'R': 'x-R.jsonl', 'R2': 'x-R2.jsonl'}[SET]):
+    e = json.loads(line)
+    if e['x'] is None: continue
+    assert e['close'] < TEST0, 'TEST is not read here'
+    for mm in e['m']: mk[mm['ticker']] = (e['event'], e['close'], float(mm['ticker'].rsplit('-T', 1)[1]), e['x']); src.append(mm)
+SPLIT = ts(2026, 11, 27, 12) if SET == 'design' else None
+if SET != 'design': assert 'frozen' in OPT, 'replication sets are read only with a frozen rule'
 quotes = defaultdict(dict)
 for j in src:
     if j['ticker'] not in mk: continue
@@ -70,7 +66,7 @@ for (ev, c, x), q in quotes.items():
         if c - 3600 < t <= c:
             f = ladder(rows)
             if f: M[t] = f[0]
-NAMES = ['ls', 'vr15', 'vr60', 'vr240', 'zseas', 'f5', 'f30', 'f60', 'flow30', 'bdev', 'resid']
+NAMES = ['ls', 'vr15', 'vr60', 'vr240', 'zseas', 'f5', 'f30', 'f60', 'flow30', 'bdev', 'resid', 'mom']
 R = []
 for (ev, c, x), q in quotes.items():
     for tau in TAUS:
@@ -83,15 +79,16 @@ for (ev, c, x), q in quotes.items():
         bdev = ((m - P) - float(np.mean(bd))) / s if len(bd) >= 20 else 0.0
         fl = (cb[i + 1] - cb[i - 29]) / max(cv[i + 1] - cv[i - 29], 1e-9) - 0.5
         fm = [(P - bp[i - h]) / s for h in (5, 30, 60)]
+        mom = (m - M[t - 1800]) / s if (t - 1800) in M else 0.0
         for (K, b, a), rr in zip(r, res):
             z = float(norm.ppf((a + b) / 200))
-            R.append([c, tau, K, b, a, 1.0 if x > K else 0.0, z] + [z * math.log(s / (P * u * math.sqrt(T))) for u in v] + [z * seas[((c - 1) // 3600) % 24]] + fm + [fl, bdev, float(rr)])
+            R.append([c, tau, K, b, a, 1.0 if x > K else 0.0, z] + [z * math.log(s / (P * u * math.sqrt(T))) for u in v] + [z * seas[((c - 1) // 3600) % 24]] + fm + [fl, bdev, float(rr), mom])
 R = np.array(R); c, tau, K, bid, ask, y, z = R[:, :7].T
 FE = dict(zip(NAMES, [z] + list(R[:, 7:].T)))
-for k in ('f5', 'f30', 'f60', 'bdev'): FE[k] = np.clip(FE[k], -3, 3)
+for k in ('f5', 'f30', 'f60', 'bdev', 'mom'): FE[k] = np.clip(FE[k], -3, 3)
 mid = (bid + ask) / 200; off = np.log(mid / (1 - mid)); ALL = np.ones(len(R), bool)
 isA = c < SPLIT if SPLIT else ALL
-USE = OPT.get('terms', ','.join(NAMES)).split(',')
+USE = OPT.get('terms', ','.join(k.split(':')[0] for k in OPT['frozen'].split(',')) if 'frozen' in OPT else ','.join(NAMES)).split(',')
 print(f'set {SET}: events {len(set(c))}, rows {len(R)}; terms {USE}')
 def fit(rows, names=USE):
     X = np.column_stack([FE[n][rows] for n in names]); yy, oo, cl = y[rows], off[rows], c[rows]; b = np.zeros(X.shape[1])

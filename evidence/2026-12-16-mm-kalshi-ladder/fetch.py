@@ -18,8 +18,11 @@ def get(url, tries=60):
             with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'research-client'}), timeout=30) as r:
                 return json.load(r)
         except Exception as e:
-            if k == tries - 1: raise
+            if k == tries - 1 or ' 400' in str(e) or ' 404' in str(e): raise
             time.sleep(4.0 if '429' in str(e) else 1.5 * (k + 1))
+def c_ok(t, ticker, grp):
+    c = {e: cc for e, cc, _ in grp}[ticker.rsplit('-T', 1)[0]]
+    return c - 3900 <= t <= c
 step = sys.argv[1]
 if step == 'markets':
     with open(OUT / 'markets.jsonl', 'w') as f:
@@ -54,6 +57,54 @@ elif step == 'older':
             out = [{'ticker': mm['market_ticker'], 'c': [(x['end_period_ts'], x.get('yes_bid', {}).get('close_dollars'), x.get('yes_ask', {}).get('close_dollars'), x.get('volume_fp')) for x in mm.get('candlesticks', [])]} for mm in jj.get('markets', [])]
             f.write(json.dumps({'event': e, 'close': c, 'x': v, 'm': out}) + '\n'); f.flush(); time.sleep(2.0)
     print('older done', flush=True)
+elif step == 'exante':
+    # Clean re-download. The earlier steps chose strikes within 0.7% of the SETTLEMENT value, which
+    # drops live strikes as a function of the outcome (26% of them 45 minutes out). Here the strike
+    # window is fixed by information known an hour before the close: the $100 grid within 2% of the
+    # Binance perp close at (close - 60 min). Sets: design (A and B) and R. Two hourly events a request (larger requests are refused).
+    import numpy as np
+    from zoneinfo import ZoneInfo
+    name = sys.argv[2]; lim = int(sys.argv[3]) if len(sys.argv) > 3 else 10 ** 9
+    spans = {'design': SPANS[:2], 'R': [(ts(2026, 10, 31), ts(2026, 11, 16))]}[name]
+    bn = np.load(OUT.parent / 'bn' / 'perp1m.npy'); p0 = dict(zip(bn[:, 0].astype(int).tolist(), bn[:, 1].tolist()))
+    xs = {}
+    if (OUT / 'markets.jsonl').exists():
+        for line in open(OUT / 'markets.jsonl'):
+            m = json.loads(line)
+            try: xs[m['event_ticker']] = float(m['expiration_value'])
+            except (TypeError, ValueError): pass
+    if (OUT / 'candlesR.jsonl').exists():
+        for line in open(OUT / 'candlesR.jsonl'):
+            m = json.loads(line)
+            if m['x'] is not None: xs[m['event']] = m['x']
+    out = OUT / f'x-{name}.jsonl'
+    have = {json.loads(x)['event'] for x in open(out)} if out.exists() else set()
+    todo = []
+    for a, b in spans:
+        for c in range(a + 3600, b + 1, 3600):
+            lt = datetime.fromtimestamp(c, ZoneInfo('America/New_York')); e = f"KXBTCD-{lt:%y}{lt:%b}".upper() + f"{lt:%d%H}"
+            if e not in have: todo.append((e, c))
+    with open(out, 'a') as f:
+        for g in range(0, min(len(todo), lim), 2):
+            grp = []; tick = []
+            for e, c in todo[g:g + 2]:
+                P = p0.get(c - 3600)
+                if e not in xs:
+                    ms = get(f'{B}/markets?event_ticker={e}&limit=1').get('markets', []); time.sleep(1.0)
+                    try: xs[e] = float(ms[0]['expiration_value'])
+                    except (IndexError, TypeError, ValueError, KeyError): xs[e] = None
+                if P is None or xs[e] is None:
+                    f.write(json.dumps({'event': e, 'close': c, 'x': xs[e], 'p0': P, 'm': []}) + '\n'); continue
+                ks = [k * 100 for k in range(int(P * 0.98 // 100) + 1, int(P * 1.02 // 100) + 1)]
+                grp.append((e, c, P)); tick += [f'{e}-T{k - 0.01:.2f}' for k in ks]
+            if not grp: continue
+            jj = get(f"{B}/markets/candlesticks?market_tickers={','.join(tick)}&start_ts={grp[0][1] - 3900}&end_ts={grp[-1][1]}&period_interval=1")
+            by = {}
+            for mm in jj.get('markets', []):
+                by.setdefault(mm['market_ticker'].rsplit('-T', 1)[0], []).append({'ticker': mm['market_ticker'], 'c': [(x['end_period_ts'], x.get('yes_bid', {}).get('close_dollars'), x.get('yes_ask', {}).get('close_dollars'), x.get('volume_fp')) for x in mm.get('candlesticks', []) if c_ok(x['end_period_ts'], mm['market_ticker'], grp)]})
+            for e, c, P in grp: f.write(json.dumps({'event': e, 'close': c, 'x': xs[e], 'p0': P, 'm': by.get(e, [])}) + '\n')
+            f.flush(); time.sleep(2.0)
+    print('exante done', name, flush=True)
 else:
     # one batch request per hourly event: all strikes within 0.7% of the settlement value
     from collections import defaultdict

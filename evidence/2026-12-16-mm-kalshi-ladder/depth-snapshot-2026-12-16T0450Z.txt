@@ -1,0 +1,13 @@
+Kalshi hourly BTC ladder: one live order-book snapshot (public data, read only, no account)
+Event KXBTCD-26DEC1600 (closes 2026-12-16T05:00Z), read 04:50Z, about 10 minutes before close.
+Coinbase BTC-USD last 44,918.95 at 04:49:54Z. The tool returns at most ten levels a side.
+This event is outside every study set (after TEST ends at 2026-12-16T00Z). Nothing here was used to fit anything.
+
+strike      best bid (size)   next bids                 best ask (size)   next asks
+44,799.99   95c (1,489)       94c (2,118) 93c (1,904)   96c (3,188)       97c (3,177)
+44,899.99   63c (68)          62c (176)   61c (1,051)   64c (2,283)       65c (1,148) 66c (1,123)
+44,999.99   13c (683)         12c (1,367) 11c (2,024)   14c (295)         15c (1,867) 16c (941)
+
+Reading: the best price showed 68 to 3,188 contracts; within two cents of it, 1,300 to 6,000.
+The study's 100 contracts an order is small against this one snapshot. One snapshot is not a
+depth study: size at other times of day, and how fast these quotes pull, are not measured.

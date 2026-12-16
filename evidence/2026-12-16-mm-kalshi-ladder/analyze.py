@@ -26,29 +26,21 @@ ts = lambda *a: int(datetime(*a, tzinfo=UTC).timestamp())
 TEST0 = ts(2026, 12, 8, 13); SPLIT = ts(2026, 11, 27, 12)
 TAUS = (45, 30, 15, 5)
 SET_R = 'R' in sys.argv[2:]                                   # replication set, frozen rule (prereg ...-ladder-fade.md)
-mk = {}
-for line in ([] if SET_R else open(L + 'markets.jsonl')):
-    m = json.loads(line); c = int(datetime.fromisoformat(m['close_time'].replace('Z', '+00:00')).timestamp())
-    if c >= TEST0: continue                                   # TEST: never read here
-    try: mk[m['ticker']] = (m['event_ticker'], c, float(m['floor_strike']), float(m['expiration_value']))
-    except (TypeError, ValueError): pass
-quotes = defaultdict(dict)                                    # (event, close) -> minute ts -> list of (K, bid, ask)
-RJ = []
-if SET_R:
-    for line in open(L + 'candlesR.jsonl'):
-        e = json.loads(line)
-        if e['x'] is None: continue
-        for mm in e['m']:
-            mk[mm['ticker']] = (e['event'], e['close'], float(mm['ticker'].rsplit('-T', 1)[1]), e['x']); RJ.append(mm)
-    SPLIT = ts(2026, 11, 8)
-for line in (RJ if SET_R else open(L + 'candles.jsonl')):
-    j = line if SET_R else json.loads(line)
-    if j['ticker'] not in mk: continue
-    ev, c, K, x = mk[j['ticker']]
-    for t, b, a, v in j['c']:
-        if b is None or a is None: continue
-        b, a = float(b) * 100, float(a) * 100
-        if 0 < b < a < 100: quotes[(ev, c, x)].setdefault(int(t), []).append((K, b, a))
+# Clean data only (fetch.py exante): the strike window is fixed an hour before the close, so which
+# strikes are present does not depend on the outcome. The first download (strikes within 0.7% of the
+# settlement value) is no longer read; see download-window-flaw.txt.
+mk = {}; quotes = defaultdict(dict)                           # (event, close, x) -> minute ts -> list of (K, bid, ask)
+for line in open(L + ('x-R.jsonl' if SET_R else 'x-design.jsonl')):
+    e = json.loads(line)
+    if e['x'] is None: continue
+    assert e['close'] < TEST0, 'TEST is not read here'
+    for mm in e['m']:
+        K = float(mm['ticker'].rsplit('-T', 1)[1])
+        for t, b, a, v in mm['c']:
+            if b is None or a is None: continue
+            b, a = float(b) * 100, float(a) * 100
+            if 0 < b < a < 100: quotes[(e['event'], e['close'], e['x'])].setdefault(int(t), []).append((K, b, a))
+if SET_R: SPLIT = ts(2026, 11, 8)
 def ladder(rows):
     r = [(K, b, a) for K, b, a in rows if 5 <= (a + b) / 2 <= 95 and a - b <= 4]
     if len(r) < 3: return None

@@ -1,3 +1,5 @@
+> **Superseded 2026-12-16.** The numbers below came from a download that chose strikes by the settlement value (see `download-window-flaw.txt`). They are not evidence. Clean-data results: `clean-design-*.txt`; the rewrite follows the replication look.
+
 # Kalshi hourly BTC ladder (KXBTCD): design-half result. No mispricing; one weak lead being replicated.
 
 Date: 2026-12-16. Public Kalshi history, simulation only. No orders, no account.

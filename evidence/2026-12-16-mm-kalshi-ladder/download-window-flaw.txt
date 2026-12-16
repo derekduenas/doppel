@@ -1,0 +1,32 @@
+Flaw found in the first ladder download, 2026-12-16 (before any replication data was analysed)
+
+The first download (fetch.py candles / older) kept strikes within 0.7% of each event's SETTLEMENT value.
+That makes a strike's presence depend on the outcome. Measured on the design set with trunc_check.py
+(run against analyze2.py at commit e36c536, first download):
+
+minutes before close   live strikes expected   outside the download window
+45                     3,142                   830 (26.4%)
+30                     2,566                   474 (18.5%)
+15                     1,737                   147 (8.5%)
+ 5                       534                     7 (1.3%)
+
+Which way it pushes: a favourite strike is dropped mostly when it went on to win by a wide margin, a
+long shot mostly when it lost by a wide margin. So favourites look worse and long shots look better
+in the kept rows than they were.
+
+null_sim.py: outcomes drawn from the ladder itself (so the ladder is exactly right), full $100 grid
+rebuilt from each snapshot's fit, same window applied to the simulated outcome, 200 repeats:
+  window on outcome:  vr15 +0.137 (sd 0.255)   vr240 +0.047 (sd 0.215)   bdev +0.067 (sd 0.657)
+  no window:          vr15 -0.011 (sd 0.183)   vr240 -0.001 (sd 0.157)   bdev -0.086 (sd 0.759)
+  first-download fit: vr15 -0.454              vr240 -0.735              bdev +1.644
+So the window by itself does not create the model-v2 coefficients (it pushes vr slightly the other
+way), but it biases the order test in ways that differ by side, so no P&L from the first download
+is kept as evidence.
+
+Also checked (align_check.py): the Binance bar stamped t ends at t. Correlation of the one-minute
+change in the ladder centre with the Binance bar at t-1, t, t+1: +0.047, +0.978, +0.035 (n 18,132).
+
+Fix: fetch.py exante. Strike window = $100 grid within 2% of the Binance perp close one hour before
+the event closes (known in advance, independent of the outcome). Design and R are downloaded again
+with it; every ladder number is recomputed on the clean files. The partial first download of R
+(146 of 384 events) was never analysed and is not used.

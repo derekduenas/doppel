@@ -1,0 +1,52 @@
+=== analyze.py mom (clean design)
+events 358 (A 248, B 110), rows 7996; ladder std / realised std: median 0.95
+
+Calibration by price (all snapshots): mid bucket, rows, mean mid, share yes, difference (cents), t by event
+   5-20   2128   10.8   10.4  -0.46  t -0.4
+  20-40   1281   29.5   25.8  -3.76  t -1.9
+  40-60   1121   49.8   48.0  -1.83  t -0.8
+  60-80   1335   70.7   71.9  +1.22  t +0.6
+  80-95   2127   89.2   91.5  +2.27  t +2.2
+
+fit on A: mom:-0.046(t-0.9)
+
+fit on B: mom:-0.098(t-1.5)
+
+fit on A+B: mom:-0.059(t-1.4)
+
+Out of half taker test (100 contracts per order, full Kalshi fee, held to settlement)
+ fit trade margin orders events c/contract        $ t(event)  t(day)
+   A     B      1     17     15      14.51      247     1.27    1.55
+   A     B      2      7      6      14.47      101     0.71    0.92
+   A     B      3      3      3      23.31       70     0.79    1.00
+   A     B      5      1      1     -40.67      -41    -1.00   -1.00
+   B     A      1    182    128      -0.14      -26    -0.04   -0.04
+   B     A      2    127    102      -0.78     -100    -0.16   -0.19
+   B     A      3     88     75      -5.49     -483    -1.00   -0.88
+   B     A      5     41     39      -4.62     -190    -0.56   -0.52
+=== analyze.py five terms (clean design)
+events 358 (A 248, B 110), rows 7996; ladder std / realised std: median 0.95
+
+Calibration by price (all snapshots): mid bucket, rows, mean mid, share yes, difference (cents), t by event
+   5-20   2128   10.8   10.4  -0.46  t -0.4
+  20-40   1281   29.5   25.8  -3.76  t -1.9
+  40-60   1121   49.8   48.0  -1.83  t -0.8
+  60-80   1335   70.7   71.9  +1.22  t +0.6
+  80-95   2127   89.2   91.5  +2.27  t +2.2
+
+fit on A: ls:+0.185(t+2.0)  vr:+0.090(t+0.2)  resid:-0.788(t-0.8)  mom:-0.049(t-0.9)  ls5:-0.142(t-0.8)
+
+fit on B: ls:+0.131(t+1.0)  vr:-0.626(t-1.1)  resid:-0.476(t-0.3)  mom:-0.110(t-1.5)  ls5:+0.149(t+0.3)
+
+fit on A+B: ls:+0.169(t+2.1)  vr:-0.092(t-0.3)  resid:-0.693(t-0.9)  mom:-0.063(t-1.4)  ls5:-0.104(t-0.6)
+
+Out of half taker test (100 contracts per order, full Kalshi fee, held to settlement)
+ fit trade margin orders events c/contract        $ t(event)  t(day)
+   A     B      1    167     92       3.69      616     1.42    1.56
+   A     B      2     19     16       5.08       97     0.45    0.52
+   A     B      3      7      7       9.78       68     0.51    1.30
+   A     B      5      1      1     -40.67      -41    -1.00   -1.00
+   B     A      1    534    220      -1.29     -690    -0.65   -0.68
+   B     A      2    337    174      -2.09     -705    -0.76   -0.86
+   B     A      3    227    137      -2.12     -480    -0.67   -0.61
+   B     A      5     94     75      -5.48     -515    -1.20   -1.48
