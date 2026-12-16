@@ -5,11 +5,11 @@ No Kalshi data is used, so the fit is out of sample for every Kalshi period.
 
   law.py fit            -> {OUT}/law.json  (volatility model, tail calibration, drift terms) and a report
 """
-import sys, json, glob, datetime as dt
+import sys, os, json, glob, datetime as dt
 import numpy as np
 from scipy.special import ndtr, ndtri
 from fetchmin import OUT, SETS
-from panel import spot, SYM
+from panel import spot, SYM, fresh
 from lib import VOLX, clus
 
 def synth(S, B, a, b, step=60, seed=0):
@@ -22,7 +22,7 @@ def synth(S, B, a, b, step=60, seed=0):
     def imb(X, h): i1 = T - X['t0'] - 1; vv = X['cv'][i1] - X['cv'][i1 - h]; return (X['cb'][i1] - X['cb'][i1 - h]) / np.maximum(vv, 1e-12) - 0.5
     volu = lambda X, h: X['cv'][T - X['t0'] - 1] - X['cv'][T - X['t0'] - 1 - h]
     k = avg(S, op - 60, op); e = avg(S, cl - 60, cl); lpT = at(S, T)
-    return dict(slot=cl, tau=tau, Y=(e >= k).astype(float), d=lpT - k, rT=e - lpT, rv60=rv(S, T, 60), rv300=rv(S, T, 300), rv900=rv(S, T, 900), rv3600=rv(S, T, 3600), rv14400=rv(S, T, 14400),
+    return dict(ok=fresh(S, T) & fresh(B, T) & fresh(S, op) & fresh(S, cl), slot=cl, tau=tau, Y=(e >= k).astype(float), d=lpT - k, rT=e - lpT, rv60=rv(S, T, 60), rv300=rv(S, T, 300), rv900=rv(S, T, 900), rv3600=rv(S, T, 3600), rv14400=rv(S, T, 14400),
                 brv300=rv(B, T, 300), m60=mom(S, 60), m300=mom(S, 300), m900=mom(S, 900), m3600=mom(S, 3600), i60=imb(S, 60), i300=imb(S, 300), i900=imb(S, 900),
                 b60=mom(B, 60), b300=mom(B, 300), bi60=imb(B, 60), sv60=volu(S, 60), sv14400=volu(S, 14400), hour=(T % 86400) / 3600.0,
                 fut_rv=np.where(tau > 60, np.sqrt(np.maximum(S['q'][cl - S['t0'] - 60] - S['q'][T - S['t0']], 1e-14) / np.maximum(tau - 60, 1)), np.nan))
@@ -37,13 +37,16 @@ def zfeat(z):
     """piecewise-linear basis in z (odd-symmetric fit is not imposed)."""
     z = np.clip(z, -6, 6); return np.c_[[np.clip((z - a) / (b - a), 0, 1) for a, b in zip(ZK[:-1], ZK[1:])]].T
 
-def fit():
+def fit(tag='PRE'):
+    """tag PRE -> law.json (used for DISCOVERY, VALIDATION, SPARE); tag L<month> -> law-L<month>.json (used for archive month A<month>)."""
     from sklearn.linear_model import LogisticRegression
-    a, b = SETS['PRE']; a2 = a + dt.timedelta(days=1); law = {}; rep = []
+    a, b = SETS[tag]; a2 = a + dt.timedelta(days=1); law = {}; rep = []
     B = spot('BTCUSDT', a, b)
     for coin, sym in SYM.items():
-        if not glob.glob(f'{OUT}/s-{sym}-2026-09-1*.npz'): print('no PRE spot for', coin); continue
-        S = spot(sym, a, b); D = synth(S, B, a2, b); n = len(D['Y']); half = D['slot'] < (a2.timestamp() + b.timestamp()) / 2
+        if not os.path.exists(f"{OUT}/s-{sym}-{a.strftime('%Y-%m-%d')}.npz") or not os.path.exists(f"{OUT}/s-{sym}-{(b - dt.timedelta(days=1)).strftime('%Y-%m-%d')}.npz"): print('no spot for', coin, tag); continue
+        S = spot(sym, a, b); D = synth(S, B, a2, b); D = {k_: v_[D['ok']] for k_, v_ in D.items()}; n = len(D['Y'])
+        if n < 20000: print('too few rows with spot for', coin, tag, n); continue
+        half = D['slot'] < (a2.timestamp() + b.timestamp()) / 2
         X = vol_design(D); k = np.isfinite(D['fut_rv']) & (D['tau'] >= 180); y = np.log(D['fut_rv'] + 1e-7)
         beta = np.linalg.lstsq(X[k & half], y[k & half], rcond=None)[0]; r2 = 1 - np.var((y - X @ beta)[k & ~half]) / np.var(y[k & ~half])
         beta = np.linalg.lstsq(X[k], y[k], rcond=None)[0]; sig = np.exp(X @ beta); st = sig * np.sqrt(np.maximum(D['tau'] - 40, 20)); z = D['d'] / st
@@ -65,6 +68,6 @@ def fit():
             x = x[o] - x[o].mean(); bb = (x * e[o]).sum() / (x * x).sum(); u, inv = np.unique(D['slot'][o] // 900, return_inverse=True); s = np.bincount(inv, x * (e[o] - bb * x)); out.append(f'{nme} {bb:+.2f} (t {bb / (np.sqrt((s ** 2).sum()) / (x * x).sum()):+.1f}, {bb * x.std():+.2f}c/sd)')
         print('   drift terms (second half): ' + '; '.join(out))
         law[coin] = dict(vol=beta.tolist(), cal=cal)
-    json.dump(dict(zk=ZK.tolist(), law=law), open(f'{OUT}/law.json', 'w')); print('saved law.json')
+    fn = 'law.json' if tag == 'PRE' else f'law-{tag}.json'; json.dump(dict(zk=ZK.tolist(), law=law, fitted_on=[str(a), str(b)]), open(f'{OUT}/{fn}', 'w')); print('saved', fn)
 
-if __name__ == '__main__': fit()
+if __name__ == '__main__': fit(sys.argv[2] if len(sys.argv) > 2 else 'PRE')

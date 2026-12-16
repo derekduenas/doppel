@@ -1,0 +1,35 @@
+=== DISCOVERY: sets ['DISCOVERY'] ===
+  DISCOVERY: rows 191,481; windows by coin ETH 2,280, SOL 2,280, XRP 2,280, DOGE 2,280, BNB 2,280, HYPE 2,278
+--- R1 ---
+DISCOVERY  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 6,995 in 1,658 slots; mean +1.399 c per contract, t +3.38 (slot-clustered); bootstrap 95% [+0.56, +2.19], 99% [+0.27, +2.42], 99.9% [-0.08, +2.70], share of 100,000 resamples <= 0: 0.00083; bootstrap-t one-sided p 0.00262
+  win rate 95.6%, trades losing more than 50 c: 309
+  entries at a sub-penny price: 80.2%; mean price paid 93.78 c
+  by coin: ETH +1.22 (t +1.5, n 1271); SOL +1.00 (t +1.2, n 1266); XRP +1.15 (t +1.4, n 1466); DOGE +1.26 (t +1.5, n 1095); BNB +2.10 (t +2.4, n 1123); HYPE +2.00 (t +2.6, n 774)
+  by week: w0 +2.16 (t +3.2); w1 +0.48 (t +0.5); w2 +1.06 (t +1.5); w3 +2.08 (t +2.4)
+  first signal per window and coin only: trades 3,696, mean +1.073 c, t +2.30, bootstrap-t one-sided p 0.01886
+  clustered by UTC day instead: t +3.42 (24 days)
+--- R2 ---
+DISCOVERY  {'name': 'blend', 'c': [-0.0218, 0.7226, 0.3344], 'margin': 0.01, 'tmin': 180, 'tmax': 840}
+  trades 8,685 in 1,802 slots; mean +2.690 c per contract, t +3.53 (slot-clustered); bootstrap 95% [+1.18, +4.17], 99% [+0.69, +4.63], 99.9% [+0.13, +5.15], share of 100,000 resamples <= 0: 0.00026; bootstrap-t one-sided p 0.00032
+  win rate 73.8%, trades losing more than 50 c: 1,326
+  entries at a sub-penny price: 18.7%; mean price paid 70.01 c
+  by coin: ETH +1.66 (t +1.1, n 1827); SOL +2.09 (t +1.3, n 1059); XRP +2.96 (t +1.9, n 1681); DOGE +1.81 (t +1.1, n 1165); BNB +4.09 (t +2.8, n 2330); HYPE +2.43 (t +1.1, n 623)
+  by week: w0 +3.43 (t +2.4); w1 +1.92 (t +1.3); w2 +2.61 (t +1.8); w3 +2.65 (t +1.4)
+  first signal per window and coin only: trades 4,337, mean +2.168 c, t +3.06, bootstrap-t one-sided p 0.00114
+  clustered by UTC day instead: t +4.07 (25 days)
+--- R3 ---
+DISCOVERY  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'kind': 'maker'}
+  trades 5,455 in 1,519 slots; mean +1.418 c per contract, t +2.89 (slot-clustered); bootstrap 95% [+0.42, +2.34], 99% [+0.09, +2.60], 99.9% [-0.30, +2.90], share of 100,000 resamples <= 0: 0.00309; bootstrap-t one-sided p 0.00628
+  win rate 94.8%, trades losing more than 50 c: 281
+  by coin: ETH +1.29 (t +1.4, n 1032); SOL +0.92 (t +1.0, n 1007); XRP +1.26 (t +1.4, n 1182); DOGE +1.12 (t +1.1, n 839); BNB +2.06 (t +1.9, n 795); HYPE +2.36 (t +2.5, n 600)
+  by week: w0 +2.27 (t +2.8); w1 +0.35 (t +0.3); w2 +1.04 (t +1.2); w3 +2.19 (t +2.1)
+  first signal per window and coin only: trades 3,135, mean +0.967 c, t +1.81, bootstrap-t one-sided p 0.04667
+  clustered by UTC day instead: t +3.00 (24 days)
+--- description only (not tests) ---
+  R1, entry one minute later             trades   6,992  mean +1.038 c  t +2.62
+  R1, worst quote of the next minute     trades   6,986  mean -1.201 c  t -2.90
+  R1 without the law                     trades  27,936  mean +0.302 c  t +0.92
+  R1, fee rounded up to a whole cent     trades   6,995  mean +0.803 c  t +1.94
+  R1, entry at the next whole cent       trades   6,995  mean +1.027 c  t +2.48
+saved test-DISCOVERY.json
