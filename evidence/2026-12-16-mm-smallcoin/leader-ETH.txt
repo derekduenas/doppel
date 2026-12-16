@@ -1,0 +1,5 @@
+ETH DESIGN: 7,220 Binance futures triggers (3 bp in 500 ms, first after 2 s quiet). MEASUREMENT.
+When each venue first shows 3 bp the same way (against its own price 500 ms before), relative to the futures trigger, ms:
+  venue     found    p10    p25    p50    p75    p90  earlier by 10+  earlier by 20+
+  SPOT        60%    -65    -10      2     41    171             25%             19%
+  BYBIT       73%    -84    -19     -1     12     90             33%             24%

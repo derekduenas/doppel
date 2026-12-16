@@ -45,3 +45,34 @@ clock offset, from round-trip time Ohio to the Binance host.
 
 Limits: one coin, 2.31 days, one trigger rule chosen before this cut but with several alignments
 looked at afterwards; no order book, so what a late order would have been filled at is unknown.
+
+## 5. Clock checks reported by Ohio, 2026-12-16 (not reproduced here)
+
+200 TCP connects Ohio to the Binance futures host: round trip min 130.2 ms, median 134.8 ms; half
+of that (65.1 to 67.4 ms) equals the one-way delay measured against Binance's stamp (66.8 ms), so
+Binance's clock is not off. Kalshi messages arrive at least 1.73 ms after `created_time` over
+124,214 trades. Ohio's volume profile is in receive times on one clock and puts the surge 10 to 20
+ms before the Binance tick arrives. The pack therefore trades on Kalshi about 44 to 54 ms after the
+Binance event. Straight-line fibre Tokyo to Columbus is about 52 ms (10,537 km); the best line
+quoted to us is 64 ms. Inference, not proven: the pack's link is not fibre.
+
+## 6. Does another venue move first? No (leader.py, leader-ETH.txt, fine-ETH-trigSPOTETH.txt, fine-ETH-trigBYBITETH.txt)
+
+Binance spot and Bybit perpetual cross 3 bp at a median of +2 ms and -1 ms from the Binance futures
+trigger (each venue's own clock). Aligning Kalshi ETH volume on either gives the same wall: 115,744
+and 121,768 contracts a day at 40-50 ms against 18,957 and 17,351 in the bin before. OKX's archive
+did not parse and was not used.
+
+## 7. Is the pack absent on a smaller coin? Not on XRP, first look only (fine-XRP-first-look.txt)
+
+25 XRP windows (0.26 days; download still running when this was written): with-the-move volume
+sits at 30-60 ms (27,197, 44,349 and 72,067 contracts a day in the three bins), 2,445 at 70-80 ms.
+Too little data to read pay.
+
+## 8. Can the pack's own Kalshi prints be the trigger? Not better than the tail (burst.py, burst-ETH-n*.txt)
+
+Trigger: 300 contracts one way within 5 ms on Kalshi ETH, 4,947 a day. Trades inside the burst
+lose 2.03 c after fee (t -12.6): most bursts are large orders walking the book, not the pack.
+Takers following 4 to 10 ms later earned +1.49, +1.64 and +1.89 c (t 2.1, 1.3, 1.6) on 87,064
+contracts a day, the same size of result as the 60-80 ms slot in section 1 and probably the same
+trades. Three thresholds (100, 300, 1000) were looked at.
