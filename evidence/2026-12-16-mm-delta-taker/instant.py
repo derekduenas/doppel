@@ -30,7 +30,7 @@ T0, T1 = {'design2': (ts(2026, 11, 28, 3), ts(2026, 12, 3, 0)), 'devspent': (ts(
 assert not (T0 < ts(2026, 11, 28, 3) and T1 > ts(2026, 11, 27, 1)) and T1 <= ts(2026, 12, 3, 0), 'sealed period'
 ARR = [int(x) for x in opt['arr'].split(',')] if 'arr' in opt else ([-50, 0, 30, 65, 80, 95, 110, 135] if TRIG == 'binance' else [0, 15, 30, 50, 80])
 KAP = float(opt.get('kappa', 1.0)); MG = float(opt.get('margin', 2.0)); CAP = float(opt.get('cap', 100.0)); MINBP = 0.5
-MARKS = (5, 30, 60); CLIP = float(opt.get('clip', 100))  # ms; cap on (receive - venue stamp) when rebuilding venue time
+BINMS = int(opt.get('binms', 20)); MARKS = (5, 30, 60); CLIP = float(opt.get('clip', 100))  # ms; cap on (receive - venue stamp) when rebuilding venue time
 
 
 def last(t, v, at):
@@ -59,7 +59,7 @@ hours = set(); h = T0; nsig = 0
 cache0 = Cache(C); brti = cache0.brti_raw(T0 - 3600, T1 + 3600)
 while h < T1:
     cache = Cache(C)
-    bz = cache.lead('lead_binance_perp_trades', h - 910, h + 3605) if TRIG == 'binance' else cache.spot('spot_coinbase', h - 910, h + 3605)
+    bz = cache.lead('lead_binance_perp_trades', h - 910, h + 3605) if TRIG == 'binance' else cache.lead('spot_l2_coinbase', h - 910, h + 3605) if TRIG == 'cbl2' else cache.spot('spot_coinbase', h - 910, h + 3605)   # cbl2 = Coinbase best bid/ask mid from the level-2 feed, stamped at Coinbase's own time
     if len(bz['te']) < 1000:
         h += 3600; continue
     bte, bpx = srt(bz['te'], np.log(bz['px']))
@@ -108,7 +108,7 @@ while h < T1:
             P, Q = (bk.ask_px, bk.ask_qty) if sgn > 0 else (bk.bid_px, bk.bid_qty)
             acc = {}
             for k in range(k0_, k1_):
-                bn = int((tv[k] - on) // (20 * MS))
+                bn = int((tv[k] - on) // (BINMS * MS))
                 g, c_ = walk(P[k], Q[k], sgn, edge_px, CAP)
                 if g > 0:
                     avg = c_ / g; f = fee_c(avg)
@@ -129,11 +129,11 @@ def tstat(blocks, v, nb):
 
 H = len(hours); nb = H * 4
 print(f'SIMULATED exact-instant estimator. DESIGN2 {H} hours, kappa {KAP} margin {MG} cap {CAP:g}, clip {CLIP:g} ms, signals {nsig} ({nsig / H * 24:.0f}/day), 15m+5m, full 2027 fee.')
-print('Each row: orders that would arrive at a book stamp falling in that 20 ms bin after the Binance trade; $/day = mean per observed signal x signals per day.')
+print(f'Each row: orders that would arrive at a book stamp falling in that {BINMS} ms bin after the trigger ({TRIG}) at that venue own time; $/day = mean per observed signal x signals per day.')
 print(f"{'arrive ms':>10s} {'obs':>6s} {'filled':>6s} {'ct/sig':>6s} {'$/d 5s':>8s} {'$/d 60s':>8s} {'$/d settle':>10s} {'t settle':>8s} {'c/ct settle':>11s}")
-for bn in range(10):
+for bn in range(200 // BINMS):
     r = rows.get(bn, [])
     if not r: continue
     a_ = np.array(r); n_ = len(a_); sc = nsig / H * 24 / 100
     q = a_[:, 2].sum()
-    print(f"{bn * 20:>4d}-{bn * 20 + 20:<5d} {n_:6d} {(a_[:, 2] > 0).mean():6.0%} {a_[:, 2].mean():6.1f} {a_[:, 3].mean() * sc:+8,.0f} {a_[:, 4].mean() * sc:+8,.0f} {a_[:, 5].mean() * sc:+10,.0f} {tstat(a_[:, 0], a_[:, 5], nb):+8.1f} {(a_[:, 5].sum() / q if q else 0):+11.2f}")
+    print(f"{bn * BINMS:>4d}-{bn * BINMS + BINMS:<5d} {n_:6d} {(a_[:, 2] > 0).mean():6.0%} {a_[:, 2].mean():6.1f} {a_[:, 3].mean() * sc:+8,.0f} {a_[:, 4].mean() * sc:+8,.0f} {a_[:, 5].mean() * sc:+10,.0f} {tstat(a_[:, 0], a_[:, 5], nb):+8.1f} {(a_[:, 5].sum() / q if q else 0):+11.2f}")

@@ -53,3 +53,25 @@ when Coinbase moves, 50 to 70 ms before the Binance trade.
 - Where the PM US matching engine is hosted.
 - Whether Binance's `T` stamp is itself a few ms late. It would shift every venue equally and
   would not change the comparison with our own receive time.
+
+## Added 2026-12-16: trigger on Coinbase's order book instead of trades (`instant-coinbase-book.txt`)
+
+Question: would a server beside Coinbase, firing on Coinbase book moves, be inside a paying window?
+Same exact-instant replay (`instant.py cbl2 trig=cbl2 binms=10`), DESIGN2, 61 hours, simulation.
+Trigger: Coinbase best bid/ask mid moves 0.5 bp or more in 50 ms after a quiet half second, stamped
+at Coinbase's own time. 7,236 signals (2,847 a day). Dollars a day at the 5-second mark, full fee:
+
+| Order arrives after the Coinbase stamp | $/day (5 s mark) | $/day (settlement) | t (settlement) |
+|---|---|---|---|
+| 0 to 10 ms | +244 | +811 | +0.5 |
+| 10 to 20 ms | −167 | −3,551 | −2.3 |
+| 20 to 30 ms | −329 | −1,779 | −1.1 |
+| 30 to 200 ms | −188 to −956 in every bin | mixed | −1.3 to +0.5 |
+
+Nothing to win from 10 ms on, and about nothing inside 10 ms. This matches the Coinbase trade
+trigger (`instant-coinbase.txt`), which was negative from 0 ms.
+
+Limit: the recorded Coinbase book feed is batched. Only 4.8% of consecutive mid changes are under
+40 ms apart (5th percentile 40.6 ms, 25th 54.6 ms), so a stamp can be up to about 50 ms after the
+real book change. The test therefore does not cover the first 50 ms after a true book change.
+That needs an unbatched book feed, which we have not recorded.
