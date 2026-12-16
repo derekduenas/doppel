@@ -74,3 +74,26 @@ was pulled because the move came. The book is thin on exactly the side the model
 
 Four test days, one period. One-second decision grid. Boosted trees had one to four days to learn
 from, so their failure says little about trees with months of data.
+
+## 4. The same prediction used with resting orders (added later on 2026-12-16)
+
+All SIMULATION on DESIGN2 except `whopays.txt`, which is a measurement of public prints.
+Maker fee 0. Walk-forward predictions, 203 blocks.
+
+| Test | File | Rule | Result (cents per contract at 5 s) | Verdict |
+|---|---|---|---|---|
+| Resting side by agreement with the prediction | `passive.txt` | no orders; sorts real prints | no clear separation; almost no volume at the old best price on the predicted side | nothing to use |
+| Rest one tick inside a spread of 2c or more | `inside.txt` | 100 contracts for 1 s, no fill if someone else is at that price by 150 ms | no model −1.09 (t −15.0); predicted side −1.09 to −1.79; against it −1.49 to −4.43 | FAIL |
+| Who is paid, all prints | `whopays.txt` | measurement, 69M contracts | resting side +0.78; at the best price +0.38; behind it +1.35; settlement +0.67 (t 2.8) | known since 12-14, confirmed |
+| Once-a-second ladder 1, 2, 3 ticks behind the best price | `deep.txt` | fill only when takers print through our price | no model −1.46, −1.68, −1.81 (t −19 to −20); predicted side −1.75 to −2.24; pulling the side at risk −1.43 to −1.90 | FAIL |
+
+Reading:
+
+- The prediction sorts fills the right way (the placebo side is worse in the inside-spread test)
+  but never to above zero.
+- The real resting side earns +1.35c behind the best price. Our simulated orders at the same
+  prices lose about 1.5c. The difference, about 3c a contract, is what the real firms keep by
+  cancelling before the print and what a once-a-second quoter gives away. A slow quoter is
+  filled only on the prints the fast ones stepped away from.
+- So on PM US BTC the same wall stands on both sides of the book: takers are late to stale
+  quotes, slow makers are the stale quotes.

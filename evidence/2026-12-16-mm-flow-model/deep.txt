@@ -1,0 +1,34 @@
+DESIGN2, SIMULATION, walk-forward. 203 15-minute blocks (51 hours). $ figures are per 24 hours. Maker fee 0.
+
+=== 1 tick(s) behind the best price
+  both sides (no model)          fills  10619  contracts/day  256,776  c/ct 5s -1.46 (t -19.9)  60s -1.63 (t -11.1)  settle -1.68 (t -11.5)  $/day 60s  -4,185  settle  -4,318  by day [19, -3563, -1606, -3981]
+ theta 0.25c:
+  signal side only               fills   8839  contracts/day  207,349  c/ct 5s -1.75 (t -17.4)  60s -1.67 (t -5.4)  settle -2.14 (t -5.8)  $/day 60s  -3,343  settle  -4,441  by day [-12, -4421, -1003, -3956]
+  safe: pull the side at risk    fills  10665  contracts/day  256,631  c/ct 5s -1.52 (t -19.6)  60s -1.76 (t -9.4)  settle -1.85 (t -9.9)  $/day 60s  -4,488  settle  -4,742  by day [-39, -3511, -1599, -4880]
+  against (placebo)              fills   9804  contracts/day  237,051  c/ct 5s -1.52 (t -17.1)  60s -1.64 (t -6.7)  settle -1.62 (t -6.2)  $/day 60s  -3,833  settle  -3,841  by day [33, -3367, -1641, -3148]
+ theta 0.5c:
+  signal side only               fills   4560  contracts/day  113,868  c/ct 5s -1.87 (t -11.0)  60s -1.08 (t -1.9)  settle -2.27 (t -2.8)  $/day 60s  -1,104  settle  -2,583  by day [-107, -1267, -1453, -2635]
+  safe: pull the side at risk    fills  10685  contracts/day  257,742  c/ct 5s -1.43 (t -20.0)  60s -1.59 (t -10.0)  settle -1.60 (t -9.8)  $/day 60s  -4,088  settle  -4,123  by day [9, -3535, -1510, -3683]
+  against (placebo)              fills   6451  contracts/day  165,361  c/ct 5s -2.01 (t -16.1)  60s -1.75 (t -4.8)  settle -1.88 (t -3.2)  $/day 60s  -2,706  settle  -3,101  by day [120, -3534, -2020, -1123]
+
+=== 2 tick(s) behind the best price
+  both sides (no model)          fills  10624  contracts/day  251,369  c/ct 5s -1.68 (t -20.2)  60s -1.66 (t -8.9)  settle -1.76 (t -9.8)  $/day 60s  -4,141  settle  -4,420  by day [-75, -3596, -1488, -4187]
+ theta 0.25c:
+  signal side only               fills   7067  contracts/day  167,420  c/ct 5s -2.07 (t -15.8)  60s -1.51 (t -4.4)  settle -1.81 (t -3.4)  $/day 60s  -2,365  settle  -3,029  by day [101, -2474, -829, -3203]
+  safe: pull the side at risk    fills  10293  contracts/day  241,305  c/ct 5s -1.65 (t -19.5)  60s -1.54 (t -6.6)  settle -1.99 (t -8.6)  $/day 60s  -3,672  settle  -4,804  by day [27, -4067, -1370, -4748]
+  against (placebo)              fills   8600  contracts/day  207,666  c/ct 5s -1.75 (t -16.7)  60s -1.71 (t -5.7)  settle -1.58 (t -4.5)  $/day 60s  -3,441  settle  -3,286  by day [57, -3604, -1363, -2038]
+ theta 0.5c:
+  signal side only               fills   3139  contracts/day   79,944  c/ct 5s -2.14 (t -9.7)  60s -1.01 (t -1.5)  settle -2.16 (t -2.1)  $/day 60s    -686  settle  -1,723  by day [-7, -1906, -504, -1228]
+  safe: pull the side at risk    fills  10686  contracts/day  249,702  c/ct 5s -1.63 (t -19.9)  60s -1.46 (t -7.3)  settle -1.67 (t -8.7)  $/day 60s  -3,629  settle  -4,177  by day [-73, -3731, -1392, -3637]
+  against (placebo)              fills   4893  contracts/day  126,797  c/ct 5s -2.29 (t -15.0)  60s -1.61 (t -3.6)  settle -1.85 (t -2.6)  $/day 60s  -1,844  settle  -2,345  by day [75, -2139, -939, -1954]
+
+=== 3 tick(s) behind the best price
+  both sides (no model)          fills   9978  contracts/day  237,044  c/ct 5s -1.81 (t -19.0)  60s -1.79 (t -7.7)  settle -2.04 (t -8.3)  $/day 60s  -4,180  settle  -4,843  by day [-13, -4678, -1037, -4512]
+ theta 0.25c:
+  signal side only               fills   5231  contracts/day  128,146  c/ct 5s -2.15 (t -13.7)  60s -1.44 (t -3.2)  settle -2.36 (t -3.4)  $/day 60s  -1,648  settle  -3,019  by day [40, -2604, -1623, -2197]
+  safe: pull the side at risk    fills   9140  contracts/day  216,816  c/ct 5s -1.90 (t -19.4)  60s -1.86 (t -6.8)  settle -2.67 (t -8.9)  $/day 60s  -3,880  settle  -5,793  by day [18, -5830, -1018, -5419]
+  against (placebo)              fills   7018  contracts/day  169,687  c/ct 5s -1.97 (t -16.8)  60s -1.70 (t -4.7)  settle -1.69 (t -3.6)  $/day 60s  -2,709  settle  -2,863  by day [11, -3502, -1405, -1158]
+ theta 0.5c:
+  signal side only               fills   2144  contracts/day   55,399  c/ct 5s -2.24 (t -8.2)  60s -1.31 (t -1.6)  settle -2.27 (t -1.8)  $/day 60s    -593  settle  -1,255  by day [-25, -1601, -94, -935]
+  safe: pull the side at risk    fills   9829  contracts/day  230,686  c/ct 5s -1.82 (t -18.8)  60s -1.74 (t -7.3)  settle -2.12 (t -8.5)  $/day 60s  -3,936  settle  -4,889  by day [-39, -4942, -1266, -4091]
+  against (placebo)              fills   3586  contracts/day   92,344  c/ct 5s -2.55 (t -12.8)  60s -1.87 (t -3.3)  settle -1.70 (t -1.9)  $/day 60s  -1,518  settle  -1,567  by day [51, -2321, -758, -286]

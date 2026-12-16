@@ -1,0 +1,20 @@
+DESIGN2, SIMULATION. Decision seconds with a prediction: 247689; with spread >= 2c: 32939 (13%)
+
+control, no model:
+  both sides, every second     orders   65878  filled 14.2%  contracts/day  128,465  c/ct 5s -1.09 (t -15.0)  60s -1.08 (t -6.1)  settle -1.08 (t -5.5)  $/day  -1,385  by day [-6, -1646, -936, -2951]
+
+theta 0.25c:
+  signal side                  orders   14223  filled 33.5%  contracts/day   65,328  c/ct 5s -1.09 (t -8.7)  60s -0.88 (t -1.7)  settle -0.82 (t -1.1)  $/day    -537  by day [-128, -968, -655, -399]
+  against the signal (placebo) orders   14223  filled 41.7%  contracts/day   83,969  c/ct 5s -1.49 (t -10.7)  60s -1.70 (t -4.2)  settle -1.04 (t -1.9)  $/day    -875  by day [-10, -998, -1683, -809]
+
+theta 0.5c:
+  signal side                  orders    4356  filled 34.6%  contracts/day   22,508  c/ct 5s -1.79 (t -6.9)  60s -1.85 (t -1.8)  settle -3.03 (t -2.0)  $/day    -682  by day [-145, -1853, -624, -104]
+  against the signal (placebo) orders    4356  filled 55.7%  contracts/day   36,239  c/ct 5s -2.26 (t -8.9)  60s -2.35 (t -3.5)  settle -2.78 (t -2.5)  $/day  -1,006  by day [-4, -2280, -1355, -386]
+
+theta 0.75c:
+  signal side                  orders    1430  filled 33.9%  contracts/day    7,462  c/ct 5s -1.13 (t -1.9)  60s -2.87 (t -1.6)  settle -4.51 (t -1.8)  $/day    -337  by day [0, -93, -667, -587]
+  against the signal (placebo) orders    1430  filled 59.2%  contracts/day   12,671  c/ct 5s -3.24 (t -6.8)  60s -3.59 (t -2.8)  settle -2.29 (t -1.1)  $/day    -290  by day [-13, -982, -566, 401]
+
+theta 1.0c:
+  signal side                  orders     524  filled 30.3%  contracts/day    2,582  c/ct 5s -0.93 (t -0.8)  60s -4.85 (t -1.4)  settle -2.10 (t -0.5)  $/day     -54  by day [0, 318, -248, -287]
+  against the signal (placebo) orders     524  filled 59.2%  contracts/day    4,771  c/ct 5s -4.43 (t -4.6)  60s -5.03 (t -2.2)  settle -0.30 (t -0.1)  $/day     -14  by day [53, -82, -345, 317]
