@@ -56,8 +56,8 @@ had been moving, the opposite of the fade seen in the two earlier sets.
 
 - The ladder is priced close to right. Before fee and spread the largest steady error is the
   favourites term, about 0.15 in logit units on two of three sets (t 2.2 and 2.1) and 0.06 on the
-  third. At a 90¢ price that is about 1.4¢, and the fee plus half the spread is about 1.1¢.
-  A taker cannot live on it. A maker pays neither, so the finding goes to the maker work.
+  third. At a 90¢ price 0.15 is about 1.8¢ (0.15 × 1.28 × 0.9 × 0.1), and the fee plus half a 1¢ spread
+  is about 1.1¢, leaving well under 1¢ on two sets and nothing on the third. A taker cannot live on it. A maker pays neither, so the finding goes to the maker work.
 - The 30-minute fade is not stable: −0.090, −0.058, then +0.168.
 
 ## Limits
