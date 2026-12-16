@@ -25,15 +25,24 @@ L = '/tmp/claude-0/s/731705863877/scratchpad/ladder/'
 ts = lambda *a: int(datetime(*a, tzinfo=UTC).timestamp())
 TEST0 = ts(2026, 12, 8, 13); SPLIT = ts(2026, 11, 27, 12)
 TAUS = (45, 30, 15, 5)
+SET_R = 'R' in sys.argv[2:]                                   # replication set, frozen rule (prereg ...-ladder-fade.md)
 mk = {}
-for line in open(L + 'markets.jsonl'):
+for line in ([] if SET_R else open(L + 'markets.jsonl')):
     m = json.loads(line); c = int(datetime.fromisoformat(m['close_time'].replace('Z', '+00:00')).timestamp())
     if c >= TEST0: continue                                   # TEST: never read here
     try: mk[m['ticker']] = (m['event_ticker'], c, float(m['floor_strike']), float(m['expiration_value']))
     except (TypeError, ValueError): pass
 quotes = defaultdict(dict)                                    # (event, close) -> minute ts -> list of (K, bid, ask)
-for line in open(L + 'candles.jsonl'):
-    j = json.loads(line)
+RJ = []
+if SET_R:
+    for line in open(L + 'candlesR.jsonl'):
+        e = json.loads(line)
+        if e['x'] is None: continue
+        for mm in e['m']:
+            mk[mm['ticker']] = (e['event'], e['close'], float(mm['ticker'].rsplit('-T', 1)[1]), e['x']); RJ.append(mm)
+    SPLIT = ts(2026, 11, 8)
+for line in (RJ if SET_R else open(L + 'candles.jsonl')):
+    j = line if SET_R else json.loads(line)
     if j['ticker'] not in mk: continue
     ev, c, K, x = mk[j['ticker']]
     for t, b, a, v in j['c']:
@@ -91,9 +100,12 @@ for name, rows in (('A', isA), ('B', ~isA), ('A+B', np.ones(len(R), bool))):
 fee = lambda p: 7.0 * (p / 100) * (1 - p / 100)
 print('\nOut of half taker test (100 contracts per order, full Kalshi fee, held to settlement)')
 print(f"{'fit':>4s} {'trade':>5s} {'margin':>6s} {'orders':>6s} {'events':>6s} {'c/contract':>10s} {'$':>8s} {'t(event)':>8s} {'t(day)':>7s}")
-for src, dst in ((isA, ~isA), (~isA, isA)):
+ALL = np.ones(len(R), bool)
+for src, dst in (((ALL, ALL),) if SET_R else ((isA, ~isA), (~isA, isA))):
     if src.sum() < 200 or dst.sum() < 200: continue
-    b, _ = fit(src); p = 100 / (1 + np.exp(-(off + sum(bb * FE[n] for bb, n in zip(b, NAMES)))))
+    b, _ = fit(src)
+    if SET_R: b = np.array([-0.086]); assert NAMES == ['mom']
+    p = 100 / (1 + np.exp(-(off + sum(bb * FE[n] for bb, n in zip(b, NAMES)))))
     eb = p - ask - fee(ask); es = bid - p - fee(bid); best = np.maximum(eb, es)
     pnl_b = 100 * y - ask - fee(ask); pnl_s = bid - 100 * y - fee(bid)
     for mg in (1, 2, 3, 5):
@@ -107,4 +119,4 @@ for src, dst in ((isA, ~isA), (~isA, isA)):
         for cc, v in zip(c[idx], pl): ev[cc] += v; dy[int(cc // 86400)] += v
         allev = sorted(set(c[dst])); g = np.array([ev.get(e, 0.0) for e in allev]); gd = np.array([dy.get(d_, 0.0) for d_ in sorted({int(e // 86400) for e in allev})])
         tt = lambda v: v.mean() / (v.std(ddof=1) / math.sqrt(len(v))) if v.std() > 0 else 0.0
-        print(f"{'A' if src is isA else 'B':>4s} {'B' if src is isA else 'A':>5s} {mg:>6g} {len(idx):>6d} {len(ev):>6d} {pl.mean():>10.2f} {pl.sum():>8.0f} {tt(g):>8.2f} {tt(gd):>7.2f}")
+        print(f"{'froz' if SET_R else 'A' if src is isA else 'B':>4s} {'R' if SET_R else 'B' if src is isA else 'A':>5s} {mg:>6g} {len(idx):>6d} {len(ev):>6d} {pl.mean():>10.2f} {pl.sum():>8.0f} {tt(g):>8.2f} {tt(gd):>7.2f}")

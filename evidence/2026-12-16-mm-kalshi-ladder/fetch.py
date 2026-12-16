@@ -33,6 +33,27 @@ if step == 'markets':
                 if not cur or not j.get('markets'): break
                 time.sleep(1.2)
             print(a, b, n, flush=True)
+elif step == 'older':
+    # Replication set R (prereg 2026-12-16-mm-kalshi-ladder-fade.md): events closing
+    # 2026-10-31T00Z..2026-11-16T00Z. One light request per event for its settlement value, then
+    # one batch candle request for strikes on the $100 grid within 0.7% of it.
+    from zoneinfo import ZoneInfo
+    a, b = ts(2026, 10, 31), ts(2026, 11, 16)
+    have = {json.loads(x)['event'] for x in open(OUT / 'candlesR.jsonl')} if (OUT / 'candlesR.jsonl').exists() else set()
+    with open(OUT / 'candlesR.jsonl', 'a') as f:
+        for c in range(a + 3600, b + 1, 3600):
+            lt = datetime.fromtimestamp(c, ZoneInfo('America/New_York')); e = f"KXBTCD-{lt:%y}{lt:%b}".upper() + f"{lt:%d%H}"
+            if e in have: continue
+            j = get(f'{B}/markets?event_ticker={e}&limit=1'); ms = j.get('markets', [])
+            try: v = float(ms[0]['expiration_value'])
+            except (IndexError, TypeError, ValueError, KeyError):
+                f.write(json.dumps({'event': e, 'close': c, 'x': None, 'm': []}) + '\n'); time.sleep(1.0); continue
+            ks = [k * 100 for k in range(int(v * 0.993 // 100) + 1, int(v * 1.007 // 100) + 1)]
+            time.sleep(1.0)
+            jj = get(f"{B}/markets/candlesticks?market_tickers={','.join(f'{e}-T{k - 0.01:.2f}' for k in ks)}&start_ts={c - 3900}&end_ts={c}&period_interval=1")
+            out = [{'ticker': mm['market_ticker'], 'c': [(x['end_period_ts'], x.get('yes_bid', {}).get('close_dollars'), x.get('yes_ask', {}).get('close_dollars'), x.get('volume_fp')) for x in mm.get('candlesticks', [])]} for mm in jj.get('markets', [])]
+            f.write(json.dumps({'event': e, 'close': c, 'x': v, 'm': out}) + '\n'); f.flush(); time.sleep(2.0)
+    print('older done', flush=True)
 else:
     # one batch request per hourly event: all strikes within 0.7% of the settlement value
     from collections import defaultdict
