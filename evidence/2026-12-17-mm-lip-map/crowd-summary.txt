@@ -1,0 +1,16 @@
+400 largest rewarded markets: rewards $31,441/day. Resting 1,000 contracts at the best bid on both sides of each (assumed scoring: size halved per cent behind the best):
+  naive share of rewards $8,426/day (27%), money tied up about $412,943; median share per market 19%
+  markets with an empty side: 48; median contracts at the best bid 5,426
+  top 12 by naive reward for us:
+    KXTRUMPVH-26DEC18-T36.9                      reward $    106/day  our share  92%  -> $    97/day  capital $920
+    KXHORMUZMAX-26DEC20-DEC17                    reward $    100/day  our share  97%  -> $    97/day  capital $880
+    KXHORMUZPEAK-26DEC20-T8                      reward $    100/day  our share  88%  -> $    88/day  capital $940
+    KXSUEZWEEKLY-26DEC20-T305                    reward $    100/day  our share  81%  -> $    81/day  capital $970
+    KXRT-AVE-40                                  reward $    102/day  our share  79%  -> $    80/day  capital $940
+    KXTRUMPNOMNUM-26DEC13-T10                    reward $    101/day  our share  78%  -> $    79/day  capital $1,490
+    KXTRUMPNOMNUM-26DEC13-T20                    reward $    101/day  our share  76%  -> $    77/day  capital $1,490
+    KXHORMUZMAX-26DEC20-DEC14                    reward $    100/day  our share  74%  -> $    74/day  capital $910
+    KXTRUMPENDORSEMENTS-26DEC18-A3               reward $    100/day  our share  73%  -> $    73/day  capital $990
+    KXONIONACT-30JAN01-27JAN01                   reward $    143/day  our share  50%  -> $    72/day  capital $1,490
+    KXSUEZWEEKLY-26DEC20-T310                    reward $    100/day  our share  72%  -> $    72/day  capital $970
+    KXHORMUZPEAK-26DEC20-T7                      reward $    100/day  our share  70%  -> $    70/day  capital $990
