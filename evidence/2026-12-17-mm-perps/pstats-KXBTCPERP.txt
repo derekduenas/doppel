@@ -1,0 +1,10 @@
+KXBTCPERP DISCOVERY: 777,512 trades, notional $708,508,395 a day, median trade $1,066; median quoted spread 0.68 bp
+  side check: share of 'bid'-side taker trades priced above the last minute-close mid 49%, of 'ask'-side 46%  (taker 'bid' is read as a buy)
+  all trades             +  1 min: takers +0.512 bp of notional (t +3.0); makers $    -36,284/day on $   708,508,395/day
+  all trades             +  5 min: takers +0.007 bp of notional (t +0.0); makers $       -477/day on $   708,508,395/day
+  all trades             + 15 min: takers -0.048 bp of notional (t -0.1); makers $     +3,385/day on $   708,508,395/day
+  all trades             + 60 min: takers +0.528 bp of notional (t +0.8); makers $    -37,401/day on $   708,508,395/day
+  trade $0-100           +  5 min: takers -0.408 bp of notional (t -1.0); makers $        +54/day on $     1,327,657/day
+  trade $100-1,000       +  5 min: takers +0.349 bp of notional (t +0.4); makers $       -844/day on $    24,154,542/day
+  trade $1,000-10,000    +  5 min: takers +0.311 bp of notional (t +2.2); makers $    -10,052/day on $   322,838,332/day
+  trade $10,000-1,000,000,000,000 +  5 min: takers -0.288 bp of notional (t -0.6); makers $    +10,365/day on $   360,187,864/day

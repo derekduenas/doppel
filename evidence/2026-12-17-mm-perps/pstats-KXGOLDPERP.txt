@@ -1,0 +1,10 @@
+KXGOLDPERP DISCOVERY: 238,719 trades, notional $105,570,374 a day, median trade $273; median quoted spread 1.08 bp
+  side check: share of 'bid'-side taker trades priced above the last minute-close mid 64%, of 'ask'-side 35%  (taker 'bid' is read as a buy)
+  all trades             +  1 min: takers -0.526 bp of notional (t -3.6); makers $     +5,554/day on $   105,570,374/day
+  all trades             +  5 min: takers -0.505 bp of notional (t -2.5); makers $     +5,326/day on $   105,570,374/day
+  all trades             + 15 min: takers -0.750 bp of notional (t -2.2); makers $     +7,917/day on $   105,570,374/day
+  all trades             + 60 min: takers -0.378 bp of notional (t -0.9); makers $     +3,990/day on $   105,570,374/day
+  trade $0-100           +  5 min: takers -0.326 bp of notional (t -1.2); makers $        +17/day on $       517,930/day
+  trade $100-1,000       +  5 min: takers -0.002 bp of notional (t -0.0); makers $         +2/day on $    12,112,954/day
+  trade $1,000-10,000    +  5 min: takers -0.094 bp of notional (t -0.9); makers $       +446/day on $    47,617,959/day
+  trade $10,000-1,000,000,000,000 +  5 min: takers -1.073 bp of notional (t -2.8); makers $     +4,861/day on $    45,321,531/day
