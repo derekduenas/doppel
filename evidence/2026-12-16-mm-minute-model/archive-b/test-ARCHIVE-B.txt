@@ -1,0 +1,50 @@
+=== ARCHIVE-B: sets ['A2026-05', 'A2026-06', 'A2026-07', 'A2026-08'] ===
+  A2026-05: windows downloaded ETH 2,925 (candles with quotes 99.9%, result matches expv>=strike 100.00%), SOL 2,886 (candles with quotes 99.7%, result matches expv>=strike 100.00%), XRP 2,848 (candles with quotes 99.7%, result matches expv>=strike 100.00%), DOGE 2,848 (candles with quotes 99.5%, result matches expv>=strike 99.93%), BNB 2,848 (candles with quotes 99.1%, result matches expv>=strike 100.00%), HYPE 2,847 (candles with quotes 99.7%, result matches expv>=strike 100.00%)
+  A2026-05: rows 239,737; windows by coin ETH 2,923, SOL 2,884, XRP 2,846, DOGE 2,846, BNB 2,846, HYPE 2,841
+  A2026-06: windows downloaded ETH 2,829 (candles with quotes 99.9%, result matches expv>=strike 100.00%), SOL 2,829 (candles with quotes 99.8%, result matches expv>=strike 100.00%), XRP 2,829 (candles with quotes 99.8%, result matches expv>=strike 100.00%), DOGE 2,828 (candles with quotes 99.8%, result matches expv>=strike 99.89%), BNB 2,828 (candles with quotes 99.7%, result matches expv>=strike 100.00%), HYPE 2,828 (candles with quotes 99.9%, result matches expv>=strike 100.00%)
+  A2026-06: rows 237,187; windows by coin ETH 2,829, SOL 2,829, XRP 2,829, DOGE 2,828, BNB 2,828, HYPE 2,828
+  A2026-07: windows downloaded ETH 2,930 (candles with quotes 99.8%, result matches expv>=strike 100.00%), SOL 2,931 (candles with quotes 99.8%, result matches expv>=strike 100.00%), XRP 2,929 (candles with quotes 99.8%, result matches expv>=strike 99.97%), DOGE 2,930 (candles with quotes 99.8%, result matches expv>=strike 99.83%), BNB 2,930 (candles with quotes 99.7%, result matches expv>=strike 100.00%), HYPE 2,929 (candles with quotes 99.8%, result matches expv>=strike 100.00%)
+  A2026-07: rows 245,505; windows by coin ETH 2,924, SOL 2,925, XRP 2,922, DOGE 2,923, BNB 2,924, HYPE 2,923
+  A2026-08: windows downloaded ETH 2,934 (candles with quotes 100.0%, result matches expv>=strike 100.00%), SOL 2,935 (candles with quotes 100.0%, result matches expv>=strike 100.00%), XRP 2,934 (candles with quotes 100.0%, result matches expv>=strike 100.00%), DOGE 2,931 (candles with quotes 100.0%, result matches expv>=strike 99.80%), BNB 2,932 (candles with quotes 100.0%, result matches expv>=strike 100.00%), HYPE 2,931 (candles with quotes 100.0%, result matches expv>=strike 100.00%)
+  A2026-08: rows 245,977; windows by coin ETH 2,934, SOL 2,935, XRP 2,934, DOGE 2,931, BNB 2,932, HYPE 2,906
+
+--- R1 ---
+A2026-05,A2026-06,A2026-07,A2026-08  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 56,756 in 9,677 slots; mean +1.495 c per contract, t +9.03 (slot-clustered); bootstrap 95% [+1.17, +1.81], 99% [+1.06, +1.91], 99.9% [+0.93, +2.02], share of 200,000 resamples <= 0: 0.00000; bootstrap-t one-sided p 0.00000
+  win rate 96.2%, trades losing more than 50 c: 2,167
+  entries at a sub-penny price: 58.1%; mean price paid 94.32 c
+  by coin: ETH +1.50 (t +4.6, n 8901); SOL +0.96 (t +2.9, n 9356); XRP +1.53 (t +5.1, n 10055); DOGE +1.56 (t +4.8, n 8106); BNB +1.92 (t +6.3, n 8697); HYPE +1.53 (t +5.2, n 11641)
+  by set: A2026-05 +1.06 (t +3.3, n 15972); A2026-06 +1.40 (t +3.8, n 13089); A2026-07 +2.17 (t +6.7, n 10800); A2026-08 +1.55 (t +5.0, n 16895)
+  by time left: 180-360s +1.40 (t +8.2); 360-540s +1.57 (t +8.0); 540-900s +1.50 (t +4.3)
+  first signal per window and coin only: trades 24,518, mean +1.334 c, t +7.63, bootstrap-t one-sided p 0.00000
+  clustered by UTC day instead: t +8.59 (123 days)
+
+--- R2 ---
+A2026-05,A2026-06,A2026-07,A2026-08  {'name': 'blend', 'c': [-0.0218, 0.7226, 0.3344], 'margin': 0.01, 'tmin': 180, 'tmax': 840}
+  trades 55,696 in 9,965 slots; mean +1.661 c per contract, t +5.66 (slot-clustered); bootstrap 95% [+1.08, +2.23], 99% [+0.90, +2.41], 99.9% [+0.67, +2.60], share of 200,000 resamples <= 0: 0.00000; bootstrap-t one-sided p 0.00000
+  win rate 77.2%, trades losing more than 50 c: 7,659
+  entries at a sub-penny price: 20.5%; mean price paid 74.48 c
+  by coin: ETH +0.87 (t +1.5, n 10627); SOL +0.91 (t +1.5, n 8725); XRP +1.13 (t +1.9, n 10305); DOGE +1.46 (t +2.2, n 7298); BNB +2.22 (t +3.3, n 9672); HYPE +3.49 (t +6.9, n 9069)
+  by set: A2026-05 +2.41 (t +4.3, n 11107); A2026-06 +2.11 (t +3.3, n 6941); A2026-07 +0.87 (t +1.4, n 14269); A2026-08 +1.65 (t +3.4, n 23379)
+  by time left: 180-360s +0.94 (t +2.4); 360-540s +2.27 (t +6.4); 540-900s +1.65 (t +3.8)
+  first signal per window and coin only: trades 25,589, mean +1.528 c, t +5.40, bootstrap-t one-sided p 0.00000
+  clustered by UTC day instead: t +5.72 (124 days)
+
+--- R3 ---
+A2026-05,A2026-06,A2026-07,A2026-08  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'kind': 'maker'}
+  trades 34,586 in 8,627 slots; mean +2.078 c per contract, t +9.72 (slot-clustered); bootstrap 95% [+1.65, +2.49], 99% [+1.52, +2.61], 99.9% [+1.36, +2.75], share of 200,000 resamples <= 0: 0.00000; bootstrap-t one-sided p 0.00000
+  win rate 95.0%, trades losing more than 50 c: 1,718
+  by coin: ETH +1.84 (t +5.0, n 6867); SOL +1.17 (t +2.7, n 5896); XRP +2.24 (t +6.3, n 6417); DOGE +2.43 (t +5.5, n 4603); BNB +2.84 (t +6.2, n 4592); HYPE +2.20 (t +5.2, n 6211)
+  by set: A2026-05 +1.71 (t +3.3, n 6350); A2026-06 +2.19 (t +4.4, n 7052); A2026-07 +2.67 (t +7.0, n 7627); A2026-08 +1.86 (t +5.3, n 13557)
+  by time left: 180-360s +1.53 (t +5.9); 360-540s +2.27 (t +8.7); 540-900s +2.48 (t +6.0)
+  first signal per window and coin only: trades 18,581, mean +1.863 c, t +8.57, bootstrap-t one-sided p 0.00000
+  clustered by UTC day instead: t +9.94 (123 days)
+
+--- description only (not tests) ---
+  R1, entry one minute later             trades  56,555  mean +0.920 c  t +5.78
+  R1, worst quote of the next minute     trades  56,466  mean -0.785 c  t -4.73
+  R1 without the law                     trades 153,014  mean -0.161 c  t -1.09
+  R1, fee rounded up to a whole cent     trades  56,756  mean +0.865 c  t +5.23
+  R1, entry at the next whole cent       trades  56,756  mean +1.250 c  t +7.55
+
+saved test-ARCHIVE-B.json

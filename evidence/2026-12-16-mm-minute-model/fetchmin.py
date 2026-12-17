@@ -38,7 +38,7 @@ def get(u):
     raise SystemExit('gave up: ' + u)
 
 def ts(s): return int(dt.datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp())
-def f(x): return float(x) if x not in (None, '') else np.nan
+def f(x): return float(x.replace(',', '') if isinstance(x, str) else x) if x not in (None, '') else np.nan   # some archive values carry a thousands comma
 
 def hist(coin, name=None):
     """market records from the historical tier (its date filters are ignored, so page the whole series once and keep the fields used)."""
