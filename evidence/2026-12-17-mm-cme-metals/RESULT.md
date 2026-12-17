@@ -37,3 +37,25 @@ first signal per window -1.02c (t -1.5); halves: Nov 3-24 -0.83c, Nov 24-Dec 17 
 - Code: `mcfg.py`, `mpanel.py`, `mlaw.py`, `mlib.py`, `mrules.py` are the minute-model study's
   files with point-price settlement, market hours and gold as the companion series; `mtest.py`
   is the one-look script.
+
+## Who gets paid on the gold tape (amendment 2)
+
+Public trades of every third window, against settlement, before fees. Takers' result per contract;
+resting orders as a group get the opposite.
+
+| | DISCOVERY (Oct 12 - Nov 3), exploration | TEST (Nov 3 - Dec 17), one look |
+|---|---|---|
+| **H-OPEN, the frozen hypothesis: first minute** | -2.26c (t -2.7) | **-1.06c, t -1.60, p 0.061: FAIL** (pass mark p <= 0.005) |
+| Whole tape (reported beside it) | -0.30c (t -2.1), makers about +$115,000 a day | -0.289c, t -3.29, p 0.00075, makers about +$135,000 a day |
+| After the first minute (reported beside it) | -0.21c (t -1.5) | -0.253c, t -3.13, p 0.0015 |
+
+- The frozen hypothesis failed: the first-minute effect kept its sign at about half the size and
+  is not significant. First minute by half: -1.16c (Nov 3-24), -0.97c (Nov 24-Dec 17).
+- The whole-tape figure repeated almost exactly (-0.30c, then -0.29c). It was named in the
+  amendment as a line to report, not as the test, so by this study's rules it is a repeated
+  description and not a finding.
+- Takers also paid about $349,000 a day in fees in TEST.
+- None of this shows what a new maker would earn. That needs a replay on the recorded book.
+
+Files: `mtape.py`, `mtape-DISCOVERY.txt`, `mtape-checks.txt`, `mopen.py`, `mopen-TEST.txt`, `mopen-context.txt`.
+Day counts used for the per-day scaling are approximate (16 and 31 trading days).

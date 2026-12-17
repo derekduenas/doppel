@@ -1,0 +1,6 @@
+TEST tape, every third window: 6,853,262 trades in 947 windows (per-day figures scaled to all windows, 31 trading days)
+H-OPEN: first minute           trades   431,175 windows  947 contracts/day    2,091,914  taker gross -1.060c/contract, t -1.60, bootstrap-t one-sided p 0.06083; makers $   +22,168/day; fees $   34,440/day
+whole tape                     trades 6,853,262 windows  947 contracts/day   46,583,816  taker gross -0.289c/contract, t -3.29, bootstrap-t one-sided p 0.00075; makers $  +134,811/day; fees $  349,105/day
+after the first minute         trades 6,422,087 windows  947 contracts/day   44,491,902  taker gross -0.253c/contract, t -3.13, bootstrap-t one-sided p 0.00145; makers $  +112,642/day; fees $  314,665/day
+first minute, Nov 3-24         trades   206,784 windows  447 contracts/day      978,211  taker gross -1.162c/contract, t -1.36, bootstrap-t one-sided p 0.09470; makers $   +11,364/day; fees $   16,050/day
+first minute, Nov 24-Dec 17    trades   224,391 windows  500 contracts/day    1,113,703  taker gross -0.970c/contract, t -0.98, bootstrap-t one-sided p 0.17655; makers $   +10,804/day; fees $   18,390/day
