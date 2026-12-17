@@ -1,0 +1,48 @@
+=== NZ-RECENT: sets ['FORWARD', 'SPARE', 'DEC'] ===
+  FORWARD: windows downloaded NEAR 2,176 (candles with quotes 100.0%, result matches expv>=strike 100.00%), ZEC 2,176 (candles with quotes 100.0%, result matches expv>=strike 100.00%)
+  FORWARD: rows 60,928; windows by coin NEAR 2,176, ZEC 2,176
+  SPARE: windows downloaded NEAR 468 (candles with quotes 100.0%, result matches expv>=strike 100.00%), ZEC 468 (candles with quotes 100.0%, result matches expv>=strike 100.00%)
+  SPARE: rows 13,104; windows by coin NEAR 468, ZEC 468
+  DEC: windows downloaded NEAR 328 (candles with quotes 100.0%, result matches expv>=strike 100.00%), ZEC 328 (candles with quotes 100.0%, result matches expv>=strike 100.00%)
+  DEC: rows 9,184; windows by coin NEAR 328, ZEC 328
+
+--- R1 ---
+FORWARD,SPARE,DEC  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 3,401 in 1,380 slots; mean +0.353 c per contract, t +0.62 (slot-clustered); bootstrap 95% [-0.81, +1.43], 99% [-1.20, +1.74], 99.9% [-1.67, +2.11], share of 200,000 resamples <= 0: 0.26652; bootstrap-t one-sided p 0.28178
+  win rate 94.9%, trades losing more than 50 c: 174
+  entries at a sub-penny price: 75.4%; mean price paid 94.15 c
+  by coin: NEAR +0.99 (t +1.4, n 1621); ZEC -0.22 (t -0.3, n 1780)
+  by set: FORWARD +0.11 (t +0.2, n 2636); SPARE +1.16 (t +0.8, n 505); DEC +1.29 (t +0.9, n 260)
+  by time left: 180-360s +0.42 (t +0.5); 360-540s +0.31 (t +0.5); 540-900s +0.34 (t +0.3)
+  first signal per window and coin only: trades 1,781, mean -0.048 c, t -0.08, bootstrap-t one-sided p 0.53721
+  clustered by UTC day instead: t +0.61 (32 days)
+
+--- R2 ---
+FORWARD,SPARE,DEC  {'name': 'blend', 'c': [-0.0218, 0.7226, 0.3344], 'margin': 0.01, 'tmin': 180, 'tmax': 840}
+  trades 2,492 in 1,278 slots; mean +0.868 c per contract, t +0.76 (slot-clustered); bootstrap 95% [-1.38, +3.06], 99% [-2.09, +3.75], 99.9% [-2.97, +4.52], share of 200,000 resamples <= 0: 0.22242; bootstrap-t one-sided p 0.22617
+  win rate 72.0%, trades losing more than 50 c: 315
+  entries at a sub-penny price: 22.2%; mean price paid 70.08 c
+  by coin: NEAR +1.89 (t +1.3, n 1308); ZEC -0.26 (t -0.2, n 1184)
+  by set: FORWARD +0.34 (t +0.3, n 1669); SPARE +1.78 (t +0.7, n 478); DEC +2.15 (t +0.6, n 345)
+  by time left: 180-360s +2.02 (t +1.2); 360-540s +0.27 (t +0.2); 540-900s +0.44 (t +0.3)
+  first signal per window and coin only: trades 1,526, mean +0.769 c, t +0.75, bootstrap-t one-sided p 0.22757
+  clustered by UTC day instead: t +1.07 (33 days)
+
+--- R3 ---
+FORWARD,SPARE,DEC  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'kind': 'maker'}
+  trades 2,681 in 1,225 slots; mean +0.577 c per contract, t +0.89 (slot-clustered); bootstrap 95% [-0.74, +1.81], 99% [-1.19, +2.16], 99.9% [-1.74, +2.55], share of 200,000 resamples <= 0: 0.18834; bootstrap-t one-sided p 0.20486
+  win rate 94.2%, trades losing more than 50 c: 156
+  by coin: NEAR +1.40 (t +1.8, n 1276); ZEC -0.17 (t -0.2, n 1405)
+  by set: FORWARD +0.43 (t +0.6, n 2091); SPARE +0.87 (t +0.5, n 386); DEC +1.54 (t +0.9, n 204)
+  by time left: 180-360s +0.06 (t +0.1); 360-540s +0.32 (t +0.4); 540-900s +1.41 (t +1.2)
+  first signal per window and coin only: trades 1,541, mean +0.105 c, t +0.16, bootstrap-t one-sided p 0.44534
+  clustered by UTC day instead: t +0.87 (32 days)
+
+--- description only (not tests) ---
+  R1, entry one minute later             trades   3,395  mean +0.031 c  t +0.06
+  R1, worst quote of the next minute     trades   3,387  mean -2.088 c  t -3.64
+  R1 without the law                     trades  12,106  mean -0.125 c  t -0.31
+  R1, fee rounded up to a whole cent     trades   3,401  mean -0.267 c  t -0.47
+  R1, entry at the next whole cent       trades   3,401  mean +0.010 c  t +0.02
+
+saved test-NZ-RECENT.json

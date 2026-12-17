@@ -1,0 +1,16 @@
+NEAR: 53,265 synthetic rows; vol R2 (second half, fitted on first) 0.58; Brier second half: Gaussian 0.1557, calibrated 0.1559
+   tail check, second half (outcome minus value, c): 0.9-0.95: calibrated -0.13, Gaussian -0.58; 0.95-0.98: calibrated -0.53, Gaussian -0.51; 0.98-0.995: calibrated +0.26, Gaussian -0.61; 0.02-0.05: calibrated -0.47, Gaussian +0.58; 0.05-0.1: calibrated -1.96, Gaussian -1.49
+   drift terms (second half): m60 -2.41 (t -1.1, -0.31c/sd); m300 -0.78 (t -0.6, -0.19c/sd); m900 -0.84 (t -0.6, -0.28c/sd); m3600 +0.69 (t +1.3, +0.65c/sd); i60 -3.55 (t -0.7, -0.24c/sd); i300 -14.70 (t -1.3, -0.58c/sd); i900 -13.06 (t -0.7, -0.37c/sd); b60 -18.65 (t -2.4, -0.70c/sd); b300 -4.05 (t -0.9, -0.30c/sd); bi60 -3.24 (t -0.7, -0.25c/sd)
+ZEC: 53,265 synthetic rows; vol R2 (second half, fitted on first) 0.61; Brier second half: Gaussian 0.1547, calibrated 0.1550
+   tail check, second half (outcome minus value, c): 0.9-0.95: calibrated -0.74, Gaussian -0.37; 0.95-0.98: calibrated -0.44, Gaussian -1.21; 0.98-0.995: calibrated -0.39, Gaussian -0.62; 0.02-0.05: calibrated +0.33, Gaussian +0.17; 0.05-0.1: calibrated -1.63, Gaussian -0.72
+   drift terms (second half): m60 -3.88 (t -1.7, -0.51c/sd); m300 -1.83 (t -1.5, -0.45c/sd); m900 -3.89 (t -2.8, -1.31c/sd); m3600 -0.28 (t -0.6, -0.26c/sd); i60 -3.08 (t -0.6, -0.20c/sd); i300 -9.86 (t -1.0, -0.47c/sd); i900 -0.33 (t -0.0, -0.01c/sd); b60 -20.76 (t -2.7, -0.81c/sd); b300 -8.79 (t -2.1, -0.69c/sd); bi60 +1.09 (t +0.2, +0.08c/sd)
+saved law.json
+NEAR 2176 windows; basis sd bp 5.45 basis drift over window sd bp 3.01 ; result matches expv>=strike 1.0
+ZEC 2176 windows; basis sd bp 4.91 basis drift over window sd bp 2.73 ; result matches expv>=strike 1.0
+rows 60928
+NEAR 468 windows; basis sd bp 3.18 basis drift over window sd bp 2.62 ; result matches expv>=strike 1.0
+ZEC 468 windows; basis sd bp 2.77 basis drift over window sd bp 2.46 ; result matches expv>=strike 1.0
+rows 13104
+NEAR 328 windows; basis sd bp 4.06 basis drift over window sd bp 2.91 ; result matches expv>=strike 1.0
+ZEC 328 windows; basis sd bp 3.85 basis drift over window sd bp 2.66 ; result matches expv>=strike 1.0
+rows 9184
