@@ -1,0 +1,72 @@
+GOLD 1341 windows; basis sd bp 2.32 basis drift over window sd bp 0.89 ; result matches expv>=strike 1.0
+skip SILVER
+rows 18774
+GOLD 1499 windows; basis sd bp 27.47 basis drift over window sd bp 4.12 ; result matches expv>=strike 1.0
+skip SILVER
+rows 20986
+
+===== G1 headline (200,000 resamples) =====
+TEST-A,TEST-B  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 3,284 in 1,432 slots; mean -1.161 c per contract, t -1.57 (slot-clustered); bootstrap 95% [-2.67, +0.24], 99% [-3.18, +0.64], 99.9% [-3.77, +1.10], share of 200,000 resamples <= 0: 0.94600; bootstrap-t one-sided p 0.95449
+  win rate 93.3%, trades losing more than 50 c: 219
+  entries at a sub-penny price: 80.9%; mean price paid 94.11 c
+  by coin: GOLD -1.16 (t -1.6, n 3284)
+  by set: TEST-A -0.83 (t -0.8, n 1636); TEST-B -1.49 (t -1.4, n 1648)
+  by time left: 180-360s -1.17 (t -1.5); 360-540s -1.45 (t -1.5); 540-900s -0.38 (t -0.2)
+  first signal per window and coin only: trades 1,432, mean -1.018 c, t -1.48, bootstrap-t one-sided p 0.94053
+  by week: w0 -1.60 (t -0.9, n 558); w1 -1.87 (t -1.0, n 545); w2 +1.05 (t +0.8, n 533); w3 +1.64 (t +1.1, n 572); w4 +0.13 (t +0.1, n 460); w5 -5.80 (t -2.3, n 503); w6 -4.77 (t -1.0, n 113)
+--- G1, one minute later
+TEST-A,TEST-B  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'delay': 1}
+  trades 3,284 in 1,432 slots; mean -1.358 c per contract, t -1.91 (slot-clustered); bootstrap 95% [-2.83, -0.02], 99% [-3.26, +0.36], 99.9% [-3.88, +0.83], share of 20,000 resamples <= 0: 0.97680; bootstrap-t one-sided p 0.98075
+  win rate 93.3%, trades losing more than 50 c: 213
+  by coin: GOLD -1.36 (t -1.9, n 3284)
+  by set: TEST-A -1.07 (t -1.1, n 1636); TEST-B -1.64 (t -1.6, n 1648)
+  by time left: 180-360s -1.29 (t -1.7); 360-540s -1.67 (t -1.8); 540-900s -0.74 (t -0.5)
+  first signal per window and coin only: trades 1,432, mean -1.369 c, t -2.07, bootstrap-t one-sided p 0.98510
+--- G1, next whole cent
+TEST-A,TEST-B  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'cent': 1}
+  trades 3,284 in 1,432 slots; mean -1.544 c per contract, t -2.08 (slot-clustered); bootstrap 95% [-3.07, -0.15], 99% [-3.54, +0.24], 99.9% [-4.18, +0.74], share of 20,000 resamples <= 0: 0.98530; bootstrap-t one-sided p 0.98880
+  win rate 93.3%, trades losing more than 50 c: 219
+  entries at a sub-penny price: 80.9%; mean price paid 94.11 c
+  by coin: GOLD -1.54 (t -2.1, n 3284)
+  by set: TEST-A -1.20 (t -1.2, n 1636); TEST-B -1.88 (t -1.7, n 1648)
+  by time left: 180-360s -1.56 (t -1.9); 360-540s -1.83 (t -1.9); 540-900s -0.73 (t -0.5)
+  first signal per window and coin only: trades 1,432, mean -1.393 c, t -2.03, bootstrap-t one-sided p 0.98285
+
+===== G2 headline (200,000 resamples) =====
+TEST-A,TEST-B  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.02, 'tmin': 180, 'tmax': 840}
+  trades 1,086 in 683 slots; mean -0.984 c per contract, t -0.83 (slot-clustered); bootstrap 95% [-3.38, +1.21], 99% [-4.21, +1.83], 99.9% [-5.15, +2.47], share of 200,000 resamples <= 0: 0.79424; bootstrap-t one-sided p 0.81807
+  win rate 92.2%, trades losing more than 50 c: 85
+  entries at a sub-penny price: 77.3%; mean price paid 92.68 c
+  by coin: GOLD -0.98 (t -0.8, n 1086)
+  by set: TEST-A -0.29 (t -0.2, n 567); TEST-B -1.74 (t -1.0, n 519)
+  by time left: 180-360s -0.10 (t -0.1); 360-540s -0.79 (t -0.5); 540-900s -3.49 (t -1.1)
+  first signal per window and coin only: trades 683, mean -0.902 c, t -0.87, bootstrap-t one-sided p 0.82060
+  by week: w0 -1.59 (t -0.5, n 215); w1 +0.14 (t +0.1, n 196); w2 +0.97 (t +0.5, n 156); w3 +1.71 (t +0.7, n 197); w4 -2.21 (t -0.7, n 120); w5 -5.45 (t -1.4, n 168); w6 -1.73 (t -0.3, n 34)
+--- G2, one minute later
+TEST-A,TEST-B  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.02, 'tmin': 180, 'tmax': 840, 'delay': 1}
+  trades 1,086 in 683 slots; mean -1.312 c per contract, t -1.17 (slot-clustered); bootstrap 95% [-3.59, +0.76], 99% [-4.36, +1.33], 99.9% [-5.09, +2.01], share of 20,000 resamples <= 0: 0.88455; bootstrap-t one-sided p 0.90230
+  win rate 92.2%, trades losing more than 50 c: 82
+  by coin: GOLD -1.31 (t -1.2, n 1086)
+  by set: TEST-A -0.51 (t -0.3, n 567); TEST-B -2.19 (t -1.3, n 519)
+  by time left: 180-360s -0.39 (t -0.3); 360-540s -0.99 (t -0.7); 540-900s -4.18 (t -1.3)
+  first signal per window and coin only: trades 683, mean -1.282 c, t -1.29, bootstrap-t one-sided p 0.91750
+--- G2, next whole cent
+TEST-A,TEST-B  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.02, 'tmin': 180, 'tmax': 840, 'cent': 1}
+  trades 1,086 in 683 slots; mean -1.359 c per contract, t -1.15 (slot-clustered); bootstrap 95% [-3.74, +0.83], 99% [-4.50, +1.43], 99.9% [-5.42, +2.09], share of 20,000 resamples <= 0: 0.87920; bootstrap-t one-sided p 0.90085
+  win rate 92.2%, trades losing more than 50 c: 85
+  entries at a sub-penny price: 77.3%; mean price paid 92.68 c
+  by coin: GOLD -1.36 (t -1.2, n 1086)
+  by set: TEST-A -0.67 (t -0.4, n 567); TEST-B -2.11 (t -1.2, n 519)
+  by time left: 180-360s -0.51 (t -0.4); 360-540s -1.14 (t -0.8); 540-900s -3.82 (t -1.2)
+  first signal per window and coin only: trades 683, mean -1.266 c, t -1.22, bootstrap-t one-sided p 0.90465
+
+--- all favourites 0.90-0.98 without the law
+TEST-A,TEST-B  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': -1, 'tmin': 180, 'tmax': 840}
+  trades 5,653 in 1,918 slots; mean -0.905 c per contract, t -1.45 (slot-clustered); bootstrap 95% [-2.14, +0.30], 99% [-2.57, +0.63], 99.9% [-3.03, +1.02], share of 20,000 resamples <= 0: 0.92735; bootstrap-t one-sided p 0.93870
+  win rate 93.4%, trades losing more than 50 c: 375
+  entries at a sub-penny price: 78.2%; mean price paid 93.87 c
+  by coin: GOLD -0.90 (t -1.4, n 5653)
+  by set: TEST-A -0.56 (t -0.7, n 2821); TEST-B -1.25 (t -1.4, n 2832)
+  by time left: 180-360s -1.01 (t -1.5); 360-540s -1.30 (t -1.6); 540-900s +0.08 (t +0.1)
+  first signal per window and coin only: trades 1,918, mean -0.851 c, t -1.38, bootstrap-t one-sided p 0.92460
