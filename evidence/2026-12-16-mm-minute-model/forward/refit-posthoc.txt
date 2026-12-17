@@ -1,0 +1,4 @@
+  law.json       R1: trades 6,103 in 1,488 slots, mean +0.148 c, t +0.27, bootstrap-t p 0.4095
+  law.json       R2: trades 5,967 in 1,464 slots, mean +0.008 c, t +0.01, bootstrap-t p 0.5014
+  law-LFWD.json  R1: trades 7,018 in 1,600 slots, mean -0.449 c, t -0.82, bootstrap-t p 0.8093
+  law-LFWD.json  R2: trades 6,435 in 1,565 slots, mean -0.369 c, t -0.41, bootstrap-t p 0.6574

@@ -1,0 +1,30 @@
+--- R1 on ARCHIVE-B (post hoc description) ---
+  trades a day 461 over 123 days; Kalshi contracts traded in the signal minute: median 636, quartiles 206 / 1,522; share with zero volume 0.6%
+    minute volume      0 to        1: trades     352  mean +1.57 c  t +1.4
+    minute volume      1 to      100: trades   7,951  mean +1.67 c  t +5.3
+    minute volume    100 to    1,000: trades  27,493  mean +1.33 c  t +6.8
+    minute volume  1,000 to   10,000: trades  20,686  mean +1.67 c  t +7.3
+    minute volume 10,000 to 1,000,000,000,000: trades     274  mean -0.65 c  t -0.4
+    spread  0.0 to   1.0 c: trades  34,459  mean +1.75 c  t +9.7
+    spread  1.0 to   2.0 c: trades   8,255  mean +0.70 c  t +2.2
+    spread  2.0 to   4.0 c: trades   8,371  mean +0.95 c  t +2.8
+    spread  4.0 to 100.0 c: trades   5,671  mean +1.93 c  t +5.4
+  size = 2% of the minute's volume, cap 500: $155 a day (sd $279), positive days 80%, worst day $-817, deepest drawdown $817, daily Sharpe 0.56, contracts a day 11,041, per-contract mean at this weighting +1.41 c
+  size = 1% of the minute's volume, cap 200: $76 a day (sd $138), positive days 80%, worst day $-405, deepest drawdown $405, daily Sharpe 0.55, contracts a day 5,406, per-contract mean at this weighting +1.40 c
+  size = 5% of the minute's volume, cap 2000: $394 a day (sd $702), positive days 80%, worst day $-2,051, deepest drawdown $2,051, daily Sharpe 0.56, contracts a day 27,953, per-contract mean at this weighting +1.41 c
+  one contract per signal: $6.90 a day, positive days 85%
+--- R2 on ARCHIVE-B (post hoc description) ---
+  trades a day 449 over 124 days; Kalshi contracts traded in the signal minute: median 917, quartiles 347 / 2,062; share with zero volume 0.5%
+    minute volume      0 to        1: trades     290  mean +8.65 c  t +4.1
+    minute volume      1 to      100: trades   5,315  mean +3.50 c  t +5.8
+    minute volume    100 to    1,000: trades  23,795  mean +1.61 c  t +4.4
+    minute volume  1,000 to   10,000: trades  25,595  mean +1.30 c  t +3.4
+    minute volume 10,000 to 1,000,000,000,000: trades     701  mean -0.20 c  t -0.1
+    spread  0.0 to   1.0 c: trades  35,813  mean +1.76 c  t +5.6
+    spread  1.0 to   2.0 c: trades  10,051  mean +1.80 c  t +3.8
+    spread  2.0 to   4.0 c: trades   6,710  mean +0.78 c  t +1.3
+    spread  4.0 to 100.0 c: trades   3,122  mean +1.96 c  t +2.2
+  size = 2% of the minute's volume, cap 500: $149 a day (sd $640), positive days 62%, worst day $-1,885, deepest drawdown $3,003, daily Sharpe 0.23, contracts a day 14,602, per-contract mean at this weighting +1.02 c
+  size = 1% of the minute's volume, cap 200: $71 a day (sd $316), positive days 62%, worst day $-932, deepest drawdown $1,469, daily Sharpe 0.22, contracts a day 7,176, per-contract mean at this weighting +0.99 c
+  size = 5% of the minute's volume, cap 2000: $379 a day (sd $1,610), positive days 64%, worst day $-4,748, deepest drawdown $8,090, daily Sharpe 0.24, contracts a day 36,876, per-contract mean at this weighting +1.03 c
+  one contract per signal: $7.46 a day, positive days 76%

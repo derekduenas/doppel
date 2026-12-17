@@ -1,0 +1,9 @@
+snapshots with a two-sided book: 258
+  ETH   favourite at 90-98 c:   15 snapshots; resting at the best price: median     237, quartiles 58 / 397, under 100 contracts 33%; within 0.5 c median 1,117; within 1 c median 2,692; sub-penny best price 87%
+  ALL   favourite at 90-98 c:   72 snapshots; resting at the best price: median      91, quartiles 35 / 288, under 100 contracts 54%; within 0.5 c median 642; within 1 c median 1,470; sub-penny best price 79%
+  XRP   favourite at 90-98 c:   17 snapshots; resting at the best price: median     133, quartiles 83 / 256, under 100 contracts 35%; within 0.5 c median 970; within 1 c median 1,772; sub-penny best price 88%
+  DOGE  favourite at 90-98 c:   18 snapshots; resting at the best price: median      42, quartiles 14 / 122, under 100 contracts 72%; within 0.5 c median 633; within 1 c median 1,440; sub-penny best price 61%
+  BNB   favourite at 90-98 c:   13 snapshots; resting at the best price: median      50, quartiles 26 / 92, under 100 contracts 77%; within 0.5 c median 585; within 1 c median 1,397; sub-penny best price 77%
+  HYPE  favourite at 90-98 c:    2 snapshots; resting at the best price: median       1, quartiles 0 / 1, under 100 contracts 100%; within 0.5 c median 268; within 1 c median 328; sub-penny best price 100%
+  SOL   favourite at 90-98 c:    7 snapshots; resting at the best price: median     128, quartiles 80 / 334, under 100 contracts 43%; within 0.5 c median 557; within 1 c median 1,181; sub-penny best price 86%
+
