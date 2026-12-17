@@ -1,0 +1,2 @@
+DISCOVERY closing spread by minute (median c): 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 0.5 0.2 0.1 0.1
+minute 0 spread quartiles: [1. 1. 1.] | contracts in minute 0 median 17133.86
