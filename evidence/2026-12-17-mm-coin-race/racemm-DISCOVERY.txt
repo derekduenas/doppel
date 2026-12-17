@@ -1,0 +1,14 @@
+tape DISCOVERY: 218,897 trades, 271,515 contracts a day over 25 days; median trade 7 contracts
+  takers: gross -0.17 c per contract ($-465 a day), fees $2,746 a day, net $-3,211 a day;  makers as a group: $465 a day
+    time left   840-900 : trades   7,960, contracts a day    10,146, taker gross per trade -1.32 c (t -1.6), per contract -0.18 c
+    time left   540-840 : trades  56,920, contracts a day    60,662, taker gross per trade -0.42 c (t -1.1), per contract -0.40 c
+    time left   180-540 : trades  80,670, contracts a day    98,418, taker gross per trade -0.40 c (t -1.5), per contract -0.60 c
+    time left    60-180 : trades  42,843, contracts a day    50,623, taker gross per trade +0.17 c (t +0.5), per contract -0.14 c
+    time left     0-60  : trades  30,504, contracts a day    51,667, taker gross per trade +1.22 c (t +3.1), per contract +0.89 c
+    trade size     0-10    : trades 132,405, contracts a day    17,053, taker gross per contract -0.35 c
+    trade size    10-100   : trades  62,285, contracts a day    91,512, taker gross per contract +0.13 c
+    trade size   100-1000  : trades  24,111, contracts a day   156,921, taker gross per contract -0.21 c
+    trade size  1000-1000000000: trades      96, contracts a day     6,029, taker gross per contract -3.25 c
+h 1 c, Q 100: tape fills 75,790 (61,399 contracts a day) at -4.56 c -> $-2,798 a day (event t -8.8); snipes 373,824 -> $-31,394 a day; total $-34,192 a day, event t -37.08; days positive 0%, day sd $9,044, worst day $-44,898, worst event $-2,572
+h 2 c, Q 100: tape fills 63,603 (51,492 contracts a day) at -4.15 c -> $-2,136 a day (event t -6.9); snipes 204,272 -> $-15,467 a day; total $-17,603 a day, event t -23.08; days positive 0%, day sd $5,617, worst day $-27,651, worst event $-2,037
+h 3 c, Q 100: tape fills 53,137 (43,383 contracts a day) at -3.67 c -> $-1,594 a day (event t -5.6); snipes 117,560 -> $-9,497 a day; total $-11,091 a day, event t -17.41; days positive 0%, day sd $4,386, worst day $-19,441, worst event $-1,483

@@ -1,0 +1,45 @@
+event-minutes 27,216; market rows with a two-sided quote 134,506 of 136,080
+per coin: median spread c, median volume per minute, median mid:
+   BTC: 6.0  0  0.130
+   ETH: 6.0  0  0.085
+   SOL: 7.0  0  0.125
+   XRP: 7.0  0  0.135
+   HYPE: 7.0  0  0.245
+sum of five asks: median 121.0 c, 5th pct 111.0, share below 100 c 0.06%, below 98 c 0.04%;  sum of five bids: median 86.0, share above 100 c 0.22%
+Brier per market: mid 0.1146, law 0.1156, in-sample blend 0.1144; mid minus law -10.0e-4 (t -3.5); mid minus blend +1.6e-4 (t +1.3); blend weights const +0.067, mid 0.617, law 0.472
+
+calibration of the market: buy yes at the ask / buy no at 1 - bid, by price, after fee
+                                                  trades  slots   mean c      t
+  buy yes, ask 0.00-0.03                           1,624    468   -1.320  -7.57
+  buy no, price 0.00-0.03                             40     27   -1.790 -20.50
+  buy yes, ask 0.03-0.06                          14,248  2,017   -3.931 -32.82
+  buy no, price 0.03-0.06                            241    149   -3.315  -4.52
+  buy yes, ask 0.06-0.12                          33,241  2,268   -4.543 -20.91
+  buy no, price 0.06-0.12                          1,155    555   -5.650  -7.62
+  buy yes, ask 0.12-0.25                          37,881  2,265   -5.090 -18.29
+  buy no, price 0.12-0.25                          2,965  1,267   -4.020  -3.60
+  buy yes, ask 0.25-0.50                          29,850  2,224   -6.112 -19.71
+  buy no, price 0.25-0.50                          7,107  2,076   -5.563  -5.53
+  buy yes, ask 0.50-0.75                          10,534  2,217   -6.996  -8.49
+  buy no, price 0.50-0.75                         20,183  2,225   -6.088 -12.57
+  buy yes, ask 0.75-0.90                           3,627  1,588   -8.441  -6.86
+  buy no, price 0.75-0.90                         32,175  2,251   -4.544 -16.29
+  buy yes, ask 0.90-0.98                           2,160  1,066   -6.217  -5.73
+  buy no, price 0.90-0.98                         33,863  2,266   -3.369 -11.44
+  buy yes, ask 0.98-1.00                           1,186    619   -2.966  -3.49
+  buy no, price 0.98-1.00                         26,297  2,264   -1.191  -6.46
+
+law against the market: buy yes if law - ask - fee >= m; buy no if bid - law - fee >= m
+                                                  trades  slots   mean c      t
+  m 0.00 buy yes                                  13,805  2,199   -2.445  -4.67
+  m 0.00 buy no                                   22,677  2,262   -1.863  -4.31
+  m 0.01 buy yes                                   9,494  2,079   -2.108  -3.38
+  m 0.01 buy no                                   13,000  2,208   -2.938  -4.50
+  m 0.02 buy yes                                   6,573  1,894   -1.748  -2.32
+  m 0.02 buy no                                    8,938  2,084   -3.305  -4.08
+  m 0.03 buy yes                                   4,553  1,641   -1.399  -1.55
+  m 0.03 buy no                                    6,456  1,896   -3.481  -3.68
+  m 0.05 buy yes                                   2,328  1,100   -0.573  -0.46
+  m 0.05 buy no                                    3,581  1,445   -3.681  -2.96
+  m 0.08 buy yes                                     881    546   -0.802  -0.41
+  m 0.08 buy no                                    1,559    852   -1.567  -0.94

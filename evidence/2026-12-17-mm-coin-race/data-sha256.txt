@@ -1,0 +1,5 @@
+718533fe81d70ec30b6445542c54b2ce4fd6ada36437697fbc16d8eba78e5f76  /tmp/claude-0/s/731705863877/scratchpad/race/race-DISCOVERY.npz
+e1ef89d2d51abc5d25937d30708f79489d94a28598e48f1d57008e8023eab81d  /tmp/claude-0/s/731705863877/scratchpad/race/racelaw.npz
+0316ab2566b6872c2fe722f60ee3e1fea8765896145436ca5b4c5c22702532d1  /tmp/claude-0/s/731705863877/scratchpad/race/racepanel-DISCOVERY.npz
+847a0309bd8033c16485ad1d162612d4bcc53033701366be8e2abc3dec8f69e3  /tmp/claude-0/s/731705863877/scratchpad/race/racesec-DISCOVERY.npz
+6223619c2a76618db15ec0570baeacf9d4b4c8a04c4a6561711e249444d1622f  /tmp/claude-0/s/731705863877/scratchpad/race/tape-DISCOVERY.npz

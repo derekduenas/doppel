@@ -1,0 +1,21 @@
+PRE rows 53,265; second half scored 22,931
+  Brier per market: law 0.1155; leader-so-far takes all 0.1847; uniform 0.1600
+    law 0.00-0.02: n  18,021  mean law   0.75  outcome   0.73
+    law 0.02-0.05: n  13,319  mean law   3.41  outcome   3.48
+    law 0.05-0.10: n  17,205  mean law   7.41  outcome   7.72
+    law 0.10-0.20: n  25,023  mean law  14.62  outcome  14.47
+    law 0.20-0.40: n  23,990  mean law  28.22  outcome  28.55
+    law 0.40-0.60: n   9,153  mean law  48.68  outcome  48.66
+    law 0.60-0.80: n   4,632  mean law  69.04  outcome  67.59
+    law 0.80-0.90: n   1,648  mean law  84.93  outcome  83.80
+    law 0.90-0.95: n     773  mean law  92.45  outcome  90.82
+    law 0.95-0.98: n     458  mean law  96.43  outcome  97.38
+    law 0.98-1.01: n     433  mean law  99.16  outcome  97.69
+  by coin, mean law vs share of wins: BTC 18.1 / 18.4; ETH 12.6 / 11.7; SOL 16.5 / 16.5; XRP 22.4 / 23.5; HYPE 30.4 / 29.9
+  correlation of scaled residuals (first half):
+[[1.   0.84 0.78 0.75 0.58]
+ [0.84 1.   0.82 0.78 0.61]
+ [0.78 0.82 1.   0.82 0.64]
+ [0.75 0.78 0.82 1.   0.61]
+ [0.58 0.61 0.64 0.61 1.  ]]
+saved racelaw.npz
