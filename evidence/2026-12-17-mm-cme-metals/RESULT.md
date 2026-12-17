@@ -59,3 +59,4 @@ resting orders as a group get the opposite.
 
 Files: `mtape.py`, `mtape-DISCOVERY.txt`, `mtape-checks.txt`, `mopen.py`, `mopen-TEST.txt`, `mopen-context.txt`.
 Day counts used for the per-day scaling are approximate (16 and 31 trading days).
+Note: the raw DISCOVERY tape file was overwritten by the TEST download (same file name inside `mtape.fetch`); its printed outputs are kept and it can be downloaded again with `mtape.py fetch`.
