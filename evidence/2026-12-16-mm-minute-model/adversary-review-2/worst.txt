@@ -1,0 +1,2 @@
+worst-minus-q (c) percentiles 10/25/50/75/90/99: [0.2 1.  2.  3.5 5.1 7.9] ; share worst >= 99.9c (empty side): 0.0201
+worst quote excluding empty-side moments: n 55,592 mean -0.79 c t -4.7

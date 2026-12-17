@@ -1,0 +1,44 @@
+=== FORWARD: sets ['FORWARD'] ===
+  FORWARD: windows downloaded ETH 2,176 (candles with quotes 100.0%, result matches expv>=strike 100.00%), SOL 2,176 (candles with quotes 100.0%, result matches expv>=strike 100.00%), XRP 2,176 (candles with quotes 100.0%, result matches expv>=strike 100.00%), DOGE 2,176 (candles with quotes 100.0%, result matches expv>=strike 99.86%), BNB 2,176 (candles with quotes 100.0%, result matches expv>=strike 100.00%), HYPE 2,176 (candles with quotes 100.0%, result matches expv>=strike 100.00%)
+  FORWARD: rows 182,784; windows by coin ETH 2,176, SOL 2,176, XRP 2,176, DOGE 2,176, BNB 2,176, HYPE 2,176
+
+--- R1 ---
+FORWARD  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 6,103 in 1,488 slots; mean +0.148 c per contract, t +0.27 (slot-clustered); bootstrap 95% [-0.99, +1.19], 99% [-1.37, +1.49], 99.9% [-1.79, +1.82], share of 200,000 resamples <= 0: 0.38626; bootstrap-t one-sided p 0.40631
+  win rate 94.4%, trades losing more than 50 c: 340
+  entries at a sub-penny price: 77.3%; mean price paid 93.88 c
+  by coin: ETH +0.83 (t +0.8, n 871); SOL +0.95 (t +1.2, n 1476); XRP -2.31 (t -1.8, n 1125); DOGE +0.63 (t +0.7, n 1127); BNB -0.61 (t -0.5, n 839); HYPE +1.76 (t +2.2, n 665)
+  by week: w0 +0.59 (t +0.8); w1 +0.01 (t +0.0); w2 +0.00 (t +0.0); w3 -1.11 (t -0.4)
+  by time left: 180-360s -0.15 (t -0.2); 360-540s +0.02 (t +0.0); 540-900s +0.72 (t +0.7)
+  first signal per window and coin only: trades 3,266, mean -0.340 c, t -0.61, bootstrap-t one-sided p 0.73655
+  clustered by UTC day instead: t +0.25 (23 days)
+
+--- R2 ---
+FORWARD  {'name': 'blend', 'c': [-0.0218, 0.7226, 0.3344], 'margin': 0.01, 'tmin': 180, 'tmax': 840}
+  trades 5,967 in 1,464 slots; mean +0.008 c per contract, t +0.01 (slot-clustered); bootstrap 95% [-1.81, +1.77], 99% [-2.39, +2.32], 99.9% [-3.04, +2.95], share of 200,000 resamples <= 0: 0.49231; bootstrap-t one-sided p 0.50055
+  win rate 72.8%, trades losing more than 50 c: 968
+  entries at a sub-penny price: 19.6%; mean price paid 71.65 c
+  by coin: ETH +0.03 (t +0.0, n 1080); SOL +1.02 (t +0.6, n 986); XRP -2.89 (t -1.5, n 1098); DOGE -1.34 (t -0.7, n 1250); BNB +1.17 (t +0.6, n 1216); HYPE +7.24 (t +3.1, n 337)
+  by week: w0 +0.20 (t +0.1); w1 +0.31 (t +0.2); w2 -0.21 (t -0.1); w3 -1.17 (t -0.3)
+  by time left: 180-360s -0.83 (t -0.6); 360-540s -0.35 (t -0.3); 540-900s +0.77 (t +0.6)
+  first signal per window and coin only: trades 3,186, mean -0.577 c, t -0.65, bootstrap-t one-sided p 0.74619
+  clustered by UTC day instead: t +0.01 (23 days)
+
+--- R3 ---
+FORWARD  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'kind': 'maker'}
+  trades 4,912 in 1,376 slots; mean +0.319 c per contract, t +0.50 (slot-clustered); bootstrap 95% [-0.99, +1.53], 99% [-1.42, +1.88], 99.9% [-1.91, +2.24], share of 200,000 resamples <= 0: 0.30360; bootstrap-t one-sided p 0.32303
+  win rate 93.7%, trades losing more than 50 c: 311
+  by coin: ETH +0.68 (t +0.6, n 687); SOL +1.12 (t +1.2, n 1163); XRP -2.02 (t -1.4, n 957); DOGE +0.66 (t +0.6, n 920); BNB -0.61 (t -0.4, n 662); HYPE +2.91 (t +3.4, n 523)
+  by week: w0 +0.64 (t +0.7); w1 +0.20 (t +0.2); w2 +0.52 (t +0.4); w3 -1.57 (t -0.5)
+  by time left: 180-360s -0.21 (t -0.3); 360-540s +0.14 (t +0.2); 540-900s +1.22 (t +1.1)
+  first signal per window and coin only: trades 2,857, mean -0.165 c, t -0.27, bootstrap-t one-sided p 0.61196
+  clustered by UTC day instead: t +0.47 (23 days)
+
+--- description only (not tests) ---
+  R1, entry one minute later             trades   6,101  mean -0.031 c  t -0.06
+  R1, worst quote of the next minute     trades   6,094  mean -2.392 c  t -4.30
+  R1 without the law                     trades  26,550  mean -1.114 c  t -2.68
+  R1, fee rounded up to a whole cent     trades   6,103  mean -0.454 c  t -0.82
+  R1, entry at the next whole cent       trades   6,103  mean -0.212 c  t -0.38
+
+saved test-FORWARD.json

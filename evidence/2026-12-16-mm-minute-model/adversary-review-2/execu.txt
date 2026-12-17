@@ -1,0 +1,33 @@
+R1 trades 56,756; sub-penny 58.1%; spread<=1c 60.7%; zero volume in decision minute 0.6%, next minute 0.5%
+Consistency: share of ALL panel rows with next-minute ask_lo <= this close ask (carry-over check): 0.9986 ; with prev close ask >= this-minute ask_lo: 0.9277
+Obtainability shares among R1 trades:
+  next-minute best quote on our side <= q (quote persisted or improved at some time)    99.9%
+  next-minute close quote <= q                                                          28.7%
+  previous-minute close quote == q (quote persisted >= 1 min)                            5.7%
+  previous-minute close quote <= q                                                      85.5%
+  a trade printed at or better than q on our scale, next minute                         97.1%
+  a trade printed at or better than q, decision minute                                  99.0%
+  decision-minute best quote < q (ours was not the best of the minute)                  95.2%
+Results (cents per contract after 7p(1-p) fee):
+  all, at closing quote q (as frozen)                                        n  56,756 (100.0%)  mean  +1.49 c  t  +9.0
+  only trades whose quote persisted from previous close (q_prev == q), at q  n   3,250 (  5.7%)  mean  +2.14 c  t  +6.5
+  only trades whose quote did NOT persist (q_prev != q), at q                n  53,420 ( 94.1%)  mean  +1.46 c  t  +8.7
+  only q_prev <= q (no fresh improvement), at q                              n  48,528 ( 85.5%)  mean  +1.55 c  t +10.0
+  only q_prev > q (ask just dropped / bid just rose into us), at q           n   8,142 ( 14.3%)  mean  +1.21 c  t  +3.7
+  fill only if next-minute best quote <= q (resting-limit model), at q       n  56,692 ( 99.9%)  mean  +1.49 c  t  +9.0
+    complement: no fill (next-minute best > q)                               n      43 (  0.1%)  mean  +3.34 c  t  +1.5
+  fill only if a trade printed at/better than q in next minute, at q         n  55,125 ( 97.1%)  mean  +1.44 c  t  +8.6
+  only whole-cent q                                                          n  23,782 ( 41.9%)  mean  +1.43 c  t  +6.9
+  only sub-penny q                                                           n  32,974 ( 58.1%)  mean  +1.54 c  t  +8.4
+  entry at next-minute mean trade price (px_mean on our scale)               n  56,467 ( 99.5%)  mean  +1.89 c  t +11.7
+  entry at decision-minute mean trade price                                  n  56,425 ( 99.4%)  mean  +3.93 c  t +23.7
+  entry at next-minute WORST quote                                           n  56,466 ( 99.5%)  mean  -0.78 c  t  -4.7
+  entry at max(q, next-minute mean trade)                                    n  56,467 ( 99.5%)  mean  +0.70 c  t  +4.3
+  entry at q + 1 tick-ish (q + 0.5 c)                                        n  56,756 (100.0%)  mean  +1.03 c  t  +6.2
+  entry at q + 1 c                                                           n  56,756 (100.0%)  mean  +0.56 c  t  +3.4
+  decision-minute volume 0-1                                                 n     352 (  0.6%)  mean  +1.57 c  t  +1.4
+  decision-minute volume 1-100                                               n   7,951 ( 14.0%)  mean  +1.67 c  t  +5.3
+  decision-minute volume 100-1,000                                           n  27,493 ( 48.4%)  mean  +1.33 c  t  +6.8
+  decision-minute volume 1,000-10,000                                        n  20,686 ( 36.4%)  mean  +1.67 c  t  +7.3
+  decision-minute volume 10,000-1,000,000,000,000                            n     274 (  0.5%)  mean  -0.65 c  t  -0.4
+Break-even extra cost per contract (c): 1.49

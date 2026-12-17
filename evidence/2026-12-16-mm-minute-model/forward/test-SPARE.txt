@@ -1,0 +1,44 @@
+=== SPARE: sets ['SPARE'] ===
+  SPARE: windows downloaded ETH 468 (candles with quotes 100.0%, result matches expv>=strike 100.00%), SOL 468 (candles with quotes 100.0%, result matches expv>=strike 100.00%), XRP 468 (candles with quotes 100.0%, result matches expv>=strike 100.00%), DOGE 468 (candles with quotes 100.0%, result matches expv>=strike 99.57%), BNB 468 (candles with quotes 100.0%, result matches expv>=strike 100.00%), HYPE 468 (candles with quotes 100.0%, result matches expv>=strike 100.00%)
+  SPARE: rows 39,312; windows by coin ETH 468, SOL 468, XRP 468, DOGE 468, BNB 468, HYPE 468
+
+--- R1 ---
+SPARE  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 891 in 275 slots; mean -0.472 c per contract, t -0.34 (slot-clustered); bootstrap 95% [-3.46, +1.97], 99% [-4.58, +2.58], 99.9% [-5.96, +3.19], share of 200,000 resamples <= 0: 0.61283; bootstrap-t one-sided p 0.65660
+  win rate 93.6%, trades losing more than 50 c: 57
+  entries at a sub-penny price: 76.7%; mean price paid 93.66 c
+  by coin: ETH +0.35 (t +0.1, n 112); SOL -0.91 (t -0.3, n 108); XRP +0.69 (t +0.3, n 175); DOGE -2.21 (t -0.7, n 197); BNB +0.26 (t +0.1, n 149); HYPE -0.57 (t -0.2, n 150)
+  by week: w0 -0.47 (t -0.3)
+  by time left: 180-360s +0.58 (t +0.4); 360-540s -0.46 (t -0.3); 540-900s -1.79 (t -0.7)
+  first signal per window and coin only: trades 544, mean -0.876 c, t -0.68, bootstrap-t one-sided p 0.76834
+  clustered by UTC day instead: t -0.45 (6 days)
+
+--- R2 ---
+SPARE  {'name': 'blend', 'c': [-0.0218, 0.7226, 0.3344], 'margin': 0.01, 'tmin': 180, 'tmax': 840}
+  trades 1,337 in 343 slots; mean -0.710 c per contract, t -0.39 (slot-clustered); bootstrap 95% [-4.31, +2.79], 99% [-5.50, +3.88], 99.9% [-6.86, +5.23], share of 200,000 resamples <= 0: 0.65035; bootstrap-t one-sided p 0.65787
+  win rate 68.0%, trades losing more than 50 c: 256
+  entries at a sub-penny price: 9.1%; mean price paid 67.44 c
+  by coin: ETH +3.84 (t +1.0, n 204); SOL -0.45 (t -0.1, n 193); XRP -2.58 (t -0.6, n 325); DOGE -5.13 (t -1.3, n 270); BNB +2.83 (t +0.7, n 230); HYPE -0.62 (t -0.1, n 115)
+  by week: w0 -0.71 (t -0.4)
+  by time left: 180-360s -1.81 (t -0.7); 360-540s -2.00 (t -0.7); 540-900s +0.83 (t +0.3)
+  first signal per window and coin only: trades 779, mean -1.165 c, t -0.64, bootstrap-t one-sided p 0.74334
+  clustered by UTC day instead: t -0.29 (6 days)
+
+--- R3 ---
+SPARE  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'kind': 'maker'}
+  trades 723 in 252 slots; mean -0.443 c per contract, t -0.29 (slot-clustered); bootstrap 95% [-3.64, +2.26], 99% [-4.81, +2.95], 99.9% [-6.11, +3.66], share of 200,000 resamples <= 0: 0.59640; bootstrap-t one-sided p 0.63662
+  win rate 92.8%, trades losing more than 50 c: 52
+  by coin: ETH +0.29 (t +0.1, n 98); SOL -0.82 (t -0.2, n 84); XRP +0.25 (t +0.1, n 143); DOGE -1.52 (t -0.5, n 158); BNB -0.15 (t -0.1, n 110); HYPE -0.45 (t -0.2, n 130)
+  by week: w0 -0.44 (t -0.3)
+  by time left: 180-360s +0.33 (t +0.2); 360-540s +0.05 (t +0.0); 540-900s -2.13 (t -0.8)
+  first signal per window and coin only: trades 470, mean -1.086 c, t -0.73, bootstrap-t one-sided p 0.78770
+  clustered by UTC day instead: t -0.41 (5 days)
+
+--- description only (not tests) ---
+  R1, entry one minute later             trades     891  mean -0.746 c  t -0.55
+  R1, worst quote of the next minute     trades     891  mean -3.171 c  t -2.28
+  R1 without the law                     trades   5,297  mean +0.115 c  t +0.15
+  R1, fee rounded up to a whole cent     trades     891  mean -1.061 c  t -0.76
+  R1, entry at the next whole cent       trades     891  mean -0.822 c  t -0.59
+
+saved test-SPARE.json

@@ -1,0 +1,7 @@
+ETH 2176 windows; basis sd bp 3.07 basis drift over window sd bp 1.08 ; result matches expv>=strike 1.0
+SOL 2176 windows; basis sd bp 3.46 basis drift over window sd bp 1.06 ; result matches expv>=strike 1.0
+XRP 2176 windows; basis sd bp 3.3 basis drift over window sd bp 1.26 ; result matches expv>=strike 1.0
+DOGE 2176 windows; basis sd bp 3.27 basis drift over window sd bp 1.32 ; result matches expv>=strike 0.9986
+BNB 2176 windows; basis sd bp 3.34 basis drift over window sd bp 1.46 ; result matches expv>=strike 1.0
+HYPE 2176 windows; basis sd bp 4.35 basis drift over window sd bp 1.93 ; result matches expv>=strike 1.0
+rows 182784

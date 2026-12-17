@@ -1,0 +1,7 @@
+central (mid 0.3-0.7)              n  299,792: dmid on dlaw(prev min) -0.005 (t -5.3); dlaw(same min) +0.955 (t +847.4); gap law-mid +0.410 (t +116.9)
+mid 0.7-0.9 / 0.1-0.3              n  275,342: dmid on dlaw(prev min) +0.004 (t +5.3); dlaw(same min) +0.910 (t +686.4); gap law-mid +0.333 (t +117.0)
+tails (fav 0.90-0.98)              n  134,202: dmid on dlaw(prev min) +0.016 (t +15.1); dlaw(same min) +0.804 (t +182.2); gap law-mid +0.315 (t +72.6)
+R1 signals: mean signed mid move after 1 min +0.71 c; mean signed gap law-mid at T +2.98 c; mean signed law move over same 1 min -0.59 c (n 56,735)
+R1 signals: mean signed mid move after 2 min +1.26 c; mean signed gap law-mid at T +2.98 c; mean signed law move over same 2 min -0.62 c (n 56,690)
+R1 signals: mean signed mid move after 3 min +1.67 c; mean signed gap law-mid at T +3.00 c; mean signed law move over same 3 min -0.64 c (n 51,803)
+R1 signals: signed mid move over the PREVIOUS minute +4.34 c; signed law move over previous minute +4.78 c

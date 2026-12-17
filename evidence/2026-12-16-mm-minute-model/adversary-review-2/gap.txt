@@ -1,0 +1,14 @@
+gap 0-0.5 c: n  9,158 mean +0.73 c t +3.0  (mean gap 0.24)
+gap 0.5-1 c: n  8,555 mean +0.85 c t +3.2  (mean gap 0.75)
+gap 1-2 c: n 16,507 mean +1.29 c t +6.8  (mean gap 1.49)
+gap 2-3 c: n 10,008 mean +1.37 c t +5.3  (mean gap 2.45)
+gap 3-5 c: n  9,063 mean +2.36 c t +8.1  (mean gap 3.82)
+gap 5-100 c: n  3,465 mean +4.16 c t +9.1  (mean gap 6.14)
+spread 0-0.51 c: n 17,075 mean +1.72 c t +7.8
+spread 0.51-1.01 c: n 17,384 mean +1.78 c t +8.8
+spread 1.01-2.01 c: n  8,255 mean +0.70 c t +2.2
+spread 2.01-100 c: n 14,042 mean +1.35 c t +4.7
+gap 0-1 c: at T +0.78 (t +3.8) -> next-minute close +0.41 (t +2.1); mean quote change against us +0.42 c
+gap 1-3 c: at T +1.32 (t +7.2) -> next-minute close +0.80 (t +4.6); mean quote change against us +0.57 c
+gap 3-5 c: at T +2.36 (t +8.1) -> next-minute close +1.53 (t +5.4); mean quote change against us +0.90 c
+gap 5-100 c: at T +4.16 (t +9.1) -> next-minute close +2.86 (t +6.5); mean quote change against us +1.40 c
