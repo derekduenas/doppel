@@ -1,0 +1,62 @@
+DISCOVERY  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 1,350 in 621 slots; mean +1.772 c per contract, t +2.13 (slot-clustered); bootstrap 95% [+0.05, +3.27], 99% [-0.57, +3.69], 99.9% [-1.41, +4.01], share of 20,000 resamples <= 0: 0.02265; bootstrap-t one-sided p 0.05270
+  win rate 96.1%, trades losing more than 50 c: 52
+  entries at a sub-penny price: 80.2%; mean price paid 93.98 c
+  by coin: GOLD +1.77 (t +2.1, n 1350)
+  by week: w0 +2.44 (t +1.4); w1 +1.68 (t +1.0); w2 +0.80 (t +0.6); w3 +3.65 (t +2.4)
+  by time left: 180-360s +1.45 (t +1.6); 360-540s +2.30 (t +2.2); 540-900s +1.35 (t +0.6)
+  first signal per window and coin only: trades 621, mean +1.337 c, t +1.51, bootstrap-t one-sided p 0.08875
+
+DISCOVERY  {'name': 'fav', 'lo': 0.75, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840}
+  trades 2,992 in 941 slots; mean +2.031 c per contract, t +2.24 (slot-clustered); bootstrap 95% [+0.19, +3.75], 99% [-0.41, +4.26], 99.9% [-1.13, +4.75], share of 20,000 resamples <= 0: 0.01530; bootstrap-t one-sided p 0.02355
+  win rate 90.4%, trades losing more than 50 c: 286
+  entries at a sub-penny price: 36.2%; mean price paid 87.69 c
+  by coin: GOLD +2.03 (t +2.2, n 2992)
+  by week: w0 +3.35 (t +2.1); w1 +0.75 (t +0.4); w2 +1.61 (t +1.1); w3 +3.99 (t +1.7)
+  by time left: 180-360s +1.21 (t +1.2); 360-540s +1.90 (t +1.6); 540-900s +3.23 (t +2.1)
+  first signal per window and coin only: trades 941, mean -0.890 c, t -0.76, bootstrap-t one-sided p 0.78645
+
+DISCOVERY  {'name': 'fav', 'lo': 0.9, 'hi': 0.98, 'gap': 0.02, 'tmin': 180, 'tmax': 840}
+  trades 536 in 319 slots; mean +3.743 c per contract, t +3.84 (slot-clustered); bootstrap 95% [+1.64, +5.42], 99% [+0.91, +5.80], 99.9% [-0.07, +6.20], share of 20,000 resamples <= 0: 0.00055; bootstrap-t one-sided p 0.01480
+  win rate 97.0%, trades losing more than 50 c: 16
+  entries at a sub-penny price: 77.1%; mean price paid 92.81 c
+  by coin: GOLD +3.74 (t +3.8, n 536)
+  by week: w0 +5.09 (t +3.1); w1 +4.29 (t +2.2); w2 +1.71 (t +1.0); w3 +nan (t +nan)
+  by time left: 180-360s +3.74 (t +3.3); 360-540s +4.41 (t +4.0); 540-900s +1.34 (t +0.4)
+  first signal per window and coin only: trades 319, mean +3.410 c, t +3.21, bootstrap-t one-sided p 0.00815
+
+DISCOVERY  {'name': 'fav', 'lo': 0.75, 'hi': 0.98, 'gap': 0.02, 'tmin': 180, 'tmax': 840}
+  trades 1,500 in 614 slots; mean +2.807 c per contract, t +2.29 (slot-clustered); bootstrap 95% [+0.27, +5.09], 99% [-0.57, +5.76], 99.9% [-1.55, +6.42], share of 20,000 resamples <= 0: 0.01620; bootstrap-t one-sided p 0.02430
+  win rate 89.7%, trades losing more than 50 c: 155
+  entries at a sub-penny price: 27.5%; mean price paid 86.05 c
+  by coin: GOLD +2.81 (t +2.3, n 1500)
+  by week: w0 +5.53 (t +3.0); w1 +1.04 (t +0.4); w2 +1.66 (t +0.8); w3 +1.59 (t +0.4)
+  by time left: 180-360s +1.55 (t +1.0); 360-540s +2.47 (t +1.5); 540-900s +4.78 (t +2.3)
+  first signal per window and coin only: trades 614, mean +0.734 c, t +0.52, bootstrap-t one-sided p 0.30705
+
+DISCOVERY  {'name': 'fav', 'lo': 0.75, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'delay': 1}
+  trades 2,992 in 941 slots; mean +1.702 c per contract, t +1.99 (slot-clustered); bootstrap 95% [-0.04, +3.33], 99% [-0.58, +3.81], 99.9% [-1.25, +4.28], share of 20,000 resamples <= 0: 0.02740; bootstrap-t one-sided p 0.03830
+  win rate 90.4%, trades losing more than 50 c: 272
+  by coin: GOLD +1.70 (t +2.0, n 2992)
+  by week: w0 +2.83 (t +1.9); w1 +0.66 (t +0.4); w2 +1.28 (t +0.9); w3 +3.39 (t +1.7)
+  by time left: 180-360s +0.78 (t +0.8); 360-540s +1.43 (t +1.3); 540-900s +3.20 (t +2.2)
+  first signal per window and coin only: trades 941, mean -0.877 c, t -0.79, bootstrap-t one-sided p 0.79420
+
+DISCOVERY  {'name': 'fav', 'lo': 0.75, 'hi': 0.98, 'gap': 0.0, 'tmin': 180, 'tmax': 840, 'cent': 1}
+  trades 2,992 in 941 slots; mean +1.860 c per contract, t +2.06 (slot-clustered); bootstrap 95% [+0.02, +3.58], 99% [-0.57, +4.09], 99.9% [-1.30, +4.57], share of 20,000 resamples <= 0: 0.02395; bootstrap-t one-sided p 0.03420
+  win rate 90.4%, trades losing more than 50 c: 286
+  entries at a sub-penny price: 36.2%; mean price paid 87.69 c
+  by coin: GOLD +1.86 (t +2.1, n 2992)
+  by week: w0 +3.19 (t +2.0); w1 +0.57 (t +0.3); w2 +1.43 (t +0.9); w3 +3.81 (t +1.6)
+  by time left: 180-360s +0.98 (t +0.9); 360-540s +1.70 (t +1.4); 540-900s +3.17 (t +2.1)
+  first signal per window and coin only: trades 941, mean -0.988 c, t -0.84, bootstrap-t one-sided p 0.81205
+
+DISCOVERY  {'name': 'fav', 'lo': 0.75, 'hi': 0.98, 'gap': -1, 'tmin': 180, 'tmax': 840}
+  trades 6,442 in 1,292 slots; mean +1.185 c per contract, t +1.43 (slot-clustered); bootstrap 95% [-0.49, +2.77], 99% [-1.08, +3.24], 99.9% [-1.62, +3.76], share of 20,000 resamples <= 0: 0.08135; bootstrap-t one-sided p 0.08645
+  win rate 88.3%, trades losing more than 50 c: 754
+  entries at a sub-penny price: 29.3%; mean price paid 86.32 c
+  by coin: GOLD +1.18 (t +1.4, n 6442)
+  by week: w0 +0.87 (t +0.5); w1 +1.70 (t +1.2); w2 -0.00 (t -0.0); w3 +5.41 (t +2.8)
+  by time left: 180-360s +1.02 (t +1.2); 360-540s +1.42 (t +1.5); 540-900s +1.11 (t +0.9)
+  first signal per window and coin only: trades 1,292, mean -0.547 c, t -0.50, bootstrap-t one-sided p 0.69185
+

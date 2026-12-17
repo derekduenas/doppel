@@ -1,0 +1,5 @@
+GOLD 1428 windows; basis sd bp 3.14 basis drift over window sd bp 1.23 ; result matches expv>=strike 1.0
+/home/user/doppel/.venv/lib/python3.13/site-packages/numpy/lib/_nanfunctions_impl.py:1998: RuntimeWarning: Degrees of freedom <= 0 for slice.
+  var = nanvar(a, axis=axis, dtype=dtype, out=out, ddof=ddof,
+SILVER 1428 windows; basis sd bp nan basis drift over window sd bp nan ; result matches expv>=strike 1.0
+rows 39984

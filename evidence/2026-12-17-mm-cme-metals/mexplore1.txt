@@ -1,0 +1,44 @@
+gold DISCOVERY: 19,184 rows, 1,372 windows, 20 days
+median spread 1.00c; median contracts per minute 18,928; share of quotes off a whole cent 23%
+  time left 60-240s: spread 0.20c, contracts/min 35,358
+  time left 240-540s: spread 1.00c, contracts/min 18,453
+  time left 540-900s: spread 1.00c, contracts/min 15,395
+
+Brier: mid 0.1530, law 0.1548, blend (cross-fitted on halves) 0.1531
+  mid minus blend -0.9e-4 (t -0.3); blend weights mid 0.80/1.12, law 0.30/-0.02
+  mid minus law -18.3e-4 (t -2.4)
+
+Market calibration by mid (outcome minus mid, c):
+  0.02-0.10: n  1,580  -1.75 (t -2.0)
+  0.10-0.25: n  2,378  -2.10 (t -1.4)
+  0.25-0.45: n  4,111  +0.73 (t +0.4)
+  0.45-0.55: n  2,273  -0.96 (t -0.5)
+  0.55-0.75: n  3,464  +0.43 (t +0.2)
+  0.75-0.90: n  1,907  +3.04 (t +2.0)
+  0.90-0.98: n  1,225  +1.76 (t +1.8)
+
+Taker at the closing quote of the minute, after fee, 180-840 s left:
+                                                trades  slots        raw c (t) controlled c (t)
+  all favourites 0.55-0.75                       7,653  1,352    -2.35 ( -2.4)    -2.41 ( -3.6)   beta  30.1
+    law agrees by 0.00                           3,312  1,086    -2.58 ( -1.7)    -0.02 ( -0.0)   beta  29.4
+      one minute later                           3,312  1,086    -2.41 ( -1.7)    -0.19 ( -0.2)   beta  25.6
+      next whole cent                            3,312  1,086    -2.58 ( -1.7)    -0.02 ( -0.0)   beta  29.4
+    law agrees by 0.02                           1,967    831    -2.36 ( -1.2)    +1.18 ( +0.9)   beta  29.0
+  all favourites 0.75-0.9                        4,262  1,260    +1.09 ( +1.0)    -0.09 ( -0.1)   beta  20.2
+    law agrees by 0.00                           1,742    756    +2.19 ( +1.7)    +2.44 ( +2.3)   beta  18.2
+      one minute later                           1,742    756    +2.00 ( +1.6)    +2.20 ( +2.1)   beta  14.9
+      next whole cent                            1,742    756    +2.19 ( +1.7)    +2.44 ( +2.3)   beta  18.2
+    law agrees by 0.02                           1,024    510    +2.51 ( +1.5)    +3.33 ( +2.4)   beta  17.0
+  all favourites 0.9-0.98                        2,436    875    +1.15 ( +1.5)    +0.12 ( +0.2)   beta   8.0
+    law agrees by 0.00                           1,350    621    +1.77 ( +2.1)    +1.21 ( +1.6)   beta   6.8
+      one minute later                           1,350    621    +1.35 ( +1.7)    +0.90 ( +1.2)   beta   5.6
+      next whole cent                            1,350    621    +1.39 ( +1.7)    +0.83 ( +1.1)   beta   6.8
+    law agrees by 0.02                             536    319    +3.74 ( +3.8)    +3.58 ( +3.9)   beta   5.8
+  law vs quote, margin 0.00                     11,021  1,372    -1.19 ( -1.5)    +0.59 ( +1.0)   beta  21.5
+  blend vs quote, margin 0.00                    8,139  1,335    +0.27 ( +0.3)    -0.58 ( -0.8)   beta  16.3
+  law vs quote, margin 0.01                      7,519  1,363    -0.86 ( -0.9)    +1.71 ( +2.3)   beta  23.8
+  blend vs quote, margin 0.01                    2,479    828    +0.67 ( +0.6)    +0.68 ( +0.7)   beta  17.7
+  law vs quote, margin 0.02                      5,253  1,271    -0.90 ( -0.8)    +2.24 ( +2.5)   beta  24.1
+  blend vs quote, margin 0.02                      507    238    -1.21 ( -0.4)    +4.33 ( +1.9)   beta  22.0
+  law vs quote, margin 0.04                      2,546    902    -0.79 ( -0.5)    +3.82 ( +3.1)   beta  24.6
+  blend vs quote, margin 0.04                       62     38    -5.44 ( -0.7)   +10.68 ( +2.0)   beta  30.2
