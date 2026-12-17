@@ -1,0 +1,20 @@
+gold DISCOVERY tape, every 3rd window: 2,936,255 trades in 476 windows; median trade 13 contracts; per-day figures scaled to all windows
+  all                        trades 2,936,255  contracts/day   37,881,652  taker gross -0.30c/contract (t -2.1)  makers $  +115,027/day  fees $  314,403/day
+by time left (s):
+  840-900                    trades   180,659  contracts/day    1,653,889  taker gross -2.26c/contract (t -2.7)  makers $   +37,374/day  fees $   27,762/day
+  540-840                    trades   836,927  contracts/day    7,481,171  taker gross -0.38c/contract (t -0.7)  makers $   +28,700/day  fees $  106,448/day
+  180-540                    trades 1,099,308  contracts/day   12,114,257  taker gross -0.28c/contract (t -1.2)  makers $   +34,288/day  fees $  112,468/day
+  60-180                     trades   502,473  contracts/day    8,838,325  taker gross +0.06c/contract (t +0.3)  makers $    -5,142/day  fees $   44,357/day
+  10-60                      trades   257,431  contracts/day    6,077,422  taker gross -0.25c/contract (t -1.1)  makers $   +15,233/day  fees $   20,725/day
+  0-10                       trades    59,457  contracts/day    1,716,588  taker gross -0.27c/contract (t -1.2)  makers $    +4,575/day  fees $    2,643/day
+by price the taker paid:
+  0.00-0.10                  trades   446,576  contracts/day   10,016,492  taker gross -0.59c/contract (t -1.4)  makers $   +59,352/day  fees $   14,233/day
+  0.10-0.30                  trades   485,953  contracts/day    4,684,372  taker gross -0.13c/contract (t -0.1)  makers $    +5,969/day  fees $   52,262/day
+  0.30-0.70                  trades 1,243,329  contracts/day   11,573,792  taker gross -0.59c/contract (t -2.0)  makers $   +68,812/day  fees $  192,350/day
+  0.70-0.90                  trades   390,660  contracts/day    4,052,199  taker gross -0.20c/contract (t -0.1)  makers $    +8,164/day  fees $   43,583/day
+  0.90-1.00                  trades   369,737  contracts/day    7,554,797  taker gross +0.36c/contract (t +0.8)  makers $   -27,271/day  fees $   11,974/day
+by trade size:
+  0-10                       trades 1,301,073  contracts/day      948,595  taker gross -0.66c/contract (t -3.6)  makers $    +6,218/day  fees $   10,787/day
+  10-100                     trades 1,251,251  contracts/day    8,190,667  taker gross -0.38c/contract (t -2.1)  makers $   +31,243/day  fees $   88,859/day
+  100-1000                   trades   361,043  contracts/day   20,026,777  taker gross -0.21c/contract (t -1.4)  makers $   +42,983/day  fees $  175,074/day
+  1000-1000000000            trades    22,888  contracts/day    8,715,614  taker gross -0.40c/contract (t -2.0)  makers $   +34,584/day  fees $   39,682/day

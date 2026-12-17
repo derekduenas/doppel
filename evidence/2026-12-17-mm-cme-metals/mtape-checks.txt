@@ -1,0 +1,12 @@
+Checks on the gold tape result (DISCOVERY, every third window). Taker gross is before fees; makers get the opposite sign.
+all                                taker gross -0.30c/contract; t window-clustered -2.1, trading-day-clustered -2.5 (17 days); windows where takers lost: 56%; equal-weight per window -0.29c
+first half of the period           taker gross -0.44c/contract; t window-clustered -2.3, trading-day-clustered -2.6 (8 days); windows where takers lost: 57%; equal-weight per window -0.40c
+second half of the period          taker gross -0.18c/contract; t window-clustered -0.9, trading-day-clustered -1.1 (9 days); windows where takers lost: 55%; equal-weight per window -0.18c
+first minute of the window         taker gross -2.26c/contract; t window-clustered -2.7, trading-day-clustered -3.7 (17 days); windows where takers lost: 61%; equal-weight per window -2.12c
+  first minute, first half         taker gross -1.53c/contract; t window-clustered -1.2, trading-day-clustered -1.6 (8 days); windows where takers lost: 60%; equal-weight per window -1.82c
+  first minute, second half        taker gross -2.91c/contract; t window-clustered -2.6, trading-day-clustered -4.1 (9 days); windows where takers lost: 63%; equal-weight per window -2.42c
+after the first minute             taker gross -0.21c/contract; t window-clustered -1.5, trading-day-clustered -1.7 (17 days); windows where takers lost: 58%; equal-weight per window -0.20c
+13:00-21:00 UTC (US day)           taker gross -0.10c/contract; t window-clustered -0.4, trading-day-clustered -0.5 (16 days); windows where takers lost: 54%; equal-weight per window -0.12c
+other hours                        taker gross -0.44c/contract; t window-clustered -2.5, trading-day-clustered -3.2 (17 days); windows where takers lost: 57%; equal-weight per window -0.39c
+first minute: median taker price 49.0c, contracts per window 18,531
+total taker gross $-613,478 over the sample; five worst windows for takers sum $-222,527; five best $286,262
